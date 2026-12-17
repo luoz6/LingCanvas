@@ -62,8 +62,9 @@ server {
         proxy_pass http://$gateway$request_uri;
     }
 
-    location = /demo/v1 { return 404; }
-    location ^~ /demo/v1/ { try_files $uri =404; expires -1; }
+    location = /demo { return 404; }
+    location ^~ /demo/ { return 404; }
+    location ^~ /inspiration/ { try_files $uri =404; }
     location ^~ /assets/ { try_files $uri =404; expires 1y; }
     location = /index.html { expires -1; }
     location / { try_files $uri $uri/ /index.html; }

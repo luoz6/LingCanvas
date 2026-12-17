@@ -1,10 +1,10 @@
 # LingCanvas · 灵绘
 
-LingCanvas 是一个 AI 图片创作与算力交易平台。用户可以在网页购买算力包、提交出图任务并下载私有作品。访客可以在技术演示中心回放算力结算、比较调度策略和查看隔离测试报告。
+LingCanvas 是一个 AI 图片创作与算力交易平台。用户可以在网页购买算力包、提交出图任务并下载私有作品。访客可以浏览灵感图库，选用图片描述开始创作。
 
-## 技术演示
+## 前端预览
 
-使用 Node.js 22.18 或以上版本，在仓库根目录运行以下命令。预览的案例、对照和报告随前端构建发布。
+使用 Node.js 22.18 或以上版本，在仓库根目录运行以下命令。
 
 ```powershell
 Set-Location lingcanvas-web
@@ -14,10 +14,7 @@ npm run build
 npm run preview
 ```
 
-- [案例回放](http://127.0.0.1:4173/demo)
-- [三图案例第 3 步](http://127.0.0.1:4173/demo/traces/batch-partial?step=3)
-- [调度对照](http://127.0.0.1:4173/demo/scheduling)
-- [采集、验证与实测边界](docs/ai-v7.1-validation.md)
+打开[应用广场](http://127.0.0.1:4173/)或[灵感社区](http://127.0.0.1:4173/explore)。[灵感图库](http://127.0.0.1:4173/explore?tab=inspiration)使用本地参考素材，可独立于网关浏览。选择描述只会填入草稿，实时作品、报价和生成需要启动业务服务。素材出处见[图库说明](docs/inspiration.md)。
 
 ## 本地启动
 

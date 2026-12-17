@@ -399,6 +399,10 @@ onScopeDispose(() => {
 
         <section class="panel quote-panel" aria-label="预览报价">
           <h2>预览报价</h2>
+          <figure v-if="!preview && template.cover" class="reference">
+            <img :src="template.cover" :alt="template.example.description" />
+            <figcaption>构图参考 · {{ template.example.description }}</figcaption>
+          </figure>
           <div v-if="pending || submitError" class="notice-banner warning state" role="status">
             <p>{{ submitError || '正在核对提交结果…' }}</p>
             <template v-if="pending">
@@ -450,6 +454,9 @@ onScopeDispose(() => {
 </template>
 
 <style scoped>
+.reference { margin: 16px 0; }
+.reference img { width: 100%; height: clamp(150px,22vw,260px); object-fit: cover; object-position: center 63%; border-radius: 12px; }
+.reference figcaption { margin-top: 6px; color: var(--text-secondary); font-size: 13px; }
 .workbench-nav { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .workbench-nav a { display: inline-flex; align-items: center; gap: 6px; }
 .workbench-heading { margin-bottom: 18px; }

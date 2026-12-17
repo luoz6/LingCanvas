@@ -1,22 +1,22 @@
 :root {
   /* Core Quiet Studio Palette (aligned with ai-frontend-prototype.md) */
-  --bg-canvas: #F6F7F9;
+  --bg-canvas: #F7F8FC;
   --bg-surface: #FFFFFF;
   --bg-subtle: #F9FAFB;
   --bg-muted: #EFF2F6;
 
-  --text-primary: #18202B;
+  --text-primary: #1D2037;
   --text-secondary: #526071;
-  --text-muted: #7A8699;
+  --text-muted: #687287;
 
   --border-subtle: #E5E9F0;
   --border-strong: #CFD7E3;
 
-  --brand-primary: #5145CD;
+  --brand-primary: #5843D6;
   --brand-hover: #4338B8;
   --brand-active: #392FA1;
   --brand-soft: #EEF0FD;
-  --brand-soft-border: #D5DAFA;
+  --brand-soft-border: #C8C1F9;
   --brand-soft-text: #3B31A6;
 
   /* Muted Studio Semantic Tones */
@@ -54,7 +54,7 @@
   /* Shape Lock */
   --radius-sm: 6px;
   --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-lg: 16px;
   --radius-pill: 9999px;
 
   /* Layout */

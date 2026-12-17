@@ -14,6 +14,7 @@ import {
   PhWarningCircle,
   PhXCircle
 } from '@phosphor-icons/vue'
+import { references, referenceImage, referenceApp } from '@/inspiration'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import PrivateImage from '@/components/PrivateImage.vue'
 import RoutingPolicyField from '@/components/RoutingPolicyField.vue'
@@ -249,6 +250,10 @@ watch(
   }
 )
 
+const reference = computed(() => references.find(item =>
+  item.id === creationStore.referenceId && referenceApp(item) === creationStore.selectedAppId))
+const cover = computed(() => reference.value ? referenceImage(reference.value) : creationStore.currentApp.coverUrl)
+
 const activeTask = computed(() => creationStore.activeTaskDetail)
 
 const activeAssetId = computed<string | null>(() => {
@@ -316,10 +321,12 @@ function handleInsertExample(): void {
     replaceModalOpen.value = true
     return
   }
+  creationStore.referenceId = undefined
   creationStore.promptDraft = example
 }
 
 function confirmReplaceExample(): void {
+  creationStore.referenceId = undefined
   creationStore.promptDraft = creationStore.currentApp.examplePrompt
   replaceModalOpen.value = false
 }
@@ -708,7 +715,7 @@ function statusMeta(status: ApiTaskView['status']): {
             :placeholder="creationStore.currentApp.placeholderPrompt"
           />
           <div class="prompt-foot">
-            <span class="field-helper">{{ creationStore.currentApp.guidanceHint }}（回车换行）</span>
+            <RouterLink class="browse-inspiration" to="/explore?tab=inspiration">从图库选择画面描述</RouterLink>
             <span class="char-count tabular-nums" :class="{ over: isPromptOverLimit }">
               {{ promptLength }} / {{ specSummaryQuote.maxPromptLength }}
             </span>
@@ -871,17 +878,18 @@ function statusMeta(status: ApiTaskView['status']): {
 
         <div class="stage-frame">
           <!-- Idle: clearly labeled Example artwork -->
-          <div v-if="!activeTask" class="stage-square">
+          <div v-if="!activeTask" class="stage-square" :class="{ 'with-reference': reference }">
             <img
-              v-if="creationStore.currentApp.coverUrl"
-              :src="creationStore.currentApp.coverUrl"
-              :alt="`${creationStore.currentApp.title}示例图`"
+              v-if="cover"
+              :src="cover"
+              :alt="reference?.title ?? creationStore.currentApp.title"
               class="stage-image sample-image"
             />
             <div v-else class="stage-empty-placeholder">示例画面</div>
-            <div class="stage-overlay-pill">示例 · {{ creationStore.currentApp.title }}</div>
+            <div class="stage-overlay-pill">参考图 · {{ reference?.title ?? creationStore.currentApp.title }}</div>
             <div class="stage-sample-caption">
-              此图为功能示例，实际提交将由「{{ specSummaryQuote.modelName }}」按描述生成 768 × 768 PNG 作品。
+              <template v-if="specSummaryQuote.modelId === '301'">本地演示只生成渐变几何图案，用于体验扣点和交付流程。</template>
+              <template v-else>仅作构图参考。模型根据文字生成新图，不会收到这张图片。</template>
             </div>
           </div>
 
@@ -1090,6 +1098,8 @@ function statusMeta(status: ApiTaskView['status']): {
 </template>
 
 <style scoped>
+.browse-inspiration { color: var(--brand-primary); font-size: 14px; align-self: flex-start; }
+.browse-inspiration:hover { text-decoration: underline; }
 .workbench-page {
   padding-top: var(--space-6);
 }
@@ -1346,8 +1356,13 @@ function statusMeta(status: ApiTaskView['status']): {
   font-size: 14px;
 }
 
-.sample-image {
-  opacity: 0.94;
+.with-reference { background: #f0eff7; }
+.with-reference .sample-image { background-color: transparent; }
+.with-reference .stage-sample-caption { bottom: 8px; }
+@media (max-width: 520px) {
+  .with-reference { flex-direction: column; aspect-ratio: auto; }
+  .with-reference .sample-image { height: auto; max-height: 48vh; }
+  .with-reference .stage-sample-caption { position: static; margin: 6px; }
 }
 
 .stage-overlay-pill {

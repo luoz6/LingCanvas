@@ -1,6 +1,6 @@
 # V7.2 单机发布
 
-生产 Compose 使用七个业务 JRE 镜像、独立签名服务与 Nginx。Nginx 提供 HTTPS、公开演示与 API 入口。其余容器通过内部 Docker 网络通信。
+生产 Compose 使用七个业务 JRE 镜像、独立签名服务与 Nginx。Nginx 提供 HTTPS、灵感图库与 API 入口。其余容器通过内部 Docker 网络通信。
 
 ## 构建
 

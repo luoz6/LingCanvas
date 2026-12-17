@@ -1,15 +1,11 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
-import { PhArrowRight, PhArrowsClockwise, PhCoins, PhLightning } from '@phosphor-icons/vue'
+import { PhArrowRight, PhArrowsClockwise, PhCaretRight, PhMagicWand, PhStack, PhLightning } from '@phosphor-icons/vue'
 import { useCatalogStore } from '@/stores/catalog'
-import { useCreationStore } from '@/stores/creation'
 import { formatFenToYuan } from '@/utils/format'
-import TemplateGallery from '@/components/TemplateGallery.vue'
+import InspirationGallery from '@/components/InspirationGallery.vue'
 
 const catalogStore = useCatalogStore()
-const creationStore = useCreationStore()
-const router = useRouter()
 
 let clockTimer: number | null = null
 
@@ -29,97 +25,39 @@ onBeforeUnmount(() => {
   if (clockTimer !== null) window.clearInterval(clockTimer)
 })
 
-function openApp(appId: string): void {
-  creationStore.selectedAppId = appId
-  router.push({ path: '/create', query: { app: appId } })
-}
 </script>
 
 <template>
-  <main class="page-container">
-    <section class="plaza-hero">
-      <div class="plaza-hero-copy">
-        <h1 class="page-title">用一句画面描述，开始安静的图像创作</h1>
-        <p class="page-subtitle">
-          先选一个工具试写描述，查看本次点数报价后再决定生成。每次生成 768 × 768 PNG 作品，默认私有保存。
-        </p>
-        <div class="plaza-hero-actions">
-          <RouterLink to="/create" class="btn btn-primary">体验创作</RouterLink>
-          <RouterLink to="/demo" class="btn btn-secondary">查看技术演示</RouterLink>
-        </div>
-      </div>
-      <div class="plaza-hero-meta">
-        <div class="meta-item">
-          <PhCoins :size="18" weight="duotone" class="meta-icon" />
-          <span>当前演示模型每次 10 点</span>
-        </div>
-        <RouterLink to="/credits" class="meta-link">
-          查看算力套餐
-          <PhArrowRight :size="15" />
-        </RouterLink>
+  <main class="page-container plaza">
+    <section class="hero">
+      <h1>把灵感画出来</h1>
+      <p>用文字创作插画与商品影像。</p>
+      <div class="actions">
+        <RouterLink to="/create" class="btn start"><PhMagicWand :size="19" weight="bold" />开始创作</RouterLink>
+        <RouterLink to="/explore" class="btn community">灵感社区</RouterLink>
       </div>
     </section>
 
-    <div v-if="catalogStore.appsError && catalogStore.applications.length === 0" class="notice-banner danger error-bar" role="alert">
+    <div v-if="catalogStore.appsError && !catalogStore.applications.length" class="notice-banner warning" role="alert">
       <span>{{ catalogStore.appsError }}</span>
       <button type="button" class="btn btn-secondary btn-sm" @click="catalogStore.loadAllPublicCatalog()">
-        <PhArrowsClockwise :size="15" />
-        <span>重新加载</span>
+        <PhArrowsClockwise :size="16" />重新加载
       </button>
     </div>
+    <nav v-else class="tools" aria-label="创作工具">
+      <RouterLink v-for="app in catalogStore.applications" :key="app.appId"
+        :to="{ path: '/create', query: { app: app.appId } }">
+        <img v-if="app.coverUrl" :src="app.coverUrl" alt="" />
+        <span><strong>{{ app.title }}</strong><small>{{ app.description }}</small></span>
+        <PhCaretRight :size="18" />
+      </RouterLink>
+      <RouterLink to="/templates">
+        <span class="layers"><PhStack :size="30" weight="duotone" /></span>
+        <span><strong>多风格模板</strong><small>同一主题，批量探索不同画风</small></span>
+        <PhCaretRight :size="18" />
+      </RouterLink>
+    </nav>
 
-    <section v-else-if="catalogStore.appsLoading && catalogStore.applications.length === 0" class="tools-grid" aria-label="创作工具加载中">
-      <article v-for="idx in 2" :key="idx" class="tool-card panel">
-        <div class="tool-media">
-          <span class="skeleton media-skeleton" />
-        </div>
-        <div class="tool-content">
-          <span class="skeleton title-skeleton" />
-          <span class="skeleton desc-skeleton" />
-          <span class="skeleton btn-skeleton" />
-        </div>
-      </article>
-    </section>
-
-    <!-- Two large editorial tool cards -->
-    <section v-else class="tools-grid" aria-label="创作工具">
-      <article v-for="app in catalogStore.applications" :key="app.appId" class="tool-card panel">
-        <div class="tool-media">
-          <img
-            v-if="app.coverUrl"
-            :src="app.coverUrl"
-            :alt="`${app.title}示例图`"
-            class="tool-image"
-          />
-          <div v-else class="tool-image-placeholder">示例画面</div>
-          <span class="sample-pill">示例图</span>
-        </div>
-
-        <div class="tool-content">
-          <div class="tool-header">
-            <h2 class="tool-title">{{ app.title }}</h2>
-            <span class="tool-spec tabular-nums">768 × 768 · 10 点/次</span>
-          </div>
-          <p class="tool-desc">{{ app.description }}</p>
-
-          <div class="example-block">
-            <div class="example-label">示例描述</div>
-            <p class="example-text">「{{ app.examplePrompt }}」</p>
-          </div>
-
-          <div class="tool-actions">
-            <button type="button" class="btn btn-primary btn-lg tool-cta" @click="openApp(app.appId)">
-              <span>用这个工具</span>
-              <PhArrowRight :size="16" weight="bold" />
-            </button>
-          </div>
-        </div>
-      </article>
-    </section>
-
-    <TemplateGallery compact />
-
-    <!-- Optional campaign entry: collapsed completely (including margin) when no active campaign -->
     <section
       v-if="catalogStore.featuredCampaign"
       class="campaign-strip panel"
@@ -151,201 +89,64 @@ function openApp(appId: string): void {
         <PhArrowRight :size="15" />
       </RouterLink>
     </section>
+
+    <InspirationGallery compact />
   </main>
 </template>
 
 <style scoped>
-.plaza-hero {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: var(--space-6);
-  padding-bottom: var(--space-6);
-  margin-bottom: var(--space-6);
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.plaza-hero-meta {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  flex-shrink: 0;
-  font-size: 14px;
-  color: var(--text-secondary);
-}
-
-.plaza-hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-top: var(--space-4);
-}
-
-.meta-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.meta-icon {
-  color: var(--brand-primary);
-}
-
-.meta-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--brand-primary);
-  font-weight: 500;
-}
-
-.meta-link:hover {
-  text-decoration: underline;
-}
-
-.error-bar {
-  align-items: center;
-}
-
-.tools-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-6);
-}
-
-.tool-card {
+.plaza { padding-top: 24px; }
+.hero {
+  background: #29265f url('/inspiration/twilight.jpg') center / 100% 100% no-repeat;
+  color: #fff;
+  border-radius: 22px;
+  min-height: clamp(270px,24vw,310px);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  transition: border-color var(--transition-base), box-shadow var(--transition-base);
-}
-
-.tool-card:hover {
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-card-hover);
-}
-
-.tool-media {
-  position: relative;
-  aspect-ratio: 16 / 10;
-  background: var(--bg-muted);
-  overflow: hidden;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.media-skeleton {
-  width: 100%;
-  height: 100%;
-  border-radius: 0;
-}
-
-.title-skeleton {
-  width: 45%;
-  height: 24px;
-}
-
-.desc-skeleton {
-  width: 85%;
-  height: 18px;
-  margin-top: 12px;
-}
-
-.btn-skeleton {
-  width: 100%;
-  height: 48px;
-  margin-top: 32px;
-}
-
-.tool-image {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.tool-image-placeholder {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  color: var(--text-muted);
-  font-size: 14px;
+  padding: 32px 5%;
 }
-
-.sample-pill {
-  position: absolute;
-  top: 12px;
-  left: 12px;
-  padding: 4px 10px;
-  border-radius: var(--radius-pill);
-  background: rgba(24, 32, 43, 0.72);
-  color: #FFFFFF;
-  font-size: 12px;
-  font-weight: 500;
+.hero h1 { font-size: clamp(36px,3.8vw,52px); font-weight: 700; line-height: 1.24; margin: 0; letter-spacing: .01em; }
+.hero p { font-size: clamp(15px,1.35vw,18px); color: #eeedff; margin: 13px 0 29px; }
+.actions { display: flex; gap: 12px; }
+.actions a { font-size: 15px; border-radius: 12px; padding: 0 22px; min-height: 46px; }
+.start { background: white; color: #35297e; font-weight: 600; }
+.start:hover { background: #e6e3ff; }
+.community { border-color: #ffffff66; background: #ffffff0f; }
+.community:hover { background: #ffffff2a; }
+.hero :focus-visible { outline-color: white; }
+.tools { display: grid; grid-template-columns: repeat(auto-fit,minmax(240px,1fr)); gap: 16px; margin: 20px 0 32px; }
+.tools a { display: flex; align-items: center; gap: 15px; padding: 14px; border-radius: 16px; background: white; border: 1px solid var(--border-subtle); }
+.tools a:hover { border-color: var(--brand-soft-border); color: var(--brand-primary); box-shadow: var(--shadow-card-hover); }
+.tools img, .layers { width: 60px; height: 60px; border-radius: 12px; flex: none; object-fit: cover; }
+.layers { background: #edeaff; color: var(--brand-primary); display: grid; place-items: center; }
+.tools strong { font-size: 16px; }
+.tools small { display: block; color: var(--text-secondary); font-size: 13px; }
+.tools a > svg { margin-left: auto; color: var(--text-muted); flex-shrink: 0; }
+.notice-banner, .campaign-strip { margin-block: 20px; }
+@media (max-width: 930px) {
+  .hero { background-size: cover; background-position: 64% center; }
+  .tools { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+  .tools small, .tools a > svg { display: none; }
+  .tools a { justify-content: center; padding: 12px 4px; gap: 8px; }
+  .tools img, .layers { width: 44px; height: 44px; }
 }
-
-.tool-content {
-  padding: var(--space-6);
-  display: flex;
-  flex-direction: column;
-  flex: 1;
+@media (max-width: 580px) {
+  .plaza { padding-top: 14px; }
+  .hero {
+    min-height: 288px; justify-content: start; padding: 24px; border-radius: 17px;
+    background-image: linear-gradient(#242357 0%, #27265f 35%, #29265f00 65%), url('/inspiration/twilight.jpg');
+    background-size: cover, auto 65%; background-position: center, 91% bottom;
+  }
+  .hero h1 { font-size: 31px; }
+  .hero p { margin: 6px 0 14px; font-size: 14px; }
+  .actions a { font-size: 14px; min-height: 40px; padding: 0 14px; border-radius: 10px; }
+  .community { background-color: #302d6aba; }
+  .tools { margin: 14px 0 22px; gap: 8px; }
+  .tools a { flex-direction: column; border-radius: 12px; }
+  .tools strong { font-size: 14px; }
 }
-
-.tool-header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.tool-title {
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.tool-spec {
-  font-size: 13px;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.tool-desc {
-  margin: 8px 0 0;
-  font-size: 14px;
-  color: var(--text-secondary);
-}
-
-.example-block {
-  margin-top: var(--space-5);
-  padding-top: var(--space-4);
-  border-top: 1px solid var(--border-subtle);
-  flex: 1;
-}
-
-.example-label {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
-  margin-bottom: 6px;
-}
-
-.example-text {
-  margin: 0;
-  font-size: 14px;
-  color: var(--text-primary);
-  line-height: 1.65;
-}
-
-.tool-actions {
-  margin-top: var(--space-5);
-}
-
-.tool-cta {
-  width: 100%;
-}
-
 .campaign-strip {
   margin-top: var(--space-6);
   padding: 18px 24px;
@@ -388,18 +189,6 @@ function openApp(appId: string): void {
 }
 
 @media (max-width: 900px) {
-  .plaza-hero {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-
-  .tools-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .campaign-strip {
-    flex-direction: column;
-    align-items: flex-start;
-  }
+  .campaign-strip { flex-direction: column; align-items: flex-start; }
 }
 </style>

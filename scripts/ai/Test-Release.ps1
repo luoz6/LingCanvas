@@ -156,14 +156,14 @@ try {
     $client = [Net.Http.HttpClient]::new($transport)
     $client.Timeout = [TimeSpan]::FromSeconds(28)
 
-    $redirect = Send-Release "http://127.0.0.1:$httpPort/demo?step=3" 308
-    try { Check 'HTTP redirects to the configured HTTPS origin' ($redirect.Headers.Location.AbsoluteUri -ceq "$origin/demo?step=3") } finally { $redirect.Dispose() }
-    $shell = Send-Release '/demo/traces/batch-partial?step=3' 200
+    $redirect = Send-Release "http://127.0.0.1:$httpPort/create?app=101" 308
+    try { Check 'HTTP redirects to the configured HTTPS origin' ($redirect.Headers.Location.AbsoluteUri -ceq "$origin/create?app=101") } finally { $redirect.Dispose() }
+    $shell = Send-Release '/create?templateId=1002' 200
     try { Check 'HTTPS serves the SPA deep link' ($shell.Content.Headers.ContentType.MediaType -eq 'text/html') } finally { $shell.Dispose() }
-    foreach ($path in '/demo/v1/cases/missing.json','/internal/post-reviews','/actuator/health','/bff/healthz') {
+    foreach ($path in '/demo','/inspiration/missing.jpg','/internal/post-reviews','/actuator/health','/bff/healthz') {
         (Send-Release $path 404).Dispose()
     }
-    Check 'Missing JSON, management and internal routes return 404' $true
+    Check 'Retired demo, missing image, management and internal routes return 404' $true
     (Send-Release '/api/credits' 401 GET @{'X-AI-User'='10';'X-AI-Internal'='spoof'}).Dispose()
 
     $account = @{mobile=('199'+[Security.Cryptography.RandomNumberGenerator]::GetInt32(10000000,99999999));password=(New-Credential)}
@@ -234,11 +234,10 @@ try {
         [ordered]@{ name=$row.Name; memory=$row.MemUsage; cpu=$row.CPUPerc; processes=$row.PIDs }
     })
     $report.creationJreBytes = ($manifest.images | Where-Object tag -ceq $config.services.creation.image).bytes
-    $releaseManifest = Json-Release '/demo/v1/manifest.json' 200
     docker @compose stop gateway | Out-Host
     if ($LASTEXITCODE) { throw 'Could not stop the disposable gateway.' }
-    $static = Json-Release '/demo/v1/cases/batch-partial.json' 200
-    Check 'Static showcase is readable after the gateway stops' ($releaseManifest.schemaVersion -eq 1 -and $static.assertions.available -eq 80)
+    $static = Send-Release '/inspiration/twilight.jpg' 200
+    try { Check 'Gallery images remain available without the gateway' ($static.Content.Headers.ContentType.MediaType -eq 'image/jpeg') } finally { $static.Dispose() }
     $done = $true
 } finally {
     foreach ($listener in $listeners) { $listener.Stop() }

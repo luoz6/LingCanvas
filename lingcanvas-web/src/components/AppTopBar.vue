@@ -86,11 +86,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
       <div class="topbar-left">
         <RouterLink to="/" class="brand-link" aria-label="灵绘首页">
           <span class="brand-mark" aria-hidden="true">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-              <rect x="2" y="2" width="20" height="20" rx="6" fill="#5145CD" />
-              <rect x="6.5" y="6.5" width="6.5" height="6.5" rx="1.5" fill="#FFFFFF" />
-              <circle cx="15.5" cy="15.5" r="2.75" fill="#C7C2F7" />
-            </svg>
+            <img src="/mark.svg" alt="" width="33" height="33" />
           </span>
           <span class="brand-name">灵绘</span>
           <span v-if="!simplified" class="brand-en">LingCanvas</span>
@@ -273,16 +269,16 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 }
 
 .brand-name {
-  font-size: 17px;
+  font-size: 19px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 
 .brand-en {
-  font-size: 12px;
-  color: var(--text-muted);
-  font-weight: 500;
+  font-size: 14px;
+  color: var(--text-primary);
+  font-weight: 600;
   letter-spacing: 0.02em;
 }
 
@@ -434,6 +430,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   color: var(--tone-danger-text);
 }
 
+@media (min-width: 769px) and (max-width: 1000px) {
+  .brand-en { display: none; }
+  .topbar-left, .topbar-right { gap: 10px; }
+  .nav-link { padding: 8px; }
+}
 @media (max-width: 768px) {
   .topbar-inner {
     padding: 0 var(--space-4);

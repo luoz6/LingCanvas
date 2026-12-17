@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { onScopeDispose, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { communityTags, fetchCommunityPosts, type CommunityCard } from '@/api/community'
 import { ApiError } from '@/api/http'
+import InspirationGallery from '@/components/InspirationGallery.vue'
+import { PhMagicWand } from '@phosphor-icons/vue'
 import CommunityThumbnail from '@/components/CommunityThumbnail.vue'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 
 const route = useRoute()
 const router = useRouter()
+const inspiration = computed(() => route.query.tab === 'inspiration')
 const items = ref<CommunityCard[]>([])
 const next = ref<string>()
 const loading = ref(false)
@@ -26,6 +29,7 @@ function filter(name: 'category' | 'tag', event: Event): void {
 
 async function load(append = false, notice = ''): Promise<void> {
   request?.abort()
+  if (route.name !== 'explore' || inspiration.value) return
   const current = new AbortController()
   request = current
   loading.value = true
@@ -67,7 +71,7 @@ function changeSort(sort: 'new' | 'hot'): void {
   else void router.replace({ query: { ...route.query, sort: value } })
 }
 
-watch(() => [route.query.category, route.query.tag, route.query.sort], () => void load(), { immediate: true })
+watch(() => [inspiration.value, route.query.category, route.query.tag, route.query.sort], () => void load(), { immediate: true })
 onScopeDispose(() => request?.abort())
 </script>
 
@@ -75,51 +79,79 @@ onScopeDispose(() => request?.abort())
   <main class="page-container explore">
     <header class="explore-header">
       <h1 class="page-title">灵感社区</h1>
+      <RouterLink class="btn btn-primary" to="/create"><PhMagicWand :size="18" />开始创作</RouterLink>
     </header>
-    <div class="filters" aria-label="筛选作品">
-      <div class="sort-switch" role="group" aria-label="作品排序">
-        <button type="button" class="btn btn-ghost" :aria-pressed="activeSort === 'new'" @click="changeSort('new')">最新</button>
-        <button type="button" class="btn btn-ghost" :aria-pressed="activeSort === 'hot'" @click="changeSort('hot')">热门</button>
-      </div>
-      <label>分类
-        <select :value="textQuery(route.query.category)" @change="filter('category',$event)">
-          <option value="">全部分类</option><option value="ILLUSTRATION">插画</option><option value="PRODUCT">商品</option>
-        </select>
-      </label>
-      <label>标签
-        <select :value="textQuery(route.query.tag)" @change="filter('tag',$event)">
-          <option value="">全部标签</option>
-          <option v-for="tag in communityTags" :key="tag.key" :value="tag.key">{{ tag.label }}</option>
-        </select>
-      </label>
-    </div>
-    <p v-if="rankNotice" class="notice-banner warning" role="status">{{ rankNotice }}</p>
-    <p v-if="loading && !items.length" class="browse-status" role="status">正在加载作品…</p>
-    <p v-else-if="!loading && !error && !items.length" class="browse-status" role="status">当前筛选下暂无作品。</p>
-    <ul v-if="items.length" class="gallery-grid">
-      <li v-for="(post,index) in items" :key="post.postId" class="gallery-card">
-        <CommunityThumbnail :src="post.thumbUrl" :title="post.title" :width="post.width"
-          :height="post.height" :eager="index < 4" />
-        <div class="gallery-caption">
-          <RouterLink :to="{ name: 'explore-post', params: { postId: post.postId }, query: route.query }">
-            <h2>{{ post.title }}</h2>
-          </RouterLink>
-          <div class="card-meta"><span>{{ post.alias }}</span><span>{{ post.likeCount }} 赞</span></div>
+    <nav class="tabs" aria-label="浏览来源">
+      <RouterLink :to="{ path: '/explore', query: { ...route.query, tab: undefined } }"
+        :aria-current="!inspiration ? 'page' : undefined">社区作品</RouterLink>
+      <RouterLink :to="{ path: '/explore', query: { ...route.query, tab: 'inspiration' } }"
+        :aria-current="inspiration ? 'page' : undefined">灵感图库</RouterLink>
+    </nav>
+    <template v-if="!inspiration">
+      <div class="filters" aria-label="筛选作品">
+        <div class="sort-switch" role="group" aria-label="作品排序">
+          <button type="button" class="btn btn-ghost" :aria-pressed="activeSort === 'new'" @click="changeSort('new')">最新</button>
+          <button type="button" class="btn btn-ghost" :aria-pressed="activeSort === 'hot'" @click="changeSort('hot')">热门</button>
         </div>
-      </li>
-    </ul>
-    <p v-if="error" class="notice-banner warning" role="alert">{{ error }}</p>
-    <div v-if="next || error" class="gallery-actions">
-      <button type="button" class="btn btn-secondary" :disabled="loading" @click="load(!!next)">
-        {{ loading ? '加载中…' : error ? '重新加载' : '加载更多' }}
-      </button>
-    </div>
+        <label>分类
+          <select :value="textQuery(route.query.category)" @change="filter('category',$event)">
+            <option value="">全部分类</option><option value="ILLUSTRATION">插画</option><option value="PRODUCT">商品</option>
+          </select>
+        </label>
+        <label>标签
+          <select :value="textQuery(route.query.tag)" @change="filter('tag',$event)">
+            <option value="">全部标签</option>
+            <option v-for="tag in communityTags" :key="tag.key" :value="tag.key">{{ tag.label }}</option>
+          </select>
+        </label>
+      </div>
+      <p v-if="rankNotice" class="notice-banner warning" role="status">{{ rankNotice }}</p>
+      <p v-if="loading && !items.length" class="browse-status" role="status">正在加载作品…</p>
+      <div v-else-if="!error && !items.length" class="empty" role="status">
+        <template v-if="route.query.category || route.query.tag">
+          没有符合筛选条件的作品。<RouterLink to="/explore">清除筛选</RouterLink>
+        </template>
+        <template v-else>这里还没有公开作品。可以先从下方图库挑选灵感，创作后再决定是否公开。</template>
+      </div>
+      <ul v-if="items.length" class="gallery-grid">
+        <li v-for="(post,index) in items" :key="post.postId" class="gallery-card">
+          <CommunityThumbnail :src="post.thumbUrl" :title="post.title" :width="post.width"
+            :height="post.height" :eager="index < 4" />
+          <div class="gallery-caption">
+            <RouterLink :to="{ name: 'explore-post', params: { postId: post.postId }, query: route.query }">
+              <h2>{{ post.title }}</h2>
+            </RouterLink>
+            <div class="card-meta"><span>{{ post.alias }}</span><span>{{ post.likeCount }} 赞</span></div>
+          </div>
+        </li>
+      </ul>
+      <p v-if="error" class="notice-banner warning" role="alert">{{ error }}</p>
+      <div v-if="next || error" class="gallery-actions">
+        <button type="button" class="btn btn-secondary" :disabled="loading" @click="load(!!next)">
+          {{ loading ? '加载中…' : error ? '重新加载' : '加载更多' }}
+        </button>
+      </div>
+    </template>
+    <section v-if="inspiration || (!loading && !items.length)" class="references">
+      <h2 v-if="!inspiration">灵感图库</h2>
+      <p>精选参考图，点击查看并使用画面描述。图库独立于社区投稿。</p>
+      <InspirationGallery />
+    </section>
   </main>
 </template>
 
 <style scoped>
-.explore-header { margin-bottom: 26px; }
-.filters { display: flex; flex-wrap: wrap; gap: 12px 16px; border-block: 1px solid var(--border-subtle); padding: 14px 0; margin-bottom: 24px; }
+.explore-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px; }
+.tabs { display: flex; gap: 26px; border-bottom: 1px solid var(--border-subtle); }
+.tabs a { padding: 8px 0 11px; color: var(--text-secondary); font-weight: 600; }
+.tabs [aria-current=page] { color: var(--brand-primary); box-shadow: inset 0 -3px var(--brand-primary); }
+.references { margin-top: 20px; }
+.references h2 { margin: 0; font-size: 21px; }
+.references p { color: var(--text-secondary); font-size: 14px; margin: 6px 0 16px; }
+.empty { padding: 14px 18px; border-radius: 12px; color: var(--text-secondary); background: var(--brand-soft); }
+.empty a { color: var(--brand-primary); }
+
+.filters { display: flex; flex-wrap: wrap; gap: 12px 16px; padding: 16px 0; margin-bottom: 4px; }
 .sort-switch { display: inline-flex; gap: 4px; }
 .sort-switch button[aria-pressed="true"] { color: var(--brand-primary); box-shadow: inset 0 -2px var(--brand-primary); }
 .filters label { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 14px; }
@@ -134,6 +166,7 @@ onScopeDispose(() => request?.abort())
 .card-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; justify-content: space-between; }
 .gallery-actions { display: flex; justify-content: center; margin-top: 24px; }
 .browse-status { color: var(--text-secondary); padding: 24px 0; }
+@media (max-width: 640px) { .sort-switch { width: 100%; } .filters { gap: 8px; } .filters label { font-size: 13px; gap: 4px; } }
 @media (max-width: 1000px) { .gallery-grid { grid-template-columns: repeat(3,minmax(0,1fr)); } }
 @media (max-width: 640px) { .gallery-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; } }
 </style>

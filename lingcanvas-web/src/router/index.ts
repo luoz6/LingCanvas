@@ -2,9 +2,8 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 export const router = createRouter({
   history: createWebHistory(),
-  scrollBehavior(to, from) {
+  scrollBehavior(to) {
     if (to.hash === '#pending-purchases') return { el: to.hash }
-    if (to.meta.demo && to.path === from.path) return false
     return { top: 0 }
   },
   routes: [
@@ -14,11 +13,6 @@ export const router = createRouter({
       component: () => import('@/views/PlazaView.vue'),
       meta: { title: '应用广场', screenId: '01' }
     },
-    ...['/demo', '/demo/traces/:caseId', '/demo/scheduling', '/demo/reports/:reportId'].map(path => ({
-      path,
-      component: () => import('@/views/DemoView.vue'),
-      meta: { title: '技术演示', demo: true }
-    })),
     {
       path: '/explore',
       name: 'explore',

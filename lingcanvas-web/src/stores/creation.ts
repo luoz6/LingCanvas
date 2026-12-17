@@ -59,6 +59,7 @@ export const useCreationStore = defineStore('creation', () => {
   // Workbench draft state (preserved across route hops & login; cleared on logout/account switch)
   const selectedAppId = ref<string>('101')
   const selectedModelId = ref<string>('301')
+  const referenceId = ref<string>()
   const promptDraft = ref<string>('')
   const communityDraft = ref<{ userId: string; recipe: CommunityRecipe }>()
 
@@ -542,6 +543,7 @@ export const useCreationStore = defineStore('creation', () => {
     activeTaskDetail.value = null
     bgCompletedTaskId.value = null
     if (clearDraft) {
+      referenceId.value = undefined
       promptDraft.value = ''
       selectedModelId.value = '301'
     }
@@ -551,6 +553,7 @@ export const useCreationStore = defineStore('creation', () => {
     communityDraft,
     selectedAppId,
     selectedModelId,
+    referenceId,
     promptDraft,
     quotesByModel,
     wanTrialAvailable,
