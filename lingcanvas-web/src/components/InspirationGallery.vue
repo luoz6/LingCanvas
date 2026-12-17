@@ -127,22 +127,28 @@ function usePrompt() {
 .placeholder { background: white; border: 1px dashed var(--border-strong); padding: 36px 16px; text-align: center;
   margin: 0; color: var(--text-secondary); border-radius: 16px; }
 .sync { grid-column: 1 / -1; }
-.tile > .like { position: absolute; bottom: 10px; right: 10px; }
+.tile > .like { position: absolute; bottom: 8px; right: 8px; }
 .rank { position: absolute; top: 10px; left: 10px; pointer-events: none; color: white; font: italic 750 20px/1.4 var(--font-sans);
   text-shadow: 0 1px 5px #121327; }
 .tile { position: relative; min-width: 0; }
 .bookmark, .save-detail { display: inline-flex; align-items: center; justify-content: center; border: none; }
-.bookmark { position: absolute; right: 11px; top: 11px; width: 38px; height: 38px; border-radius: 50%;
-  color: #fff; background: #14163399; backdrop-filter: blur(12px); }
-.bookmark:hover, .bookmark[aria-pressed=true] { background: #fff; color: var(--brand-primary); }
-.reactions { display: flex; align-items: center; gap: 8px; }
-.reactions .like[aria-pressed=false] { background: #f2f2fa; color: #48465e; }
-.save-detail { gap: 5px; padding: 0 12px; border-radius: 24px;
-  height: 36px; color: var(--brand-primary); background: #f1efff; font-size: 14px; }
-.save-detail[aria-pressed=true] { background: var(--brand-primary); color: white; }
+.bookmark { position: absolute; right: 5px; top: 5px; width: 44px; height: 44px; border-radius: 12px;
+  color: white; background: transparent; -webkit-tap-highlight-color: transparent; }
+.bookmark svg { filter: drop-shadow(0 1px 3px #08091fb3); }
+.bookmark[aria-pressed=true] { color: #a889ff; }
+@media (hover: hover) { .bookmark:hover { color: #b7a2ff; } }
+.reactions { display: flex; align-items: center; gap: 12px; }
+.reactions .like, .save-detail { color: #48465e; background: transparent; text-shadow: none; }
+.reactions .like :deep(svg) { filter: none; }
+.reactions .like[aria-pressed=true] { color: #c3204b; }
+.save-detail { gap: 5px; padding: 0 6px; min-height: 42px; font-size: 14px; }
+.save-detail[aria-pressed=true], .save-detail:hover { color: var(--brand-primary); }
 .work { width: 100%; display: block; position: relative; overflow: hidden; border-radius: 16px; background: #dddff1; aspect-ratio: 1.15; }
+.work::after { content: ""; position: absolute; inset: 0;
+  background: radial-gradient(ellipse 88px 82px at top right, #08091f75, transparent); }
 .work img { width: 100%; height: 100%; object-fit: cover; }
 .caption { position: absolute; inset: auto 0 0; color: white; font-size: 16px; padding: 52px 83px 16px 16px; text-align: left; background: linear-gradient(transparent,rgba(8,9,31,.74)); }
+.caption strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (prefers-reduced-motion: no-preference) {
   .tile-move, .tile-enter-active { transition: transform .32s var(--ease-out), opacity .25s; }
   .tile-enter-from { opacity: 0; transform: translateY(5px); }
@@ -171,11 +177,10 @@ dialog::backdrop { background: rgba(15,14,43,.62); }
 @media (max-width: 940px) { .wall { grid-template-columns: repeat(3,minmax(0,1fr)); } }
 @media (max-width: 700px) {
   .wall { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
-  .tile > .like { bottom: 6px; right: 6px; }
-  .caption strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .bookmark { right: 7px; top: 7px; }
+  .tile > .like { bottom: 4px; right: 5px; }
+  .bookmark { right: 1px; top: 1px; }
   .work { border-radius: 12px; aspect-ratio: .88; }
-  .caption { font-size: 14px; padding: 40px 62px 14px 10px; }
+  .caption { font-size: 14px; padding: 40px 68px 14px 10px; }
   .categories { gap: 4px; display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); }
   .categories button { padding: 0; font-size: 13px; }
   .heading h2 { font-size: 21px; }

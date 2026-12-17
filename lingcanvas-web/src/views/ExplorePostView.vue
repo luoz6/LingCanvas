@@ -165,7 +165,9 @@ onScopeDispose(() => { request?.abort(); personalRequest?.abort() })
 </template>
 
 <style scoped>
-.post-actions button:first-child[aria-pressed=true] { background: #fff0f4; color: #c3204b; border-color: #ffccd8; }
+.post-actions button[aria-pressed] { border: none; background: transparent; box-shadow: none; padding-inline: 8px; }
+.post-actions button[aria-pressed=true] { color: var(--brand-primary); }
+.post-actions button:first-child[aria-pressed=true] { color: #d62350; }
 .post-detail { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(0,1fr); gap: clamp(18px,4vw,56px); margin-top: 16px; }
 .post-detail > :first-child { border-radius: var(--radius-md); }
 .post-caption { align-self: center; overflow-wrap: anywhere; }

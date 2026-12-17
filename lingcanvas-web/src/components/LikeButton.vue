@@ -11,18 +11,20 @@ defineProps<{ liked: boolean; count: number; title: string }>()
 </template>
 
 <style scoped>
-.like { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 38px;
-  border-radius: 24px; padding: 0 12px; background: #101125a6; backdrop-filter: blur(12px);
-  border: 1px solid #ffffff35; color: white; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.like[aria-pressed=true], .like:hover { background: #fff5f7; color: #c3204b; }
-.like[aria-pressed=true] svg { color: #ee3158; }
-.like:focus-visible { outline: 3px solid white; box-shadow: 0 0 0 6px #443d98; }
+.like { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 42px;
+  padding: 0 8px; background: transparent; border: 0; border-radius: 10px; color: white;
+  text-shadow: 0 1px 4px #08091fcc; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
+  -webkit-tap-highlight-color: transparent; }
+.like svg { filter: drop-shadow(0 1px 3px #08091fa6); }
+.like[aria-pressed=true] svg { color: #ff3c64; }
+@media (hover: hover) { .like:not(:disabled):hover svg { color: #ff5576; } }
+.like:focus-visible { outline: 2px solid #ad9aff; }
 .like:disabled { cursor: progress; }
 @media (prefers-reduced-motion: no-preference) {
-  .like { transition: transform .18s, background .18s, color .18s; }
+  .like { transition: transform .18s; }
   .like:active { transform: scale(.92); }
   .like[aria-pressed=true] svg { animation: beat .36s var(--ease-out); }
 }
 @keyframes beat { 0% { transform: scale(.65); } 45% { transform: scale(1.33) rotate(-10deg); } }
-@media (max-width: 700px) { .like { padding: 0 8px; gap: 3px; font-size: 12px; } }
+@media (max-width: 700px) { .like { padding: 0 5px; gap: 3px; font-size: 12px; } }
 </style>

@@ -90,6 +90,8 @@ async function toggle(id: string) {
 .gallery-card { position: relative; background: white; min-width: 0; overflow: hidden;
   border: 1px solid var(--border-subtle); border-radius: 16px; }
 .preview { position: relative; }
+.preview::after { content: ""; pointer-events: none; position: absolute; inset: 0;
+  background: radial-gradient(ellipse 132px 84px at bottom right, #08091f9c, transparent); }
 .like { position: absolute; z-index: 1; right: 10px; bottom: 10px; }
 .gallery-caption a::after { content: ""; position: absolute; inset: 0; }
 .gallery-card :deep(.thumbnail-error button) { position: relative; z-index: 1; }
