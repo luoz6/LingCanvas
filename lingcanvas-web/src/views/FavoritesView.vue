@@ -8,12 +8,15 @@ import {
   PhTrash,
   PhWarningCircle
 } from '@phosphor-icons/vue'
+import InspirationGallery from '@/components/InspirationGallery.vue'
+import { useReferenceFavorites } from '@/stores/referenceFavorites'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useFavoritesStore } from '@/stores/favorites'
 import { useUiStore } from '@/stores/ui'
 import { extractShareToken, formatSavedDate } from '@/utils/format'
 
+const saved = useReferenceFavorites()
 const authStore = useAuthStore()
 const favoritesStore = useFavoritesStore()
 const uiStore = useUiStore()
@@ -61,9 +64,25 @@ async function handleConfirmRemove(): Promise<void> {
     <div class="page-header fav-header">
       <div>
         <h1 class="page-title">我的收藏</h1>
-        <p class="page-subtitle">
-          找回你收藏且当前仍处于公开状态的作品。作者撤回后该作品将自动隐藏，重新发布后会以新链接重新出现。
-        </p>
+        <p class="page-subtitle">收集喜欢的画面，随时拿来继续创作。</p>
+      </div>
+      <RouterLink class="btn btn-primary" to="/explore?tab=inspiration">浏览图库 <PhArrowRight /></RouterLink>
+    </div>
+
+    <section class="local">
+      <h2 class="section-title">图库收藏 <span>{{ saved.items.length }}</span></h2>
+      <p>仅保存在当前浏览器，清除网站数据后会移除。</p>
+      <InspirationGallery v-if="saved.items.length" saved-only />
+      <div v-else class="local-empty">
+        <PhBookmarkSimple :size="23" weight="duotone" />
+        在图片右上角点收藏，即可把参考图留在这里。
+      </div>
+    </section>
+
+    <div class="page-header fav-header">
+      <div>
+        <h2 class="section-title">社区收藏</h2>
+        <p class="page-subtitle">随账号同步，仅显示仍在公开分享的作品。</p>
       </div>
       <button
         v-if="authStore.isLoggedIn"
@@ -79,8 +98,8 @@ async function handleConfirmRemove(): Promise<void> {
 
     <div v-if="!authStore.isLoggedIn" class="empty-panel panel">
       <PhBookmarkSimple :size="40" weight="duotone" class="empty-icon" />
-      <h2>登录后查看你的收藏</h2>
-      <p>打开朋友分享的作品并点击收藏，就能随时在这里找到它。</p>
+      <h2>登录后查看社区收藏</h2>
+      <p>登录后可以收藏社区作品和朋友分享的图片。</p>
       <button
         type="button"
         class="btn btn-primary"
@@ -175,6 +194,11 @@ async function handleConfirmRemove(): Promise<void> {
 </template>
 
 <style scoped>
+.local { margin: 30px 0 38px; }
+.local h2 span { font-size: 14px; padding: 3px 10px; margin-left: 6px; border-radius: 18px; background: var(--brand-soft); color: var(--brand-primary); }
+.local p { margin: 6px 0 16px; color: var(--text-secondary); font-size: 14px; }
+.local-empty { display: flex; align-items: center; gap: 10px; padding: 22px; border-radius: 16px; color: var(--brand-soft-text); background: var(--brand-soft); }
+.local-empty svg { flex-shrink: 0; }
 .fav-header {
   display: flex;
   align-items: flex-end;
@@ -184,7 +208,7 @@ async function handleConfirmRemove(): Promise<void> {
 }
 
 .empty-panel {
-  padding: 56px 24px;
+  padding: 32px 20px;
   text-align: center;
   display: flex;
   flex-direction: column;

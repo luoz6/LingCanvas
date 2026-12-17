@@ -1,15 +1,21 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { PhArrowUpRight, PhCaretRight, PhMagicWand, PhX } from '@phosphor-icons/vue'
+import { PhArrowUpRight, PhBookmarkSimple, PhCaretRight, PhMagicWand, PhX } from '@phosphor-icons/vue'
 import { categories, references, referenceApp, referenceImage, type Category, type Reference } from '@/inspiration'
 import { useCreationStore } from '@/stores/creation'
+import { useReferenceFavorites } from '@/stores/referenceFavorites'
 
-defineProps<{ compact?: boolean }>()
+const props = defineProps<{ compact?: boolean; savedOnly?: boolean; nightCollection?: boolean }>()
+const saved = useReferenceFavorites()
 const router = useRouter()
 const creation = useCreationStore()
 const category = ref<Category>('全部')
-const visible = computed(() => references.filter(item => category.value === '全部' || item.category === category.value))
+const visible = computed(() => {
+  if (props.savedOnly) return saved.items
+  if (props.nightCollection) return references.filter(item => ['kyoto', 'neon', 'sparks', 'starlight'].includes(item.id))
+  return references.filter(item => category.value === '全部' || item.category === category.value)
+})
 const selected = ref<Reference>()
 const modal = ref<HTMLDialogElement>()
 const replacing = ref(false)
@@ -44,16 +50,22 @@ function usePrompt() {
       <h2>灵感精选</h2>
       <RouterLink to="/explore?tab=inspiration">全部图库 <PhCaretRight /></RouterLink>
     </div>
-    <div class="categories" role="group" aria-label="参考图分类">
+    <div v-if="!savedOnly && !nightCollection" class="categories" role="group" aria-label="参考图分类">
       <button v-for="name in categories" :key="name" type="button"
               :aria-pressed="category === name" @click="category = name">{{ name }}</button>
     </div>
     <div class="wall">
-      <button v-for="(item, i) in compact ? visible.slice(0,8) : visible" :key="item.id"
-              type="button" class="work" :aria-label="'查看参考图和描述，' + item.title" @click="open(item)">
-        <img :src="referenceImage(item)" :alt="item.title" :loading="i < 4 ? 'eager' : 'lazy'" />
-        <span class="caption"><strong>{{ item.title }}</strong><PhArrowUpRight :size="19" /></span>
-      </button>
+      <article v-for="(item, i) in compact ? visible.slice(0,8) : visible" :key="item.id" class="tile">
+        <button type="button" class="work" :aria-label="'查看参考图和描述，' + item.title" @click="open(item)">
+          <img :src="referenceImage(item)" :alt="item.title" :loading="i < 4 ? 'eager' : 'lazy'" />
+          <span class="caption"><strong>{{ item.title }}</strong><PhArrowUpRight :size="19" /></span>
+        </button>
+        <button type="button" class="bookmark" :aria-pressed="saved.has(item.id)"
+          :title="saved.has(item.id) ? '取消收藏' : '收藏到本机'"
+          :aria-label="(saved.has(item.id) ? '取消收藏' : '收藏') + '，' + item.title" @click="saved.toggle(item.id)">
+          <PhBookmarkSimple :size="20" :weight="saved.has(item.id) ? 'fill' : 'bold'" />
+        </button>
+      </article>
     </div>
     <dialog ref="modal" aria-labelledby="reference-title" @click.self="modal?.close()" @close="selected = undefined">
       <div v-if="selected" class="detail">
@@ -61,6 +73,11 @@ function usePrompt() {
         <div class="description">
           <button type="button" class="close" aria-label="关闭参考图" autofocus @click="modal?.close()"><PhX :size="19" /></button>
           <small>{{ selected.category }}参考图</small>
+          <button type="button" class="save-detail" :aria-pressed="saved.has(selected.id)" @click="saved.toggle(selected.id)">
+            <PhBookmarkSimple :size="18" :weight="saved.has(selected.id) ? 'fill' : 'regular'" />
+            {{ saved.has(selected.id) ? '取消收藏' : '收藏到本机' }}
+          </button>
+          <small v-if="saved.error" role="alert">{{ saved.error }}</small>
           <h2 id="reference-title">{{ selected.title }}</h2>
           <p>{{ selected.prompt }}</p>
           <p v-if="replacing" role="alert" class="notice-banner warning">工作台已有草稿，替换后原描述将丢失。</p>
@@ -88,7 +105,15 @@ function usePrompt() {
 .categories button:hover { color: var(--brand-primary); background: #e6e3fc; }
 .categories button[aria-pressed=true] { color: white; background: #262545; }
 .wall { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 18px; }
-.work { position: relative; overflow: hidden; border-radius: 16px; background: #dddff1; aspect-ratio: 1.15; }
+.tile { position: relative; min-width: 0; }
+.bookmark, .save-detail { display: inline-flex; align-items: center; justify-content: center; border: none; }
+.bookmark { position: absolute; right: 11px; top: 11px; width: 38px; height: 38px; border-radius: 50%;
+  color: #fff; background: #14163399; backdrop-filter: blur(12px); }
+.bookmark:hover, .bookmark[aria-pressed=true] { background: #fff; color: var(--brand-primary); }
+.save-detail { position: absolute; top: 12px; right: 58px; gap: 5px; padding: 0 12px; border-radius: 24px;
+  height: 36px; color: var(--brand-primary); background: #f1efff; font-size: 14px; }
+.save-detail[aria-pressed=true] { background: var(--brand-primary); color: white; }
+.work { width: 100%; display: block; position: relative; overflow: hidden; border-radius: 16px; background: #dddff1; aspect-ratio: 1.15; }
 .work img { width: 100%; height: 100%; object-fit: cover; }
 .caption { position: absolute; inset: auto 0 0; color: white; font-size: 16px; padding: 46px 18px 15px; background: linear-gradient(transparent,rgba(8,9,31,.74)); }
 @media (prefers-reduced-motion: no-preference) {
@@ -114,6 +139,7 @@ dialog::backdrop { background: rgba(15,14,43,.62); }
 @media (max-width: 940px) { .wall { grid-template-columns: repeat(3,minmax(0,1fr)); } }
 @media (max-width: 700px) {
   .wall { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+  .bookmark { right: 7px; top: 7px; }
   .work { border-radius: 12px; aspect-ratio: .88; }
   .caption { font-size: 14px; padding: 38px 12px 9px; }
   .categories { gap: 4px; display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); }

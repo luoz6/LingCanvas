@@ -88,6 +88,7 @@ services:
       AI_WAN_MAX_TASKS: "0"
       AI_WAN_BUDGET_FEN: "0"
       AI_BATCH_ENABLED: ${AI_BATCH_ENABLED:-true}
+      AI_COMMUNITY_RANK_ENABLED: ${AI_COMMUNITY_RANK_ENABLED:-false}
       AI_INBOX_STREAM_ENABLED: ${AI_INBOX_STREAM_ENABLED:-true}
   web-auth:
     <<: *release-runtime

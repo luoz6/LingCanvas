@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { communityTags, fetchCommunityPosts, type CommunityCard } from '@/api/community'
 import { ApiError } from '@/api/http'
 import InspirationGallery from '@/components/InspirationGallery.vue'
-import { PhMagicWand } from '@phosphor-icons/vue'
+import { PhMagicWand, PhFire, PhClock, PhImages, PhBookmarkSimple } from '@phosphor-icons/vue'
 import CommunityThumbnail from '@/components/CommunityThumbnail.vue'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 
@@ -16,7 +16,8 @@ const next = ref<string>()
 const loading = ref(false)
 const error = ref('')
 const rankNotice = ref('')
-const activeSort = ref<'new' | 'hot'>('new')
+const hot = computed(() => !inspiration.value && route.query.sort === 'hot')
+const dataSort = ref<'new' | 'hot'>('new')
 let request: AbortController | undefined
 
 function textQuery(value: unknown): string {
@@ -34,12 +35,12 @@ async function load(append = false, notice = ''): Promise<void> {
   request = current
   loading.value = true
   error.value = ''
-  const sort = append ? activeSort.value : textQuery(route.query.sort) === 'hot' ? 'hot' : 'new'
+  const sort = append ? dataSort.value : textQuery(route.query.sort) === 'hot' ? 'hot' : 'new'
   if (!append) {
     items.value = []
     next.value = undefined
     rankNotice.value = notice
-    activeSort.value = sort
+    dataSort.value = sort
   }
   try {
     const page = await fetchCommunityPosts(textQuery(route.query.category),textQuery(route.query.tag),
@@ -47,9 +48,9 @@ async function load(append = false, notice = ''): Promise<void> {
     if (current.signal.aborted) return
     if (page.fallback) {
       items.value = []
-      rankNotice.value = '热门榜暂不可用，已切换到最新作品。'
+      rankNotice.value = '热门榜暂时不可用，以下为最新作品。'
     }
-    activeSort.value = page.sort ?? sort
+    dataSort.value = page.sort ?? sort
     const known = new Set(items.value.map(item => item.postId))
     items.value.push(...page.items.filter(item => !known.has(item.postId)))
     next.value = page.nextCursor ?? undefined
@@ -67,7 +68,8 @@ async function load(append = false, notice = ''): Promise<void> {
 
 function changeSort(sort: 'new' | 'hot'): void {
   const value = sort === 'hot' ? 'hot' : undefined
-  if (route.query.sort === value) void load()
+  if (inspiration.value) void router.push({ path: '/explore', query: { ...route.query, tab: undefined, sort: value } })
+  else if (route.query.sort === value) void load()
   else void router.replace({ query: { ...route.query, sort: value } })
 }
 
@@ -78,21 +80,23 @@ onScopeDispose(() => request?.abort())
 <template>
   <main class="page-container explore">
     <header class="explore-header">
-      <h1 class="page-title">灵感社区</h1>
-      <RouterLink class="btn btn-primary" to="/create"><PhMagicWand :size="18" />开始创作</RouterLink>
+      <div>
+        <h1 class="page-title">灵感社区</h1>
+        <p class="page-subtitle">发现喜欢的作品，收藏下一次创作的灵感。</p>
+      </div>
+      <div class="actions">
+        <RouterLink class="btn btn-secondary" to="/favorites"><PhBookmarkSimple :size="18" />我的收藏</RouterLink>
+        <RouterLink class="btn btn-primary" to="/create"><PhMagicWand :size="18" />开始创作</RouterLink>
+      </div>
     </header>
-    <nav class="tabs" aria-label="浏览来源">
-      <RouterLink :to="{ path: '/explore', query: { ...route.query, tab: undefined } }"
-        :aria-current="!inspiration ? 'page' : undefined">社区作品</RouterLink>
-      <RouterLink :to="{ path: '/explore', query: { ...route.query, tab: 'inspiration' } }"
-        :aria-current="inspiration ? 'page' : undefined">灵感图库</RouterLink>
-    </nav>
-    <template v-if="!inspiration">
-      <div class="filters" aria-label="筛选作品">
-        <div class="sort-switch" role="group" aria-label="作品排序">
-          <button type="button" class="btn btn-ghost" :aria-pressed="activeSort === 'new'" @click="changeSort('new')">最新</button>
-          <button type="button" class="btn btn-ghost" :aria-pressed="activeSort === 'hot'" @click="changeSort('hot')">热门</button>
-        </div>
+    <div class="toolbar">
+      <nav class="tabs" aria-label="浏览作品">
+        <button type="button" :aria-pressed="!hot && !inspiration" @click="changeSort('new')"><PhClock :size="18" />最新</button>
+        <button type="button" :aria-pressed="hot" @click="changeSort('hot')"><PhFire :size="18" :weight="hot ? 'fill' : 'regular'" />热门</button>
+        <RouterLink :to="{ path: '/explore', query: { ...route.query, tab: 'inspiration' } }"
+          :aria-current="inspiration ? 'page' : undefined"><PhImages :size="18" />灵感图库</RouterLink>
+      </nav>
+      <div v-if="!inspiration" class="filters" aria-label="筛选作品">
         <label>分类
           <select :value="textQuery(route.query.category)" @change="filter('category',$event)">
             <option value="">全部分类</option><option value="ILLUSTRATION">插画</option><option value="PRODUCT">商品</option>
@@ -105,13 +109,19 @@ onScopeDispose(() => request?.abort())
           </select>
         </label>
       </div>
-      <p v-if="rankNotice" class="notice-banner warning" role="status">{{ rankNotice }}</p>
+    </div>
+    <template v-if="!inspiration">
+      <p v-if="rankNotice" class="notice-banner warning" role="status">
+        {{ rankNotice }} <button v-if="hot" type="button" class="btn btn-secondary btn-sm" @click="load()">重试热门榜</button>
+      </p>
+      <p v-else-if="hot && !loading && !error" class="rank-info">按近 7 天的点赞和收藏排序，每 30 秒更新一次。</p>
       <p v-if="loading && !items.length" class="browse-status" role="status">正在加载作品…</p>
       <div v-else-if="!error && !items.length" class="empty" role="status">
         <template v-if="route.query.category || route.query.tag">
-          没有符合筛选条件的作品。<RouterLink to="/explore">清除筛选</RouterLink>
+          没有符合筛选条件的作品。<RouterLink :to="hot ? '/explore?sort=hot' : '/explore'">清除筛选</RouterLink>
         </template>
-        <template v-else>这里还没有公开作品。可以先从下方图库挑选灵感，创作后再决定是否公开。</template>
+        <template v-else-if="hot && !rankNotice">暂无上榜作品，先看看夜色主题的参考图。</template>
+        <template v-else>这里还没有公开作品，欢迎发布第一幅作品。</template>
       </div>
       <ul v-if="items.length" class="gallery-grid">
         <li v-for="(post,index) in items" :key="post.postId" class="gallery-card">
@@ -133,32 +143,42 @@ onScopeDispose(() => request?.abort())
       </div>
     </template>
     <section v-if="inspiration || (!loading && !items.length)" class="references">
-      <h2 v-if="!inspiration">灵感图库</h2>
-      <p>精选参考图，点击查看并使用画面描述。图库独立于社区投稿。</p>
-      <InspirationGallery />
+      <div v-if="!inspiration" class="reference-heading">
+        <h2>{{ hot ? '夜色专题' : '灵感图库' }}</h2>
+        <RouterLink v-if="hot" to="/explore?tab=inspiration">浏览全部图库</RouterLink>
+      </div>
+      <p>点开参考图使用描述，或点右上角的书签收藏到本机。</p>
+      <InspirationGallery :night-collection="hot" />
     </section>
   </main>
 </template>
 
 <style scoped>
-.explore-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px; }
-.tabs { display: flex; gap: 26px; border-bottom: 1px solid var(--border-subtle); }
-.tabs a { padding: 8px 0 11px; color: var(--text-secondary); font-weight: 600; }
-.tabs [aria-current=page] { color: var(--brand-primary); box-shadow: inset 0 -3px var(--brand-primary); }
+.explore-header, .toolbar, .reference-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.explore-header { margin-bottom: 24px; }
+.actions, .tabs, .filters { display: flex; align-items: center; gap: 10px; }
+.toolbar { border-bottom: 1px solid var(--border-subtle); margin-bottom: 18px; }
+.tabs { gap: 24px; }
+.tabs button, .tabs a { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary);
+  border: 0; background: none; padding: 16px 2px; font-weight: 600; }
+.tabs button:hover, .tabs a:hover, .reference-heading a { color: var(--brand-primary); }
+.tabs [aria-current=page], .tabs [aria-pressed=true] { color: var(--brand-primary); box-shadow: inset 0 -3px var(--brand-primary); }
+.rank-info, .reference-heading a { font-size: 14px; }
+.rank-info { color: var(--text-secondary); }
 .references { margin-top: 20px; }
 .references h2 { margin: 0; font-size: 21px; }
 .references p { color: var(--text-secondary); font-size: 14px; margin: 6px 0 16px; }
 .empty { padding: 14px 18px; border-radius: 12px; color: var(--text-secondary); background: var(--brand-soft); }
 .empty a { color: var(--brand-primary); }
 
-.filters { display: flex; flex-wrap: wrap; gap: 12px 16px; padding: 16px 0; margin-bottom: 4px; }
-.sort-switch { display: inline-flex; gap: 4px; }
-.sort-switch button[aria-pressed="true"] { color: var(--brand-primary); box-shadow: inset 0 -2px var(--brand-primary); }
 .filters label { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 14px; }
 .filters select { min-width: 0; min-height: 42px; padding: 7px; font: inherit; border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm); background: var(--bg-surface); color: var(--text-primary); }
 .gallery-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 20px; list-style: none; padding: 0; }
-.gallery-card { min-width: 0; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
+.gallery-caption a::after { content: ""; position: absolute; inset: 0; }
+.gallery-card :deep(.thumbnail-error button) { position: relative; z-index: 1; }
+.gallery-card:focus-within { outline: 2px solid var(--brand-primary); }
+.gallery-card { position: relative; background: white; min-width: 0; overflow: hidden; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); }
 .gallery-caption { display: grid; gap: 6px; padding: 12px; overflow-wrap: anywhere; }
 .gallery-caption h2 { font-size: 16px; margin: 0; }
 .gallery-caption a:hover { text-decoration: underline; }
@@ -166,7 +186,15 @@ onScopeDispose(() => request?.abort())
 .card-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; justify-content: space-between; }
 .gallery-actions { display: flex; justify-content: center; margin-top: 24px; }
 .browse-status { color: var(--text-secondary); padding: 24px 0; }
-@media (max-width: 640px) { .sort-switch { width: 100%; } .filters { gap: 8px; } .filters label { font-size: 13px; gap: 4px; } }
-@media (max-width: 1000px) { .gallery-grid { grid-template-columns: repeat(3,minmax(0,1fr)); } }
-@media (max-width: 640px) { .gallery-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; } }
+@media (max-width: 700px) {
+  .page-subtitle, .actions .btn-secondary { display: none; }
+  .explore-header { margin-bottom: 10px; }
+  .toolbar { padding-bottom: 12px; gap: 12px; }
+  .tabs { gap: 20px; }
+  .tabs button, .tabs a { font-size: 14px; padding: 12px 0; gap: 4px; }
+  .filters { width: 100%; gap: 12px; }
+  .filters label { flex: 1; font-size: 13px; gap: 5px; }
+  .filters select { flex: 1; min-height: 36px; }
+  .gallery-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+}
 </style>

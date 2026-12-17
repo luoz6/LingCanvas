@@ -5,9 +5,11 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { router as appRouter } from '@/router'
 import { useCreationStore } from '@/stores/creation'
 import { references } from '@/inspiration'
+import { useReferenceFavorites } from '@/stores/referenceFavorites'
+import FavoritesView from '@/views/FavoritesView.vue'
 import ExploreView from '@/views/ExploreView.vue'
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => { localStorage.clear(); vi.restoreAllMocks() })
 
 async function openGallery() {
   const request = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -16,6 +18,7 @@ async function openGallery() {
     history: createMemoryHistory(),
     routes: [
       { path: '/explore', name: 'explore', component: ExploreView },
+      { path: '/favorites', component: FavoritesView },
       { path: '/create', component: { template: '<main />' } }
     ]
   })
@@ -78,4 +81,54 @@ it('retires all demo routes while retaining the creative workspace and community
   expect(appRouter.getRoutes().some(route => route.path.startsWith('/demo'))).toBe(false)
   expect(appRouter.resolve('/create').name).toBe('create')
   expect(appRouter.resolve('/explore').name).toBe('explore')
+})
+
+it('shows saved references on a fresh visit without login and synchronizes card and detail controls', async () => {
+  const { wrapper, request, router } = await openGallery()
+  await wrapper.get('.bookmark').trigger('click')
+  expect(wrapper.get('.bookmark').attributes('aria-pressed')).toBe('true')
+  expect(wrapper.find('dialog[open]').exists()).toBe(false)
+  await wrapper.get('.work').trigger('click')
+  expect(wrapper.get('.save-detail').text()).toContain('取消收藏')
+  await wrapper.get('.save-detail').trigger('click')
+  expect(wrapper.get('.bookmark').attributes('aria-pressed')).toBe('false')
+  await wrapper.get('.save-detail').trigger('click')
+  wrapper.unmount()
+  await router.push('/favorites')
+  const page = mount(FavoritesView, { global: { plugins: [createPinia(), router] } })
+  expect(page.findAll('.work')).toHaveLength(1)
+  expect(page.text()).toContain(references[0].title)
+  await page.get('.bookmark').trigger('click')
+  expect(page.findAll('.work')).toHaveLength(0)
+  expect(useReferenceFavorites(createPinia()).items).toHaveLength(0)
+  expect(request).not.toHaveBeenCalled()
+  page.unmount()
+})
+
+it('keeps the last saved state if local storage rejects changes', () => {
+  const saved = useReferenceFavorites(createPinia())
+  saved.toggle(references[0].id)
+  vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('storage blocked') })
+  saved.toggle(references[0].id)
+  expect(saved.items).toHaveLength(1)
+  expect(saved.error).toContain('无法更新')
+})
+
+it('keeps hot selected when ranking falls back and retries the hot endpoint', async () => {
+  const { wrapper, request, router } = await openGallery()
+  request.mockResolvedValueOnce(new Response(JSON.stringify({ items: [], sort: 'new', fallback: 'RANK_UNAVAILABLE' })))
+  await wrapper.findAll('.tabs button')[1].trigger('click')
+  await flushPromises()
+  expect(router.currentRoute.value.query.sort).toBe('hot')
+  expect(wrapper.findAll('.tabs button')[1].attributes('aria-pressed')).toBe('true')
+  expect(wrapper.text()).toContain('热门榜暂时不可用')
+  request.mockResolvedValueOnce(new Response(JSON.stringify({ items: [], sort: 'hot' })))
+  await wrapper.get('.notice-banner button').trigger('click')
+  await flushPromises()
+  expect(request.mock.calls.map(args => args[0])).toEqual(Array(2).fill('/api/community/posts?sort=hot'))
+  expect(wrapper.text()).toContain('暂无上榜作品')
+  expect(wrapper.text()).not.toContain('热门榜暂时不可用')
+  expect(wrapper.findAll('.gallery-card')).toHaveLength(0)
+  expect(wrapper.findAll('.work')).toHaveLength(4)
+  wrapper.unmount()
 })

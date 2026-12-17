@@ -58,11 +58,14 @@ async function loadPersonal(): Promise<void> {
   if (!auth.isLoggedIn || !post.value) return
   const current = new AbortController()
   personalRequest = current
+  interacting.value = true
   try {
     const result = await fetchCommunityPersonal(post.value.postId,current.signal)
     if (!current.signal.aborted) personal.value = result
   } catch (failure) {
     if (!current.signal.aborted) actionMessage.value = formatApiErrorMessage(failure,'暂时无法读取点赞和收藏状态。')
+  } finally {
+    if (!current.signal.aborted) interacting.value = false
   }
 }
 
@@ -93,6 +96,7 @@ async function interact(action: 'like' | 'favorite' | 'remix'): Promise<void> {
       else await removeFavoriteByToken(token,current.signal)
       if (!current.signal.aborted && personal.value) {
         personal.value.favorited = selected
+        ui.pushToast(selected ? '已加入社区收藏' : '已取消收藏', 'success')
         favorites.reset()
       }
     } else {
