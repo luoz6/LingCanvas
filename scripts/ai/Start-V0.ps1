@@ -11,7 +11,7 @@ try {
     # Stop old workers before backfilling their usage and starting the new accounting code.
     docker @composeArgs stop creation
     if ($LASTEXITCODE) { throw 'Could not stop the local Creation service for the budget upgrade.' }
-    Get-Content -Raw -Encoding utf8 sql/ai/10-creation-budget.sql,sql/ai/11-wan-receipt-outcomes.sql,sql/ai/14-creation-fair-dispatch.sql,sql/ai/15-creation-dispatch-admission.sql,sql/ai/16-wan-adaptive-concurrency.sql,sql/ai/17-asset-sharing.sql,sql/ai/18-asset-favorites.sql,sql/ai/19-creation-batches.sql,sql/ai/20-community.sql,sql/ai/21-operations.sql,sql/ai/22-provider-routing.sql,sql/ai/24-reconciliation.sql,sql/ai/25-v6-stability.sql |
+    Get-Content -Raw -Encoding utf8 sql/ai/10-creation-budget.sql,sql/ai/11-wan-receipt-outcomes.sql,sql/ai/14-creation-fair-dispatch.sql,sql/ai/15-creation-dispatch-admission.sql,sql/ai/16-wan-adaptive-concurrency.sql,sql/ai/17-asset-sharing.sql,sql/ai/18-asset-favorites.sql,sql/ai/19-creation-batches.sql,sql/ai/20-community.sql,sql/ai/21-operations.sql,sql/ai/22-provider-routing.sql,sql/ai/24-reconciliation.sql,sql/ai/25-v6-stability.sql,sql/ai/26-community-likes.sql |
         docker @composeArgs exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot'
     if ($LASTEXITCODE) { throw 'Creation schema upgrade failed.' }
     if (!$SkipBuild) {

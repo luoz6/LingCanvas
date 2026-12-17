@@ -277,7 +277,25 @@ class CommunityVisibilityTest {
     }
 
     @Test
-    void concurrentLikesAreUniqueAndTheHotScoreCountsOnlyCurrentPublicationInteractions() throws Exception {
+    void galleryLikesAreIdempotentAndOnlyDiscloseTheCurrentUsersChoice() {
+        var api = new CommunityInteractions(db,tx,json,true);
+        try {
+            assertThrows(ApiException.class,() -> api.likeReference(owner,"invalid"));
+            assertEquals(1,api.likeReference(owner,"aurora").getBody().likeCount());
+            assertEquals(1,api.likeReference(owner,"aurora").getBody().likeCount());
+            assertTrue(api.mine(owner).getBody().get(0).liked());
+            assertFalse(api.mine(owner+1).getBody().get(0).liked());
+            assertFalse(api.counts().getBody().get(0).liked());
+            assertEquals(2,api.likeReference(owner+1,"aurora").getBody().likeCount());
+            assertEquals(1,api.unlikeReference(owner,"aurora").getBody().likeCount());
+            assertEquals(1,api.unlikeReference(owner,"aurora").getBody().likeCount());
+        } finally {
+            db.update("DELETE FROM reference_like WHERE reference_id='aurora' AND user_id IN (?,?)",owner,owner+1);
+        }
+    }
+
+    @Test
+    void concurrentLikesAreUniqueAndHotScoreMatchesCardLikes() throws Exception {
         var live = approve(posts.configure(owner,asset,input(3,0,true)));
         makeThumbnailReady(asset);
         var api = new CommunityInteractions(db,tx,json,true);
@@ -313,13 +331,20 @@ class CommunityVisibilityTest {
         }
         var scoring = new CommunityRank(mock(org.springframework.data.redis.core.StringRedisTemplate.class),json,db,
                 new SimpleMeterRegistry(),true,true,"test");
-        assertEquals(List.of(new CommunityRank.Entry(live.postId(),live.revision(),50)),scoring.scores());
+        assertEquals(List.of(new CommunityRank.Entry(live.postId(),live.revision(),13)),scoring.scores());
         var plan = db.queryForObject("EXPLAIN ANALYZE " + CommunityRank.SCORE_QUERY,String.class);
         assertTrue(plan.contains("actual time"));
         System.out.println("Community rank plan, 13 likes and 23 favorites:\n" + plan);
         assets.removeFavoriteByToken(owner+1,token);
         assertFalse(api.me(owner+1,live.postId()).getBody().favorited());
-        assertEquals(48,scoring.scores().get(0).score());
+        assertEquals(13,scoring.scores().get(0).score());
+        assertEquals(gallery.detail(live.postId()).getBody().card().likeCount(),scoring.scores().get(0).score());
+        assertEquals(List.of(live.postId()),gallery.likedIds(owner+1,live.postId()).getBody());
+        assertTrue(gallery.likedIds(owner+100,live.postId()).getBody().isEmpty());
+        assertEquals(live.postId(),gallery.likes(owner+1,null,20).getBody().items().get(0).postId());
+        db.update("UPDATE community_post SET author_listed=FALSE WHERE post_id=?",id(live.postId()));
+        assertTrue(gallery.likes(owner+1,null,20).getBody().items().isEmpty());
+        assertTrue(gallery.likedIds(owner+1,live.postId()).getBody().isEmpty());
         scoring.stop();
     }
 

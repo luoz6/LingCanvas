@@ -20,6 +20,8 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.web.bind.annotation.RequestHeader;
+import static com.lingcanvas.ai.trade.Trade.USER;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -82,6 +84,37 @@ class CommunityGallery {
         }
         var listing = "hot".equals(sort) ? hot(category,tag,cursor,limit) : latest(category,tag,cursor,limit,null);
         return ResponseEntity.ok().header("Cache-Control",CACHE).body(listing);
+    }
+
+    @GetMapping("/api/community/likes")
+    ResponseEntity<Listing> likes(@RequestHeader(USER) long user, @RequestParam(name="cursor",required=false) String cursor,
+                                  @RequestParam(name="limit",defaultValue="20") int limit) {
+        if (!enabled) throw notFound();
+        if (limit < 1 || limit > 50) throw new ApiException(BAD_REQUEST,"INVALID_ARGUMENT","分页大小无效。",null);
+        String scope = "community:likes:v1";
+        var after = cursors.position(user,scope,cursor,limit);
+        var items = db.query(CARD + PUBLIC_POST + """
+                AND EXISTS(SELECT 1 FROM post_like l WHERE l.user_id=? AND l.post_id=p.post_id)
+                AND (p.published_at<? OR (p.published_at=? AND p.post_id<?))
+                ORDER BY p.published_at DESC,p.post_id DESC LIMIT ?
+                """, (r,n) -> card(r),user,after.at(),after.at(),after.id(),limit+1);
+        var page = cursors.page(user,scope,items,limit);
+        return ResponseEntity.ok().header("Cache-Control",CACHE).body(new Listing(page.items(),page.nextCursor(),"new",null));
+    }
+
+    @GetMapping("/api/community/liked-ids")
+    ResponseEntity<List<String>> likedIds(@RequestHeader(USER) long user, @RequestParam("ids") String ids) {
+        if (!enabled) throw notFound();
+        if (!ids.matches("[1-9][0-9]{0,18}(,[1-9][0-9]{0,18}){0,49}"))
+            throw new ApiException(BAD_REQUEST,"INVALID_ARGUMENT","作品编号无效。",null);
+        var values = new ArrayList<Object>();
+        values.add(user);
+        for (String post : ids.split(",")) values.add(id(post));
+        var marks = String.join(",",Collections.nCopies(values.size()-1,"?"));
+        var liked = db.queryForList("SELECT p.post_id " + PUBLIC_POST
+                + " AND EXISTS(SELECT 1 FROM post_like l WHERE l.user_id=? AND l.post_id=p.post_id)"
+                + " AND p.post_id IN (" + marks + ")",String.class,values.toArray());
+        return ResponseEntity.ok().header("Cache-Control",CACHE).body(liked);
     }
 
     private Listing latest(String category, String tag, String cursor, int limit, String fallback) {

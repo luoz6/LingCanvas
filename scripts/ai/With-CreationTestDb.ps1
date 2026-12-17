@@ -59,7 +59,8 @@ try {
         docker exec -i $container sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -utask_test --default-character-set=utf8mb4'
     if ($LASTEXITCODE) { throw 'Test reconciliation migration failed' }
     $stabilityUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/25-v6-stability.sql"
-    @($stabilityUpgrade,$stabilityUpgrade) |
+    $likesUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/26-community-likes.sql"
+    @($stabilityUpgrade,$stabilityUpgrade,$likesUpgrade,$likesUpgrade) |
         docker exec -i $container sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -utask_test --default-character-set=utf8mb4'
     if ($LASTEXITCODE) { throw 'Test V6 stability migration failed' }
     & $Run

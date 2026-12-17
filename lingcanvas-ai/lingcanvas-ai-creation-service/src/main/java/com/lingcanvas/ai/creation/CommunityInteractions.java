@@ -41,6 +41,59 @@ class CommunityInteractions {
         this.enabled = enabled;
     }
 
+    // Only shipped reference IDs are eligible. Never accept arbitrary client-defined counters.
+    static final java.util.Set<String> REFERENCES = java.util.Set.of(
+            "starlight", "audio", "bouquet", "boat", "fox", "kyoto",
+            "amber", "pigment", "poppies", "facets", "tabby", "time",
+            "neon", "grove", "tide", "bird", "sneaker", "ridge",
+            "city", "sparks", "fern", "refuge", "river", "highland",
+            "aurora", "acorn", "curve", "liquid", "instant", "shore",
+            "elephant", "portal", "sage", "canyon", "skyline", "lion",
+            "folds", "lens", "velvet", "westminster", "forage", "spectrum",
+            "latte", "midnight", "studio", "scraps", "mirror", "avenue");
+
+    record ReferenceCount(String id, long likeCount, boolean liked) {}
+
+    @GetMapping("/api/community/references")
+    ResponseEntity<java.util.List<ReferenceCount>> counts() {
+        return referenceCounts(null);
+    }
+
+    @GetMapping("/api/community/references/me")
+    ResponseEntity<java.util.List<ReferenceCount>> mine(@RequestHeader(USER) long user) {
+        return referenceCounts(user);
+    }
+
+    private ResponseEntity<java.util.List<ReferenceCount>> referenceCounts(Long user) {
+        requireEnabled();
+        return response(db.query("""
+                SELECT reference_id, COUNT(*), MAX(user_id=?) FROM reference_like GROUP BY reference_id
+                """, (r,n) -> new ReferenceCount(r.getString(1),r.getLong(2),r.getBoolean(3)),user));
+    }
+
+    @PutMapping("/api/community/references/{referenceId}/like")
+    ResponseEntity<Like> likeReference(@RequestHeader(USER) long user, @PathVariable("referenceId") String reference) {
+        return response(changeReference(user,reference,true));
+    }
+
+    @DeleteMapping("/api/community/references/{referenceId}/like")
+    ResponseEntity<Like> unlikeReference(@RequestHeader(USER) long user, @PathVariable("referenceId") String reference) {
+        return response(changeReference(user,reference,false));
+    }
+
+    private Like changeReference(long user, String reference, boolean liked) {
+        requireEnabled();
+        if (!REFERENCES.contains(reference)) throw CommunityGallery.notFound();
+        return tx.execute(status -> {
+            if (liked) db.update("""
+                    INSERT INTO reference_like(reference_id,user_id) VALUES (?,?)
+                    ON DUPLICATE KEY UPDATE user_id=reference_like.user_id
+                    """,reference,user);
+            else db.update("DELETE FROM reference_like WHERE reference_id=? AND user_id=?",reference,user);
+            return new Like(liked,db.queryForObject("SELECT COUNT(*) FROM reference_like WHERE reference_id=?",Long.class,reference));
+        });
+    }
+
     @GetMapping(POST + "/me")
     ResponseEntity<Personal> me(@RequestHeader(USER) long user, @PathVariable("postId") String postId) {
         requireEnabled();

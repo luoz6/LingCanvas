@@ -74,11 +74,13 @@
 
 **缩略图**　创建申请时登记缩略图任务，后台每次领取一条，租约 60 秒。最长边 480 px，保持比例，转 JPEG 并去除元数据。仅解码本服务生成且已校验的 PNG。失败按 1、5、30 分钟重试，仍失败标记待处理。审核通过但缩略图未就绪时暂不进入列表，作者页显示处理中。生成不计用户点数。
 
-**Redis 接入**　在 [Creation POM](../lingcanvas-ai/lingcanvas-ai-creation-service/pom.xml) 引入 Spring Data Redis，按[部署配置](../deploy/ai/compose.yaml)接入普通 `redis`，保留 `campaign-redis` 专用于活动。榜单键为 `lc:{env}:community:rank:{snapshotId}`，另设 current 指针。先完整写入带过期时间的快照再切换指针。初始连接超时 500 ms，命令超时 200 ms。`AI_COMMUNITY_RANK_ENABLED=false` 时跳过 Redis 榜单读写，最新列表仍可用。只缓存候选 ID、排序值和版本，不缓存授权结论。
+**Redis 接入**　在 [Creation POM](../lingcanvas-ai/lingcanvas-ai-creation-service/pom.xml) 引入 Spring Data Redis，按[部署配置](../deploy/ai/compose.yaml)接入普通 `redis`，保留 `campaign-redis` 专用于活动。榜单键为 `lc:{env}:community:rank:likes:{snapshotId}`，另设 current 指针。先完整写入带过期时间的快照再切换指针。初始连接超时 500 ms，命令超时 200 ms。`AI_COMMUNITY_RANK_ENABLED=false` 时跳过 Redis 榜单读写，最新列表仍可用。只缓存候选 ID、排序值和版本，不缓存授权结论。
 
-**榜单**　最新列表以 `published_at,post_id` 倒序。热门每 5 分钟按 UTC 快照重算，分数为最近 7 天仍有效的不同用户点赞数加两倍收藏数，排除作者本人和本次上架前的互动。只取已上架候选，按分数、上架时间、ID 倒序保存前 500 个至 Redis，按分类标签从候选过滤。快照保留 15 分钟，游标带快照号与排名。翻页过滤下架项后向后补齐，快照失效返回 `409 RANK_EXPIRED` 并回到第一页。Redis 不可用时明确切到最新并重置游标。点赞数实时按关系表汇总，热榜允许 5 分钟延迟。
+**榜单**　最新列表以 `published_at,post_id` 倒序。热门每 30 秒按当前点赞总数重算，分数与卡片上的点赞数使用相同口径。只取已上架候选，按分数、上架时间、ID 倒序保存前 500 个至 Redis，按分类标签从候选过滤。快照保留 15 分钟，游标带快照号与排名。翻页过滤下架项后向后补齐，快照失效返回 `409 RANK_EXPIRED` 并回到第一页。Redis 不可用时明确切到最新并重置游标。点赞数实时按关系表汇总，热榜按快照刷新。
 
-**聚合与索引**　在 `20-community.sql` 增加 `asset_favorite(created_at,asset_id,user_id)` 和 `post_like(created_at,post_id,user_id)` 覆盖索引。按同一统计时点分别聚合点赞和收藏，前者按 post_id 分组，后者按 asset_id 分组，再与当前帖子做一对一合并，缺失按零计。两路都限定在最近 7 天与本次上架时间的交集，排除作者。禁止先连接两张互动明细表再汇总。用代表性数据记录 EXPLAIN ANALYZE 的实际扫描行数与耗时。
+**聚合与索引**　按 post_id 汇总 post_like 的有效记录，主键保证每个账号对每个作品最多计一票。收藏独立保存。运行 `26-community-likes.sql` 新增用户维度索引和图库点赞表。个人空间通过 `GET /api/community/likes` 分页查看仍公开的已赞作品，列表通过 `GET /api/community/liked-ids?ids=...` 一次查询最多 50 条作品的个人点赞状态。
+
+**图库**　公开计数通过 `GET /api/community/references` 获取，登录后使用 `GET /api/community/references/me` 同时获取当前账号的点赞状态。账号通过 `PUT/DELETE /api/community/references/{referenceId}/like` 点赞和取消。新增素材时需要同步维护前端图库和服务端允许的编号。图库与社区分别排名。游客对图库的点赞保存在本机，不上传或合并到账号。旧的 `/favorites` 重定向到 `/space?tab=favorites`。
 
 **执行隔离**　缩略图使用独立有界执行器，首轮两线程、等待队列 8 项。只领取可执行数量，满载时保留待处理状态，禁止调度线程代做。榜单每次只允许一个实例重算，领取定时租约后执行，失败保留未过期快照。通知、榜单和缩略图事务结束后再交给外部 I/O。
 
@@ -104,5 +106,5 @@
 | V5-05 | 未登录提示登录，同款无授权返回 404。点击授权同款只生成草稿，收集响应字段确认无内部参数 |
 | V5-06 | 三个子任务同时结束，重启扫描器后只出现一条批次消息。断网后恢复能从列表补齐。账号切换无跨用户消息 |
 | V5-07 | 390 px 宽度可操作点赞、取消、同款和撤回。20 张卡片首屏请求不下载原图，缩略图失败可重试 |
-| V5-08 | 同一作品有 10 个有效点赞和 20 个有效收藏，得分 50。作者、过期互动和上次发布期间的记录不计。记录索引计划，榜单写入失败不发布半份快照 |
+| V5-08 | 同一作品有 13 个点赞和 23 个收藏，得分 13。取消收藏后得分仍为 13。记录索引计划，榜单写入失败不发布半份快照 |
 | V5-09 | 同一账号向两个实例并发发起三条通知流，最多两条成功。断线后名额可回收，迟到清理不影响新连接。模拟限频组件和榜单分别故障，验证降级、撤回和权限边界 |

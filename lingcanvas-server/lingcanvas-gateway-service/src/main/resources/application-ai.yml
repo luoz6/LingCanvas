@@ -179,7 +179,7 @@ spring:
             ai-error-format: v4
             ai-community-list: true
           predicates:
-            - Path=/api/community/posts
+            - Path=/api/community/posts,/api/community/references
             - Method=GET
         - id: ai-community-post
           uri: http://creation:16104
@@ -196,7 +196,7 @@ spring:
             ai-error-format: v4
             ai-community-interaction: true
           predicates:
-            - Path=/api/community/posts/{postId}/me,/api/community/posts/{postId}/recipe
+            - Path=/api/community/posts/{postId}/me,/api/community/posts/{postId}/recipe,/api/community/likes,/api/community/liked-ids,/api/community/references/me
             - Method=GET
         - id: ai-community-like
           uri: http://creation:16104
@@ -205,7 +205,7 @@ spring:
             ai-error-format: v4
             ai-community-interaction: true
           predicates:
-            - Path=/api/community/posts/{postId}/like
+            - Path=/api/community/posts/{postId}/like,/api/community/references/{referenceId}/like
             - Method=PUT,DELETE
         - id: ai-community-author-read
           uri: http://creation:16104

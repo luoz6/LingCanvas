@@ -34,28 +34,11 @@ class CommunityRank {
             if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end
             return 0
             """,Long.class);
-    // Aggregate each relationship independently before joining, including only the current publication period.
+    // Use exactly the count displayed on the card. Bookmarks are private and do not affect rank.
     static final String SCORE_QUERY = """
-            WITH visible AS (
-                SELECT p.post_id,p.asset_id,p.author_id,p.revision,p.published_at
+            SELECT p.post_id,p.revision,(SELECT COUNT(*) FROM post_like l WHERE l.post_id=p.post_id) AS score
             """ + CommunityGallery.PUBLIC_POST + """
-            ), likes AS (
-                SELECT l.post_id,COUNT(*) n FROM post_like l
-                JOIN visible v ON v.post_id=l.post_id
-                WHERE l.created_at>=UTC_TIMESTAMP(3)-INTERVAL 7 DAY AND l.created_at<=UTC_TIMESTAMP(3)
-                  AND l.created_at>=v.published_at AND l.user_id<>v.author_id
-                GROUP BY l.post_id
-            ), favorites AS (
-                SELECT f.asset_id,COUNT(*) n FROM asset_favorite f
-                JOIN visible v ON v.asset_id=f.asset_id
-                WHERE f.created_at>=UTC_TIMESTAMP(3)-INTERVAL 7 DAY AND f.created_at<=UTC_TIMESTAMP(3)
-                  AND f.created_at>=v.published_at AND f.user_id<>v.author_id
-                GROUP BY f.asset_id
-            )
-            SELECT v.post_id,v.revision,COALESCE(l.n,0)+2*COALESCE(f.n,0) AS score
-              FROM visible v LEFT JOIN likes l ON l.post_id=v.post_id
-              LEFT JOIN favorites f ON f.asset_id=v.asset_id
-             ORDER BY score DESC,v.published_at DESC,v.post_id DESC LIMIT 500
+            ORDER BY score DESC,p.published_at DESC,p.post_id DESC LIMIT 500
             """;
 
     record Entry(String postId, long revision, long score) {}
@@ -75,7 +58,7 @@ class CommunityRank {
         this.json = json;
         this.db = db;
         this.enabled = community && rank;
-        this.prefix = "lc:" + environment + ":community:rank:";
+        this.prefix = "lc:" + environment + ":community:rank:likes:";
         workers.bindMetrics(metrics);
     }
 
