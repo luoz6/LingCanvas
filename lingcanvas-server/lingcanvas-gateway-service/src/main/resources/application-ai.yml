@@ -1,0 +1,300 @@
+# No generic service discovery routes. Internal calls stay behind the gateway.
+# New V4 routes opt in to structured gateway errors with ai-error-format: v4.
+spring:
+  cloud:
+    sentinel:
+      enabled: true
+    gateway:
+      discovery:
+        locator:
+          enabled: false
+      routes:
+        - id: ai-login
+          uri: http://user:6082
+          metadata:
+            signed-login: true
+          predicates:
+            - Path=/lingcanvas/user/user/login,/lingcanvas/user/user/register/phone
+            - Method=POST
+          filters:
+            - StripPrefix=2
+        - id: ai-catalog
+          uri: http://campaign:16101
+          metadata:
+            ai-access: public
+          predicates:
+            - Path=/api/applications,/api/packages,/api/campaigns
+            - Method=GET
+        - id: ai-purchase-submit
+          uri: http://campaign:16101
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/purchases
+            - Method=POST
+        - id: ai-ops-read
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/ops/me,/api/ops/overview,/api/ops/filters,/api/ops/tasks,/api/ops/tasks/{id},/api/ops/audit,/api/ops/channels,/api/ops/discrepancies,/api/ops/discrepancies/{id}
+            - Method=GET
+        - id: ai-ops-reconciliation-write
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/ops/discrepancies/{id}/recheck,/api/ops/discrepancies/{id}/escalate
+            - Method=POST
+        - id: ai-ops-channel-write
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/ops/channels/{id}
+            - Method=PUT
+        - id: ai-ops-price-write
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/ops/models/{id}/prices
+            - Method=POST
+        - id: ai-ops-review-read
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/ops/reviews,/api/ops/reviews/{kind}/{id},/api/ops/reviews/{kind}/{id}/image
+            - Method=GET
+        - id: ai-ops-review-decision
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/ops/reviews/{kind}/{id}/decision
+            - Method=POST
+        - id: ai-asset-appeal
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/assets/{id}/sharing/resubmit
+            - Method=POST
+        - id: ai-purchase-history
+          uri: http://campaign:16101
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/purchases
+            - Method=GET
+        - id: ai-purchase-status
+          uri: http://campaign:16101
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/purchases/{requestId}
+            - Method=GET
+        - id: ai-payments
+          uri: http://order:16102
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/orders/{orderNo}/payments
+            - Method=POST
+        - id: ai-cancellations
+          uri: http://order:16102
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/orders/{orderNo}/cancel
+            - Method=POST
+        - id: ai-credits
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/credits,/api/credits/ledger
+            - Method=GET
+        - id: ai-templates
+          uri: http://creation:16104
+          metadata:
+            ai-access: public
+            ai-error-format: v4
+          predicates:
+            - Path=/api/templates
+            - Method=GET
+        - id: ai-template-models
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/templates/{templateId}/models
+            - Method=GET
+        - id: ai-batch-preview
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/batches/preview
+            - Method=POST
+        - id: ai-batch-submit
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/batches
+            - Method=POST
+        - id: ai-batch-read
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/batches,/api/batches/by-request/{requestId},/api/batches/{batchId},/api/batches/{batchId}/archive,/api/assets,/api/assets/{assetId}/recipe,/api/tasks/{taskId}/recipe
+            - Method=GET
+        - id: ai-batch-cancel
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/batches/{batchId}/cancel
+            - Method=POST
+        - id: ai-community-posts
+          uri: http://creation:16104
+          metadata:
+            ai-access: public
+            ai-error-format: v4
+            ai-community-list: true
+          predicates:
+            - Path=/api/community/posts
+            - Method=GET
+        - id: ai-community-post
+          uri: http://creation:16104
+          metadata:
+            ai-access: public
+            ai-error-format: v4
+          predicates:
+            - Path=/api/community/posts/{postId},/api/community/posts/{postId}/thumb
+            - Method=GET
+        - id: ai-community-interaction-read
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+            ai-community-interaction: true
+          predicates:
+            - Path=/api/community/posts/{postId}/me,/api/community/posts/{postId}/recipe
+            - Method=GET
+        - id: ai-community-like
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+            ai-community-interaction: true
+          predicates:
+            - Path=/api/community/posts/{postId}/like
+            - Method=PUT,DELETE
+        - id: ai-community-author-read
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/assets/{assetId}/post
+            - Method=GET
+        - id: ai-community-application
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+            ai-community-application: true
+          predicates:
+            - Path=/api/assets/{assetId}/post
+            - Method=PUT
+        - id: ai-inbox-stream
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+            response-timeout: -1
+          predicates:
+            - Path=/api/messages/stream
+            - Method=GET
+        - id: ai-inbox-list
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/messages
+            - Method=GET
+        - id: ai-inbox-read
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/messages/{messageId}/read
+            - Method=PUT
+        - id: ai-model-capabilities
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+            ai-error-format: v4
+          predicates:
+            - Path=/api/models/{modelId}/capabilities
+            - Method=GET
+        - id: ai-creation-read
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/models/*/quote,/api/tasks,/api/tasks/*,/api/assets/*,/api/assets/*/sharing,/api/favorites
+            - Method=GET
+        - id: ai-creation-write
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/tasks,/api/tasks/*/cancel,/api/assets/*/sharing/submit,/api/assets/*/sharing/publish,/api/assets/*/sharing/withdraw
+            - Method=POST
+        - id: ai-favorite-save
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/shared-assets/*/favorite
+            - Method=PUT,DELETE
+        - id: ai-favorite-remove
+          uri: http://creation:16104
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/favorites/*
+            - Method=DELETE
+        - id: ai-shared-asset
+          uri: http://creation:16104
+          metadata:
+            ai-access: public
+          predicates:
+            - Path=/api/shared-assets/*
+            - Method=GET
+allow:
+  normal:
+    access: false
+knife4j:
+  gateway:
+    enabled: false

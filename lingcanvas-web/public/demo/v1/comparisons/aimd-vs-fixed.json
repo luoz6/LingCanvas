@@ -1,0 +1,265 @@
+{
+  "source": "ISOLATED_TEST",
+  "unit": "round",
+  "load": "28 个任务同时入队，共用硬上限 4。模拟上游容量在第 5 至第 8 轮从 3 降至 1，其余轮次为 3。",
+  "variants": [
+    {
+      "parameters": "固定并发上限 4。",
+      "algorithm": "FIXED",
+      "rounds": [
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 1,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 2,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 3,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 4,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 5,
+          "throttled": 3,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 6,
+          "throttled": 3,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 7,
+          "throttled": 3,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 8,
+          "throttled": 3,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 9,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 10,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 11,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 2,
+          "subject": null,
+          "seq": 12,
+          "throttled": 0,
+          "submitted": 2
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 13,
+          "throttled": 0,
+          "submitted": 1
+        }
+      ],
+      "summary": {
+        "waitP95": 11,
+        "completed": 28.0,
+        "submitted": 47.0,
+        "throttled": 19.0
+      }
+    },
+    {
+      "parameters": "每成功 2 次可升额，429 后延迟两个轮次恢复升额。",
+      "algorithm": "AIMD",
+      "rounds": [
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 1,
+          "throttled": 0,
+          "submitted": 1
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 2,
+          "throttled": 0,
+          "submitted": 1
+        },
+        {
+          "wait": null,
+          "completed": 2,
+          "subject": null,
+          "seq": 3,
+          "throttled": 0,
+          "submitted": 2
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 4,
+          "throttled": 0,
+          "submitted": 3
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 5,
+          "throttled": 3,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 6,
+          "throttled": 1,
+          "submitted": 2
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 7,
+          "throttled": 0,
+          "submitted": 1
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 8,
+          "throttled": 0,
+          "submitted": 1
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 9,
+          "throttled": 0,
+          "submitted": 1
+        },
+        {
+          "wait": null,
+          "completed": 2,
+          "subject": null,
+          "seq": 10,
+          "throttled": 0,
+          "submitted": 2
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 11,
+          "throttled": 0,
+          "submitted": 3
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 12,
+          "throttled": 1,
+          "submitted": 4
+        },
+        {
+          "wait": null,
+          "completed": 2,
+          "subject": null,
+          "seq": 13,
+          "throttled": 0,
+          "submitted": 2
+        },
+        {
+          "wait": null,
+          "completed": 2,
+          "subject": null,
+          "seq": 14,
+          "throttled": 0,
+          "submitted": 2
+        },
+        {
+          "wait": null,
+          "completed": 3,
+          "subject": null,
+          "seq": 15,
+          "throttled": 0,
+          "submitted": 3
+        },
+        {
+          "wait": null,
+          "completed": 1,
+          "subject": null,
+          "seq": 16,
+          "throttled": 0,
+          "submitted": 1
+        }
+      ],
+      "summary": {
+        "waitP95": 14,
+        "completed": 28.0,
+        "submitted": 33.0,
+        "throttled": 5.0
+      }
+    }
+  ],
+  "id": "aimd-vs-fixed",
+  "reportId": "adaptive-concurrency"
+}

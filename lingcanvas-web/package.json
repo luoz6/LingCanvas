@@ -1,0 +1,27 @@
+{
+  "name": "lingcanvas-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5173 --host 127.0.0.1",
+    "build": "node scripts/validate-demo.mjs && vue-tsc -b && vite build",
+    "preview": "vite preview --port 4173",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@phosphor-icons/vue": "^2.2.0",
+    "pinia": "^2.3.1",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "@vue/test-utils": "^2.6.0",
+    "happy-dom": "^21.0.4",
+    "typescript": "~5.7.3",
+    "vite": "^6.1.1",
+    "vitest": "^5.1.2",
+    "vue-tsc": "^2.2.2"
+  }
+}

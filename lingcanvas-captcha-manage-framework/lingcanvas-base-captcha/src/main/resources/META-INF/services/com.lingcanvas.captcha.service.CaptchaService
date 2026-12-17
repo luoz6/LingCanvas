@@ -1,0 +1,3 @@
+com.lingcanvas.captcha.service.impl.BlockPuzzleCaptchaServiceImpl
+com.lingcanvas.captcha.service.impl.ClickWordCaptchaServiceImpl
+com.lingcanvas.captcha.service.impl.DefaultCaptchaServiceImpl

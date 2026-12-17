@@ -1,0 +1,78 @@
+{
+  "id": "unknown-receipt",
+  "source": "ILLUSTRATION",
+  "unit": "round",
+  "initial": {
+    "available": 100,
+    "frozen": 0,
+    "consumed": 0
+  },
+  "events": [
+    {
+      "seq": 1,
+      "at": 0,
+      "service": "Creation",
+      "action": "TASK_ACCEPTED",
+      "ref": "T1",
+      "delta": [
+        -10,
+        10,
+        0
+      ]
+    },
+    {
+      "seq": 2,
+      "at": 1,
+      "service": "Creation",
+      "action": "CLAIMED",
+      "ref": "T1",
+      "delta": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "seq": 3,
+      "at": 2,
+      "service": "Provider",
+      "action": "RESULT_UNKNOWN",
+      "ref": "T1",
+      "delta": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "seq": 4,
+      "at": 3,
+      "service": "Creation",
+      "action": "VERIFICATION_EXPIRED",
+      "ref": "T1",
+      "delta": [
+        10,
+        -10,
+        0
+      ]
+    },
+    {
+      "seq": 5,
+      "at": 4,
+      "service": "Provider",
+      "action": "LATE_RECEIPT",
+      "ref": "T1",
+      "delta": [
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "assertions": {
+    "available": 100,
+    "frozen": 0,
+    "consumed": 0
+  },
+  "reportId": null
+}

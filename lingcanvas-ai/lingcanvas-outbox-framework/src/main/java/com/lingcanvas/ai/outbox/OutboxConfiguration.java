@@ -1,0 +1,33 @@
+package com.lingcanvas.ai.outbox;
+
+import com.lingcanvas.ai.mq.RocketTransport;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.rocketmq.client.apis.ClientException;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+@Configuration(proxyBeanMethods = false)
+@EnableScheduling
+public class OutboxConfiguration {
+    @Bean
+    RocketTransport rocketTransport(@Value("${ai.rocketmq.endpoints}") String endpoints,
+                                    @Value("${ai.rocketmq.tls:false}") boolean tls) throws ClientException {
+        return new RocketTransport(endpoints, tls);
+    }
+
+    @Bean(destroyMethod = "close")
+    OutboxRelay outboxRelay(JdbcTemplate jdbc, PlatformTransactionManager manager, RocketTransport transport) {
+        return new OutboxRelay(jdbc, new TransactionTemplate(manager), transport);
+    }
+
+    @Bean
+    LocalEvents localEvents(JdbcTemplate jdbc, ObjectMapper mapper, OutboxRelay relay,
+                            PlatformTransactionManager manager) {
+        return new LocalEvents(jdbc, mapper, relay, new TransactionTemplate(manager));
+    }
+}

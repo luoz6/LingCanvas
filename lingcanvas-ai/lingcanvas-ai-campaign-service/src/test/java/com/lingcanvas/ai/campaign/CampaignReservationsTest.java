@@ -1,0 +1,322 @@
+package com.lingcanvas.ai.campaign;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lingcanvas.ai.outbox.CampaignOutboxFixture;
+import com.lingcanvas.ai.trade.TradeMessages;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import java.util.ArrayList;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
+
+import static com.lingcanvas.ai.trade.Trade.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+@EnabledIfEnvironmentVariable(named="AI_CREATION_TEST_PORT",matches="[0-9]+")
+class CampaignReservationsTest {
+    private final long campaign=id(newId());
+    private final long product=id(newId());
+    private final long user=id(newId());
+    private final CampaignAdmission admission=mock(CampaignAdmission.class);
+    private final CampaignOrders orders=mock(CampaignOrders.class);
+    private HikariDataSource dataSource;
+    private JdbcTemplate db;
+    private TransactionTemplate tx;
+    private PurchaseController purchases;
+    private ReservationEvents outcomes;
+    private ReservationRecovery recovery;
+    private PurchaseController.Purchase quote;
+    private java.util.concurrent.ExecutorService lookups;
+
+    @BeforeEach
+    void setUp() {
+        var pool=new HikariConfig();
+        pool.setJdbcUrl("jdbc:mysql://127.0.0.1:"+System.getenv("AI_CREATION_TEST_PORT")
+                +"/ai_campaign_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&allowPublicKeyRetrieval=true&useSSL=false");
+        pool.setUsername("task_test");
+        pool.setPassword(System.getenv("AI_CREATION_TEST_PASSWORD"));
+        pool.setMaximumPoolSize(32);
+        pool.setMinimumIdle(2);
+        dataSource=new HikariDataSource(pool);
+        db=new JdbcTemplate(dataSource);
+        tx=new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        var json=new ObjectMapper().findAndRegisterModules();
+        var outbox=CampaignOutboxFixture.create(db,json,tx);
+        var messages=new TradeMessages(null,outbox,json);
+        purchases=new PurchaseController(db,tx,outbox,json,orders,new CampaignReservations(db),admission);
+        outcomes=new ReservationEvents(db,messages);
+        lookups=new RecoveryScheduling().reservationLookups();
+        recovery=new ReservationRecovery(db,tx,messages,orders,outcomes,lookups,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        quote=new PurchaseController.Purchase("SECKILL",Long.toString(product),Long.toString(campaign),1L,45L);
+        db.update("INSERT INTO credit_package(package_id,price_fen,credits,status) VALUES (?,100,20,'ACTIVE')",product);
+        db.update("""
+                INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                VALUES (?,?,1,UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
+                """,campaign,product);
+    }
+
+    @AfterEach
+    void clear() {
+        if (lookups!=null) lookups.shutdownNow();
+        if (dataSource==null) return;
+        try {
+            db.update("DELETE e FROM outbox_event e JOIN purchase_request p ON e.biz_id=CAST(p.purchase_no AS CHAR) WHERE p.package_id=?",product);
+            db.update("DELETE e FROM reservation_exception e JOIN campaign_reservation r USING(reservation_id) WHERE r.campaign_id=?",campaign);
+            db.update("DELETE FROM campaign_reservation WHERE campaign_id=?",campaign);
+            db.update("DELETE FROM campaign_user_quota WHERE campaign_id=?",campaign);
+            db.update("DELETE FROM purchase_request WHERE package_id=?",product);
+            db.update("DELETE FROM campaign WHERE package_id=?",product);
+            db.update("DELETE FROM credit_package WHERE package_id=?",product);
+        } finally {
+            dataSource.close();
+        }
+    }
+
+    private String reserve(String key) {
+        return purchases.submit(user,key,quote).purchaseNo();
+    }
+
+    private String reservation(String purchase) {
+        return db.queryForObject("SELECT reservation_id FROM purchase_request WHERE purchase_no=?",String.class,id(purchase));
+    }
+
+    private long available() {
+        return db.queryForObject("SELECT available FROM campaign WHERE campaign_id=?",Long.class,campaign);
+    }
+
+    private void observe(String purchase,String reservation,String order,String status) {
+        when(orders.lookup(purchase,user)).thenReturn(new OrderView(order,status,"NONE",null,45,20,reservation));
+        db.update("UPDATE campaign_reservation SET next_check_at='2000-01-01' WHERE reservation_id=?",id(reservation));
+        recovery.scan();
+    }
+
+    @Test
+    void idempotentRetryBypassesLimiterButDuplicateEligibilityDoesNotConsumeStock() {
+        String purchase=reserve("first");
+        verify(admission).take(campaign);
+        doThrow(new ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                "CAMPAIGN_ADMISSION_UNAVAILABLE")).when(admission).take(campaign);
+        assertEquals(purchase,reserve("first"));
+        verify(admission,times(1)).take(campaign);
+        assertEquals(0,available());
+        assertEquals(45,db.queryForObject("""
+                SELECT snapshot->>'$.amountFen' FROM purchase_request WHERE purchase_no=?
+                """,Long.class,id(purchase)));
+        assertEquals("CAMPAIGN_ADMISSION_UNAVAILABLE",
+                assertThrows(ResponseStatusException.class,()->reserve("new")).getReason());
+        reset(admission);
+        assertEquals("ALREADY_RESERVED",assertThrows(ResponseStatusException.class,()->reserve("new")).getReason());
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM purchase_request WHERE package_id=?",Integer.class,product));
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM outbox_event WHERE topic=? AND biz_id=?",Integer.class,CREATE,purchase));
+    }
+
+    @Test
+    void campaignPriceChangeRequiresFreshQuoteAndPreservesExistingAcceptedSnapshot() {
+        String existing=reserve("before-price-change");
+        db.update("UPDATE campaign SET price_fen=57,available=1,total=2 WHERE campaign_id=?",campaign);
+        assertEquals(existing,reserve("before-price-change"));
+        assertEquals("PRICE_CHANGED",assertThrows(ResponseStatusException.class,
+                ()->purchases.submit(id(newId()),"new-price",quote)).getReason());
+        assertEquals(1,available());
+        var current=new PurchaseController.Purchase("SECKILL",quote.packageId(),quote.campaignId(),1L,57L);
+        String purchase=purchases.submit(id(newId()),"new-price",current).purchaseNo();
+        assertEquals(57,db.queryForObject("SELECT snapshot->>'$.amountFen' FROM purchase_request WHERE purchase_no=?",
+                Long.class,id(purchase)));
+        assertEquals(0,available());
+    }
+
+    @Test
+    void oldCloseReplaysAfterRepurchaseAndConflictingResultCannotUndoSale() {
+        String oldPurchase=reserve("first"), old=reservation(oldPurchase), oldOrder=newId();
+        observe(oldPurchase,old,oldOrder,"PENDING_PAYMENT");
+        var release=new OrderClosed(oldOrder,oldPurchase,old);
+        tx.executeWithoutResult(s->outcomes.closed(release));
+        assertEquals(1,available());
+        String currentPurchase=reserve("second"), current=reservation(currentPurchase), currentOrder=newId();
+        observe(currentPurchase,current,currentOrder,"PENDING_PAYMENT");
+        assertNotEquals(old,current);
+        tx.executeWithoutResult(s->outcomes.closed(release));
+        assertEquals(0,available());
+        assertEquals(current,db.queryForObject("""
+                SELECT reservation_id FROM campaign_user_quota WHERE campaign_id=? AND user_id=? AND status='RESERVED'
+                """,String.class,campaign,user));
+        var paid=new Paid(currentOrder,Long.toString(user),current,20,currentPurchase);
+        tx.executeWithoutResult(s->outcomes.paid(paid));
+        tx.executeWithoutResult(s->outcomes.paid(paid));
+        tx.executeWithoutResult(s->outcomes.closed(new OrderClosed(currentOrder,currentPurchase,current)));
+        assertEquals(0,available());
+        assertEquals("SOLD",db.queryForObject("SELECT status FROM campaign_reservation WHERE reservation_id=?",String.class,id(current)));
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM reservation_exception WHERE reservation_id=?",Integer.class,id(current)));
+        assertEquals("ALREADY_PURCHASED",assertThrows(ResponseStatusException.class,()->reserve("third")).getReason());
+    }
+
+    @Test
+    void absentOrderOnlyEnqueuesTerminationAndVerifiedClosureReleasesStock() {
+        String purchase=reserve("no-order"), reservation=reservation(purchase);
+        db.update("""
+                UPDATE campaign_reservation SET create_by=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND,
+                       next_check_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE reservation_id=?
+                """,id(reservation));
+        recovery.scan();
+        assertEquals(0,available());
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM outbox_event WHERE topic=? AND biz_id=?",Integer.class,TERMINATE,purchase));
+        when(orders.lookup(purchase,user)).thenReturn(new OrderView(newId(),"CLOSED","NONE",null,45,20,reservation));
+        db.update("UPDATE campaign_reservation SET next_check_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE reservation_id=?",
+                id(reservation));
+        recovery.scan();
+        assertEquals(1,available());
+    }
+
+    @Test
+    void aConflictingCloseCannotReleaseEvenWhenItArrivesBeforeOrderBinding() {
+        String purchase=reserve("conflict"), reservation=reservation(purchase), real=newId(), wrong=newId();
+        var closing=new OrderClosed(wrong,purchase,reservation);
+        tx.executeWithoutResult(s->outcomes.closed(closing));
+        assertEquals(0,available());
+        assertNull(db.queryForObject("SELECT order_no FROM campaign_reservation WHERE reservation_id=?",String.class,id(reservation)));
+        observe(purchase,reservation,real,"PENDING_PAYMENT");
+        assertEquals(real,db.queryForObject("SELECT order_no FROM campaign_reservation WHERE reservation_id=?",String.class,id(reservation)));
+        assertEquals("ORDER_NUMBER_MISMATCH",db.queryForObject("SELECT reason FROM reservation_exception WHERE reservation_id=?",
+                String.class,id(reservation)));
+        tx.executeWithoutResult(s->outcomes.closed(closing));
+        assertEquals(0,available());
+        assertEquals("ORDER_NUMBER_MISMATCH",db.queryForObject("SELECT reason FROM reservation_exception WHERE reservation_id=?",
+                String.class,id(reservation)));
+        tx.executeWithoutResult(s->outcomes.paid(new Paid(real,Long.toString(user),reservation,20,purchase)));
+        assertEquals("SOLD",db.queryForObject("SELECT status FROM campaign_reservation WHERE reservation_id=?",String.class,id(reservation)));
+        assertEquals(0,available());
+    }
+
+    @Test
+    void replaysOriginalEventOnlyAfterDefinitiveMissAndBeforeDeadline() {
+        String purchase=reserve("recover"), reservation=reservation(purchase);
+        var before=db.queryForMap("SELECT event_id,payload FROM outbox_event WHERE biz_id=?",purchase);
+        db.update("UPDATE outbox_event SET state='SENT',attempts=1,next_send_at='2000-01-01' WHERE biz_id=?",purchase);
+        db.update("UPDATE campaign_reservation SET next_check_at='2000-01-01' WHERE reservation_id=?",id(reservation));
+        when(orders.lookup(purchase,user)).thenThrow(new IllegalStateException("test timeout"));
+        recovery.scan();
+        assertEquals("SENT",db.queryForObject("SELECT state FROM outbox_event WHERE biz_id=?",String.class,purchase));
+        doReturn(null).when(orders).lookup(purchase,user);
+        for (int i=0;i<4;i++) {
+            db.update("UPDATE campaign_reservation SET next_check_at='2000-01-01' WHERE reservation_id=?",id(reservation));
+            recovery.scan();
+            assertEquals(i<3 ? "PENDING" : "SENT",
+                    db.queryForObject("SELECT state FROM outbox_event WHERE biz_id=?",String.class,purchase));
+            db.update("UPDATE outbox_event SET state='SENT' WHERE biz_id=?",purchase);
+        }
+        assertEquals(before,db.queryForMap("SELECT event_id,payload FROM outbox_event WHERE biz_id=?",purchase));
+        assertEquals(3,db.queryForObject("SELECT create_replay_count FROM campaign_reservation WHERE reservation_id=?",
+                Integer.class,id(reservation)));
+        assertEquals(1,db.queryForObject("SELECT attempts FROM outbox_event WHERE biz_id=?",Integer.class,purchase));
+        assertEquals(0,available());
+    }
+
+    @Test
+    void catalogCursorIncludesSameTimestampAndAvailableOnlySkipsSoldOut() {
+        db.update("UPDATE campaign SET start_at='2000-01-01', available=0 WHERE campaign_id=?",campaign);
+        long second=campaign==Long.MAX_VALUE-1 ? campaign-1 : campaign+1;
+        db.update("""
+                INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                VALUES (?,?,1,'2000-01-01',UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
+                """,second,product);
+        var catalog=new CatalogController(db);
+        var page=catalog.campaigns(1,null,null,false);
+        var next=catalog.campaigns(1,page.getHeaders().getFirst("X-Next-Campaign-Start"),
+                page.getHeaders().getFirst("X-Next-Campaign-Id"),false);
+        assertEquals(Long.toString(Math.max(campaign,second)),next.getBody().get(0).campaignId());
+        assertEquals(Long.toString(second),catalog.campaigns(1,null,null,true).getBody().get(0).campaignId());
+    }
+
+    @Test
+    void oneScanDrainsMoreThanOneBatchAndBoundsConcurrentLookups() {
+        db.update("UPDATE campaign SET total=32,available=32 WHERE campaign_id=?",campaign);
+        for (int i=0;i<32;i++) purchases.submit(id(newId()),"backlog-"+i,quote);
+        db.update("UPDATE campaign_reservation SET next_check_at='2000-01-01' WHERE campaign_id=?",campaign);
+        var active=new java.util.concurrent.atomic.AtomicInteger();
+        var peak=new java.util.concurrent.atomic.AtomicInteger();
+        when(orders.lookup(anyString(),anyLong())).thenAnswer(call->{
+            peak.accumulateAndGet(active.incrementAndGet(),Math::max);
+            try {
+                Thread.sleep(125);
+                return null;
+            } finally {
+                active.decrementAndGet();
+            }
+        });
+        recovery.scan();
+        verify(orders,times(32)).lookup(anyString(),anyLong());
+        assertTrue(peak.get()>1 && peak.get()<=8);
+        assertEquals(0,available());
+    }
+
+    @Test
+    void mysqlStockArbitratesConcurrentUniqueUsers() throws Exception {
+        race(64,12);
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named="AI_CAMPAIGN_LOAD_TEST",matches="true")
+    void tenThousandUsersCompeteForOneThousandUnits() throws Exception {
+        race(10_000,1_000);
+    }
+
+    private void race(int requests,int inventory) throws Exception {
+        db.update("UPDATE campaign SET total=?,available=? WHERE campaign_id=?",inventory,inventory,campaign);
+        var workers=Executors.newFixedThreadPool(Math.min(32,requests));
+        var timings=new ConcurrentLinkedQueue<Long>();
+        long initialLockTime=lockTime();
+        long started=System.nanoTime();
+        try {
+            var results=new ArrayList<Future<Boolean>>();
+            for (int i=0;i<requests;i++) {
+                String key="race-"+i;
+                results.add(workers.submit(()->{
+                    long begin=System.nanoTime();
+                    try {
+                        purchases.submit(id(newId()),key,quote);
+                        timings.add(System.nanoTime()-begin);
+                        return true;
+                    } catch (ResponseStatusException refused) {
+                        assertEquals("CAMPAIGN_SOLD_OUT",refused.getReason());
+                        return false;
+                    }
+                }));
+            }
+            int accepted=0;
+            for (var result:results) if (result.get(60,TimeUnit.SECONDS)) accepted++;
+            assertEquals(inventory,accepted);
+            assertEquals(0,available());
+            assertEquals(inventory,db.queryForObject("SELECT COUNT(*) FROM campaign_reservation WHERE campaign_id=? AND status='RESERVED'",
+                    Integer.class,campaign));
+            assertEquals(inventory,db.queryForObject("SELECT COUNT(*) FROM campaign_user_quota WHERE campaign_id=? AND status='RESERVED'",
+                    Integer.class,campaign));
+            assertEquals(inventory,db.queryForObject("""
+                    SELECT COUNT(*) FROM purchase_request p JOIN outbox_event e ON e.biz_id=CAST(p.purchase_no AS CHAR)
+                     WHERE p.package_id=? AND e.topic=?
+                    """,Integer.class,product,CREATE));
+            var sorted=timings.stream().mapToLong(Long::longValue).sorted().toArray();
+            long p99=TimeUnit.NANOSECONDS.toMillis(sorted[(int)Math.ceil(sorted.length*0.99)-1]);
+            System.out.printf("CAMPAIGN race requests=%d accepted=%d soldOut=%d elapsedMs=%d acceptedP99Ms=%d rowLockWaitMs=%d%n",
+                    requests,accepted,requests-accepted,TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started),
+                    p99,lockTime()-initialLockTime);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private long lockTime() {
+        return db.queryForObject("SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_time'",(r,i)->r.getLong(2));
+    }
+}

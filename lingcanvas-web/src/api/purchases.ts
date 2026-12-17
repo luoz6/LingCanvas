@@ -1,0 +1,57 @@
+import type {
+  ApiPaymentResult,
+  ApiPurchaseAccepted,
+  ApiPurchaseHistoryPage,
+  ApiPurchaseStatus,
+  PurchaseSubmitPayload
+} from '@/types/api'
+import { requestJson } from './http'
+
+export function submitPurchase(
+  payload: PurchaseSubmitPayload,
+  idempotencyKey: string
+): Promise<ApiPurchaseAccepted> {
+  const body: Record<string, unknown> = {
+    orderType: payload.orderType,
+    packageId: payload.packageId,
+    campaignId: payload.orderType === 'SECKILL' ? payload.campaignId : null,
+    packageVersion: payload.packageVersion
+  }
+  if (payload.orderType === 'SECKILL' && payload.campaignPriceFen !== undefined) {
+    body.campaignPriceFen = payload.campaignPriceFen
+  }
+  return requestJson<ApiPurchaseAccepted>('/api/purchases', {
+    method: 'POST',
+    auth: true,
+    headers: { 'Idempotency-Key': idempotencyKey },
+    body
+  })
+}
+
+export function fetchPurchaseStatus(requestId: string): Promise<ApiPurchaseStatus> {
+  return requestJson<ApiPurchaseStatus>(`/api/purchases/${encodeURIComponent(requestId)}`, {
+    auth: true
+  })
+}
+
+export function fetchPurchaseHistory(cursor: string | null, signal: AbortSignal): Promise<ApiPurchaseHistoryPage> {
+  const query = cursor ? `?${new URLSearchParams({ cursor })}` : ''
+  return requestJson<ApiPurchaseHistoryPage>(`/api/purchases${query}`, { auth: true, signal })
+}
+
+export function submitMockPayment(orderNo: string): Promise<ApiPaymentResult> {
+  // OrderController strictly rejects non-empty payment bodies
+  return requestJson<ApiPaymentResult>(`/api/orders/${encodeURIComponent(orderNo)}/payments`, {
+    method: 'POST',
+    auth: true,
+    rawEmptyBody: true
+  })
+}
+
+export function cancelOrder(orderNo: string): Promise<void> {
+  return requestJson<void>(`/api/orders/${encodeURIComponent(orderNo)}/cancel`, {
+    method: 'POST',
+    auth: true,
+    rawEmptyBody: true
+  })
+}

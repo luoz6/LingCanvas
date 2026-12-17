@@ -1,0 +1,5 @@
+{
+  "rocketMQClusterName": "LingCanvasAi",
+  "proxyClusterName": "LingCanvasAiProxy",
+  "useEndpointPortFromRequest": true
+}

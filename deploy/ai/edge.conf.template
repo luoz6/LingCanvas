@@ -1,0 +1,70 @@
+log_format lingcanvas '$remote_addr $request_method $status $body_bytes_sent $request_time';
+
+server {
+    listen 80 default_server;
+    server_name _;
+    access_log /dev/stdout lingcanvas;
+    return 308 $LC_PUBLIC_ORIGIN$request_uri;
+}
+
+server {
+    listen 443 ssl default_server;
+    server_name _;
+    server_tokens off;
+    access_log /dev/stdout lingcanvas;
+
+    ssl_certificate /run/secrets/tls_certificate;
+    ssl_certificate_key /run/secrets/tls_private_key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+
+    root /usr/share/nginx/html;
+    index index.html;
+    client_max_body_size 1m;
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    set $gateway gateway:6085;
+    set $auth web-auth:8080;
+
+    location = /healthz { access_log off; return 200 "ok\n"; }
+    location = /internal { return 404; }
+    location ^~ /internal/ { return 404; }
+    location = /actuator { return 404; }
+    location ^~ /actuator/ { return 404; }
+
+    location ~ ^/bff/auth/(login|register)$ {
+        client_max_body_size 64k;
+        include /etc/nginx/proxy-headers.conf;
+        proxy_pass http://$auth$request_uri;
+    }
+    location /bff/ { return 404; }
+
+    location ~ ^/lingcanvas/user/user/(login|register/phone)$ {
+        include /etc/nginx/proxy-headers.conf;
+        proxy_pass http://$gateway$request_uri;
+    }
+    location /lingcanvas/ { return 404; }
+
+    location = /api/messages/stream {
+        include /etc/nginx/proxy-headers.conf;
+        proxy_buffering off;
+        proxy_read_timeout 75s;
+        gzip off;
+        proxy_pass http://$gateway$request_uri;
+    }
+    location ~ ^/api/batches/[0-9]+/archive$ {
+        include /etc/nginx/proxy-headers.conf;
+        proxy_buffering off;
+        proxy_pass http://$gateway$request_uri;
+    }
+    location /api/ {
+        include /etc/nginx/proxy-headers.conf;
+        proxy_pass http://$gateway$request_uri;
+    }
+
+    location = /demo/v1 { return 404; }
+    location ^~ /demo/v1/ { try_files $uri =404; expires -1; }
+    location ^~ /assets/ { try_files $uri =404; expires 1y; }
+    location = /index.html { expires -1; }
+    location / { try_files $uri $uri/ /index.html; }
+}

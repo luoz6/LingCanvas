@@ -1,0 +1,199 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { PhArrowLeft, PhArrowRight, PhArrowsClockwise } from '@phosphor-icons/vue'
+import { fetchPurchaseHistory } from '@/api/purchases'
+import { useAuthStore } from '@/stores/auth'
+import { useBatchDraftStore } from '@/stores/batchDraft'
+import { useCreditsStore } from '@/stores/credits'
+import { useUiStore } from '@/stores/ui'
+import type { ApiPurchaseHistoryItem } from '@/types/api'
+import { formatApiErrorMessage } from '@/utils/errorMap'
+import { formatFenToYuan, formatLocalDateTime } from '@/utils/format'
+
+const auth = useAuthStore()
+const credits = useCreditsStore()
+const ui = useUiStore()
+const draft = useBatchDraftStore()
+const route = useRoute()
+const templateId = computed(() => draft.ownedTemplateId(route.query.templateId, auth.session?.userId))
+const items = ref<ApiPurchaseHistoryItem[]>([])
+const cursor = ref<string | null>(null)
+const loading = ref(false)
+const error = ref('')
+let request: AbortController | undefined
+
+const pending = computed(() => {
+  const recorded = new Set(items.value.map((item) => item.requestId))
+  return credits.pendingPurchaseList.filter((submission) => !recorded.has(submission.idempotencyKey))
+})
+const hasUnavailable = computed(() => items.value.some((item) => item.lookupStatus === 'UNAVAILABLE'))
+
+async function load(append = false): Promise<void> {
+  const session = auth.session
+  if (!session || loading.value || (append && !cursor.value)) return
+  const current = new AbortController()
+  request = current
+  loading.value = true
+  error.value = ''
+  try {
+    const page = await fetchPurchaseHistory(append ? cursor.value : null, current.signal)
+    if (request !== current || auth.session !== session) return
+    if (append) {
+      const seen = new Set(items.value.map((item) => item.requestId))
+      items.value = [...items.value, ...page.items.filter((item) => !seen.has(item.requestId))]
+    } else {
+      items.value = page.items
+    }
+    cursor.value = page.nextCursor
+    for (const item of page.items) {
+      if (credits.pendingPurchases[item.requestId]?.state === 'UNCERTAIN') {
+        credits.removePendingPurchase(item.requestId)
+      }
+    }
+  } catch (err) {
+    if (request === current && auth.session === session) {
+      error.value = formatApiErrorMessage(err, '暂时无法读取购买记录，请重试。')
+    }
+  } finally {
+    if (request === current) {
+      request = undefined
+      loading.value = false
+    }
+  }
+}
+
+watch(() => auth.session, (session) => {
+  request?.abort()
+  request = undefined
+  items.value = []
+  cursor.value = null
+  loading.value = false
+  error.value = ''
+  if (session) void load()
+}, { immediate: true, flush: 'sync' })
+onBeforeUnmount(() => {
+  request?.abort()
+  request = undefined
+})
+
+function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
+  if (item.lookupStatus === 'UNAVAILABLE') return { label: '状态暂不可查', tone: 'warning' }
+  switch (item.orderStatus) {
+    case 'ACCEPTED': return { label: '创建订单中', tone: 'neutral' }
+    case 'PENDING_PAYMENT': return { label: '待付款', tone: 'warning' }
+    case 'CLOSING': return { label: '确认状态中', tone: 'neutral' }
+    case 'CLOSED': return { label: '已关闭', tone: 'neutral' }
+    case 'PAID': return item.fulfillmentStatus === 'GRANTED'
+      ? { label: '已到账', tone: 'success' }
+      : { label: '到账确认中', tone: 'neutral' }
+    default: return { label: '状态暂不可查', tone: 'warning' }
+  }
+}
+</script>
+
+<template>
+  <main class="page-container history-page">
+    <RouterLink class="btn btn-ghost back" :to="{ name: 'credits', query: { templateId } }">
+      <PhArrowLeft :size="16" aria-hidden="true" />
+      返回算力中心
+    </RouterLink>
+    <header class="page-header history-header">
+      <div>
+        <h1 class="page-title">购买记录</h1>
+        <p class="page-subtitle">查看此账号的套餐购买、活动订单和算力到账进度。</p>
+      </div>
+      <button v-if="auth.isLoggedIn" type="button" class="btn btn-secondary" :disabled="loading" @click="load()">
+        <PhArrowsClockwise :size="16" :class="{ 'icon-spin': loading }" aria-hidden="true" />
+        刷新记录
+      </button>
+    </header>
+
+    <section v-if="!auth.isLoggedIn" class="panel history-state">
+      <h2>登录后查看购买记录</h2>
+      <button type="button" class="btn btn-primary" @click="ui.openLoginModal('登录后查看你的购买记录。')">
+        登录
+      </button>
+    </section>
+    <template v-else>
+      <div v-if="pending.length" class="notice-banner warning history-notice">
+        <span>还有 {{ pending.length }} 笔本次会话的购买请求待核对。</span>
+        <RouterLink :to="{ name: 'credits', query: { templateId }, hash: '#pending-purchases' }">
+          查看未确认请求
+        </RouterLink>
+      </div>
+      <p v-if="hasUnavailable" class="notice-banner warning history-notice" role="status">
+        部分订单暂时无法核对。可刷新记录，或打开原购买进度重新查询。
+      </p>
+      <p v-if="error" class="notice-banner danger history-notice" role="alert">{{ error }}</p>
+      <div v-if="loading && !items.length" class="panel history-state" role="status">正在读取购买记录…</div>
+      <section v-else-if="!items.length && !error" class="panel history-state">
+        <h2>还没有购买记录</h2>
+        <RouterLink class="btn btn-secondary" :to="{ name: 'credits', query: { templateId } }">
+          查看算力套餐
+        </RouterLink>
+      </section>
+      <ul v-else-if="items.length" class="panel order-list" aria-label="购买记录" :aria-busy="loading">
+        <li v-for="item in items" :key="item.requestId" class="order">
+          <div class="order-heading">
+            <div class="order-title">
+              <h2>{{ item.orderType === 'SECKILL' ? '限时活动' : '算力套餐' }}</h2>
+              <time :datetime="item.createdAt">{{ formatLocalDateTime(item.createdAt) }}</time>
+            </div>
+            <span class="status-badge" :class="status(item).tone">{{ status(item).label }}</span>
+          </div>
+          <dl class="order-facts">
+            <div><dt>购买单号</dt><dd class="mono">{{ item.purchaseNo }}</dd></div>
+            <div v-if="item.orderNo"><dt>订单号</dt><dd class="mono">{{ item.orderNo }}</dd></div>
+          </dl>
+          <div class="order-footer">
+            <span class="order-amount tabular-nums">{{ formatFenToYuan(item.amountFen) }} <span>{{ item.credits }} 点</span></span>
+            <RouterLink
+              class="order-progress"
+              :to="{ name: 'purchase-progress', params: { requestId: item.requestId }, query: { from: 'orders', templateId } }"
+            >
+              查看购买进度 <PhArrowRight :size="15" aria-hidden="true" />
+            </RouterLink>
+          </div>
+        </li>
+      </ul>
+      <div v-if="cursor" class="history-more">
+        <button type="button" class="btn btn-secondary" :disabled="loading" @click="load(true)">
+          {{ loading ? '读取中…' : '加载更早记录' }}
+        </button>
+      </div>
+    </template>
+  </main>
+</template>
+
+<style scoped>
+.history-page { max-width: 960px; }
+.back { margin-bottom: var(--space-3); padding-inline: 0.5rem; }
+.history-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 0.75rem; }
+.history-header button { flex: none; }
+.history-notice { margin-bottom: 1rem; flex-wrap: wrap; }
+.history-notice a, .order-progress { color: var(--brand-primary); font-weight: 600; }
+.history-notice a:hover, .order-progress:hover { text-decoration: underline; }
+.history-state { display: grid; justify-items: center; gap: 1rem; padding: 3rem 1rem; text-align: center; }
+.history-state h2 { font-size: 1.1rem; margin: 0; }
+.order-list { list-style: none; margin: 0; padding: 0 1.5rem; }
+.order { padding: 1.15rem 0; }
+.order + .order { border-top: 1px solid var(--border-subtle); }
+.order-heading, .order-footer { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.order-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.25rem 0.75rem; }
+.order-title h2 { margin: 0; font-size: 1.05rem; }
+.order-title time, .order-facts dt, .order-amount span { color: var(--text-secondary); font-size: 0.8rem; }
+.order-heading .status-badge { flex: none; }
+.order-facts { display: flex; flex-wrap: wrap; gap: 0.35rem 1.5rem; margin: 0.65rem 0; }
+.order-facts div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.45rem; }
+.order-facts dd { margin: 0; font-size: 0.8rem; overflow-wrap: anywhere; }
+.order-amount { font-weight: 700; }
+.order-amount span { margin-inline-start: 0.4rem; font-weight: 500; }
+.order-progress { display: inline-flex; align-items: center; gap: 0.35rem; min-height: 2rem; font-size: 0.875rem; }
+.history-more { display: flex; justify-content: center; margin-top: 1.25rem; }
+@media (max-width: 560px) {
+  .history-header { align-items: flex-start; flex-direction: column; }
+  .order-list { padding: 0 1rem; }
+  .order-facts { flex-direction: column; }
+}
+</style>

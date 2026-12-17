@@ -1,0 +1,74 @@
+:root {
+  /* Core Quiet Studio Palette (aligned with ai-frontend-prototype.md) */
+  --bg-canvas: #F6F7F9;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F9FAFB;
+  --bg-muted: #EFF2F6;
+
+  --text-primary: #18202B;
+  --text-secondary: #526071;
+  --text-muted: #7A8699;
+
+  --border-subtle: #E5E9F0;
+  --border-strong: #CFD7E3;
+
+  --brand-primary: #5145CD;
+  --brand-hover: #4338B8;
+  --brand-active: #392FA1;
+  --brand-soft: #EEF0FD;
+  --brand-soft-border: #D5DAFA;
+  --brand-soft-text: #3B31A6;
+
+  /* Muted Studio Semantic Tones */
+  --tone-success-bg: #ECF7F0;
+  --tone-success-border: #C5E7D2;
+  --tone-success-text: #1E6B42;
+
+  --tone-warning-bg: #FEF6E7;
+  --tone-warning-border: #F5DCAC;
+  --tone-warning-text: #925808;
+
+  --tone-danger-bg: #FDF0F0;
+  --tone-danger-border: #F4C9C9;
+  --tone-danger-text: #B4232A;
+
+  --tone-info-bg: #EEF2FF;
+  --tone-info-border: #D4DCFF;
+  --tone-info-text: #3730A3;
+
+  /* Typography */
+  --font-sans: 'PingFang SC', 'HarmonyOS Sans SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, monospace;
+
+  /* Spacing (8px base) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* Shape Lock */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 9999px;
+
+  /* Layout */
+  --nav-height: 64px;
+  --mobile-tab-height: 60px;
+  --container-max: 1280px;
+
+  /* Subtle diffused shadows only where elevation is meaningful */
+  --shadow-subtle: 0 1px 2px rgba(24, 32, 43, 0.04);
+  --shadow-card-hover: 0 6px 20px rgba(24, 32, 43, 0.06);
+  --shadow-modal: 0 20px 48px rgba(24, 32, 43, 0.14);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --transition-fast: 150ms var(--ease-out);
+  --transition-base: 220ms var(--ease-out);
+}

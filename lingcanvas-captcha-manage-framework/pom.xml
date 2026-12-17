@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.lingcanvas</groupId>
+        <artifactId>lingcanvas</artifactId>
+        <version>${revision}</version>
+    </parent>
+
+
+    <artifactId>lingcanvas-captcha-manage-framework</artifactId>
+    <name>lingcanvas-captcha-manage-framework</name>
+    <description>lingcanvas-captcha-manage-framework</description>
+    <packaging>pom</packaging>
+
+    <modules>
+        <module>lingcanvas-base-captcha</module>
+        <module>lingcanvas-captcha-framework</module>
+    </modules>
+</project>

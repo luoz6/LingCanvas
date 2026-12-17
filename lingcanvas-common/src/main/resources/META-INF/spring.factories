@@ -1,0 +1,4 @@
+org.springframework.boot.env.EnvironmentPostProcessor=\
+  com.lingcanvas.environment.SpringEnvironment
+org.springframework.context.ApplicationContextInitializer=\
+  com.lingcanvas.core.SpringUtil

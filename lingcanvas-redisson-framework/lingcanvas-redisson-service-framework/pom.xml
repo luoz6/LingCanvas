@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.lingcanvas</groupId>
+        <artifactId>lingcanvas-redisson-framework</artifactId>
+        <version>${revision}</version>
+    </parent>
+
+    <artifactId>lingcanvas-redisson-service-framework</artifactId>
+    <name>lingcanvas-redisson-service-framework</name>
+    <description>分布式服务工具</description>
+    <packaging>pom</packaging>
+
+    <modules>
+        <module>lingcanvas-redisson-common-framework</module>
+		<module>lingcanvas-service-lock-framework</module>
+        <module>lingcanvas-repeat-execute-limit-framework</module>
+        <module>lingcanvas-bloom-filter-framework</module>
+    </modules>
+
+</project>

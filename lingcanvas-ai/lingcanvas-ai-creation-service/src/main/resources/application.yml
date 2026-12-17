@@ -1,0 +1,43 @@
+server:
+  address: ${AI_BIND:127.0.0.1}
+  port: 16104
+spring:
+  task:
+    scheduling:
+      pool:
+        size: 4
+  application:
+    name: lingcanvas-ai-creation-service
+  data:
+    redis:
+      host: ${AI_REDIS_HOST:127.0.0.1}
+      port: ${AI_REDIS_PORT:16379}
+      connect-timeout: 500ms
+      timeout: 200ms
+  datasource:
+    url: jdbc:mysql://${AI_MYSQL:127.0.0.1:13316}/ai_creation_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&allowPublicKeyRetrieval=true&useSSL=false
+    username: ai_creation
+    password: ${AI_SERVICE_PASSWORD}
+    hikari:
+      maximum-pool-size: 5
+management:
+  health:
+    redis:
+      enabled: false
+  endpoints:
+    web:
+      exposure:
+        include: health
+logging:
+  pattern:
+    level: "%5p [%X{traceId:-}]"
+ai:
+  rocketmq:
+    endpoints: ${AI_MQ_ENDPOINTS:127.0.0.1:18081}
+  storage:
+    endpoint: ${AI_OBJECT_ENDPOINT:http://127.0.0.1:19000}
+    access-key: ${AI_OBJECT_ACCESS_KEY}
+    secret-key: ${AI_OBJECT_SECRET_KEY}
+    bucket: ${AI_OBJECT_BUCKET:lingcanvas-private}
+  creation:
+    workers: ${AI_CREATION_WORKERS:2}

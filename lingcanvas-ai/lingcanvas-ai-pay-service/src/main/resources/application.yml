@@ -1,0 +1,20 @@
+server:
+  address: ${AI_BIND:127.0.0.1}
+  port: 16103
+spring:
+  application:
+    name: lingcanvas-ai-pay-service
+  datasource:
+    url: jdbc:mysql://${AI_MYSQL:127.0.0.1:13316}/ai_pay_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&allowPublicKeyRetrieval=true&useSSL=false
+    username: ai_pay
+    password: ${AI_SERVICE_PASSWORD}
+    hikari:
+      maximum-pool-size: 5
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+ai:
+  rocketmq:
+    endpoints: ${AI_MQ_ENDPOINTS:127.0.0.1:18081}

@@ -1,0 +1,145 @@
+name: lingcanvas-ai-release
+
+x-release-runtime: &release-runtime
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-release-app: &release-app
+  <<: *release-runtime
+  command: null
+  read_only: true
+  tmpfs: [/tmp]
+
+x-release-log4j: &release-log4j
+  LOGGING_CONFIG: file:/opt/lingcanvas/console-log4j2.xml
+  JAVA_TOOL_OPTIONS: -Dlog4j.configurationFile=/opt/lingcanvas/console-log4j2.xml
+
+services:
+  mysql:
+    <<: *release-runtime
+    ports: !reset []
+  redis:
+    <<: *release-runtime
+    ports: !reset []
+  campaign-redis:
+    <<: *release-runtime
+  namesrv:
+    <<: *release-runtime
+  broker:
+    <<: *release-runtime
+  proxy:
+    <<: *release-runtime
+    ports: !reset []
+  object-store:
+    <<: *release-runtime
+    ports: !reset []
+  base-data:
+    <<: *release-app
+    image: lingcanvas/base-data:${LC_RELEASE:?Set LC_RELEASE to the built release tag}
+    volumes: !reset []
+    environment: *release-log4j
+  user:
+    <<: *release-app
+    image: lingcanvas/user:${LC_RELEASE}
+    volumes: !reset []
+    environment: *release-log4j
+  gateway:
+    <<: *release-app
+    image: lingcanvas/gateway:${LC_RELEASE}
+    ports: !reset []
+    volumes: !reset []
+    environment:
+      <<: *release-log4j
+      JAVA_TOOL_OPTIONS: -Dlog4j.configurationFile=/opt/lingcanvas/console-log4j2.xml -Dcsp.sentinel.log.dir=/tmp/sentinel
+  campaign:
+    <<: *release-app
+    image: lingcanvas/campaign:${LC_RELEASE}
+    ports: !reset []
+    volumes: !reset []
+  order:
+    <<: *release-app
+    image: lingcanvas/order:${LC_RELEASE}
+    ports: !reset []
+    volumes: !reset []
+  pay:
+    <<: *release-app
+    image: lingcanvas/pay:${LC_RELEASE}
+    ports: !reset []
+    volumes: !reset []
+    environment:
+      AI_MOCK_PAYMENT: "true"
+  creation:
+    <<: *release-app
+    image: lingcanvas/creation:${LC_RELEASE}
+    command: ["-XX:ActiveProcessorCount=2", "-Xms64m", "-Xmx${LC_CREATION_HEAP_MIB:-384}m", "-jar", "/app.jar"]
+    ports: !reset []
+    volumes: !override
+      - wan-receipts:/wan-receipts
+    environment:
+      SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE: ${LC_CREATION_POOL_SIZE:-5}
+      AI_WAN_ENABLED: "false"
+      AI_WAN_KEY: ""
+      AI_WAN_WORKSPACE: ""
+      AI_WAN_USER: "0"
+      AI_WAN_MAX_TASKS: "0"
+      AI_WAN_BUDGET_FEN: "0"
+      AI_BATCH_ENABLED: ${AI_BATCH_ENABLED:-true}
+      AI_INBOX_STREAM_ENABLED: ${AI_INBOX_STREAM_ENABLED:-true}
+  web-auth:
+    <<: *release-runtime
+    profiles: [auth]
+    image: lingcanvas/web-auth:${LC_RELEASE}
+    read_only: true
+    secrets: [web_channel_key]
+    environment:
+      LINGCANVAS_CHANNEL_CODE: ${LC_WEB_CHANNEL_CODE:?Set a release web channel}
+      LINGCANVAS_SIGN_PRIVATE_KEY_PATH: /run/secrets/web_channel_key
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+  web:
+    <<: *release-runtime
+    profiles: [auth]
+    image: lingcanvas/web:${LC_RELEASE}
+    ports:
+      - "${LC_WEB_BIND:-127.0.0.1}:${LC_HTTP_PORT:-80}:80"
+      - "${LC_WEB_BIND:-127.0.0.1}:${LC_HTTPS_PORT:-443}:443"
+    networks: [default, public]
+    secrets: [tls_certificate, tls_private_key]
+    environment:
+      LC_PUBLIC_ORIGIN: ${LC_PUBLIC_ORIGIN:?Set the canonical HTTPS origin}
+      NGINX_ENVSUBST_FILTER: ^LC_PUBLIC_ORIGIN$
+    healthcheck:
+      test: ["CMD", "wget", "--no-check-certificate", "-q", "-O", "/dev/null", "https://127.0.0.1/healthz"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+
+networks:
+  default:
+    internal: true
+  public: {}
+
+secrets:
+  tls_certificate:
+    file: ${LC_TLS_CERT_FILE:?Set the TLS certificate path}
+  tls_private_key:
+    file: ${LC_TLS_KEY_FILE:?Set the TLS private key path}
+  web_channel_key:
+    file: ${LC_WEB_CHANNEL_KEY_FILE:?Set the channel private key path}
+
+volumes:
+  mysql-data:
+    name: ${LC_RELEASE_VOLUME_PREFIX:?Set a release volume prefix}_mysql-data
+  broker-data:
+    name: ${LC_RELEASE_VOLUME_PREFIX}_broker-data
+  object-data:
+    name: ${LC_RELEASE_VOLUME_PREFIX}_object-data
+  wan-receipts:
+    name: ${LC_RELEASE_VOLUME_PREFIX}_wan-receipts

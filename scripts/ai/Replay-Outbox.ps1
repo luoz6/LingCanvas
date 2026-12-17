@@ -1,0 +1,113 @@
+#requires -Version 7.2
+# Local Compose operator tool. Inspect by default. Requeue the original outbox row only.
+param(
+    [Parameter(Mandatory)][string] $Topic,
+    [Parameter(Mandatory)][guid] $EventId,
+    [Parameter(Mandatory)][ValidatePattern('\A[1-9][0-9]{0,18}\z')][string] $BizId,
+    [long] $Version = -1,
+    [int] $QueueId = -1,
+    [long] $Offset = -1,
+    [string] $Operator,
+    [string] $Reason,
+    [switch] $Apply,
+    [ValidateSet('creation-grant','campaign-sold')][string] $ConsumerGroup
+)
+$ErrorActionPreference = 'Stop'
+$stack = Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml'
+# Producer, consumer, group, business key.
+$routes = @{
+    'ai-order-create' = 'campaign','order','order-create','purchaseNo'
+    'ai-order-terminate' = 'campaign','order','order-terminate','purchaseNo'
+    'ai-order-expire' = 'order','order','order-expire','orderNo'
+    'ai-payment-close-requested' = 'order','pay','pay-close','orderNo'
+    'ai-payment-closed' = 'pay','order','order-close','orderNo'
+    'ai-payment-confirmed' = 'pay','order','order-payment','orderNo'
+    'ai-order-paid' = 'order','creation','creation-grant','orderNo'
+    'ai-credit-granted' = 'creation','order','order-fulfillment','orderNo'
+    'ai-task-ready' = 'creation','creation','task-dispatch','taskId'
+    'ai-order-closed' = 'order','campaign','campaign-release','orderNo'
+    'ai-v1b-probe' = 'campaign','campaign','ai-v1b-check','orderNo'
+}
+if ($Topic -cnotin $routes.Keys) { throw 'Unknown topic' }
+$sender,$receiver,$group,$key = $routes[$Topic]
+if ($ConsumerGroup) {
+    if ($Topic -ne 'ai-order-paid') { throw 'ConsumerGroup only applies to the order-paid topic' }
+    if ($ConsumerGroup -eq 'campaign-sold') { $receiver = 'campaign'; $group = $ConsumerGroup }
+}
+$database = "ai_${sender}_db"
+function Invoke-ReplaySql([string] $Sql) {
+    $result = $Sql | docker compose -f $stack exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN --default-character-set=utf8mb4'
+    if ($LASTEXITCODE) { throw 'Outbox query or transaction failed' }
+    return $result
+}
+function ConvertTo-ReplayHex([string] $Text) {
+    return [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($Text))
+}
+$deadLetter = $QueueId -ge 0 -or $Offset -ge 0
+$source = 'FAILED'
+$offsetSql = 'NULL'
+$bodyCheck = '1'
+if ($deadLetter) {
+    if (!$group -or $QueueId -lt 0 -or $Offset -lt 0) { throw 'A DLQ requires a mapped consumer group, queue and offset' }
+    $dlq = "%DLQ%$group"
+    $lines = docker compose -f $stack exec -T broker sh mqadmin queryMsgByOffset -n namesrv:9876 -b ai-v0 -t $dlq -i $QueueId -o $Offset -f UTF-8
+    if ($LASTEXITCODE -or !($lines -match "^Topic:\s+$dlq\s*$") -or
+        !($lines -match "^Queue ID:\s+$QueueId\s*$") -or !($lines -match "^Queue Offset:\s+$Offset\s*$")) {
+        throw 'No matching dead letter on the local broker'
+    }
+    $offsetId = ($lines -match '^OffsetID:') -replace '^OffsetID:\s*',''
+    $body = ($lines -match '^Message Body:') -replace '^Message Body:\s*',''
+    if ($offsetId.Count -ne 1 -or $offsetId[0] -cnotmatch '\A[A-F0-9]{32,80}\z' -or $body.Count -ne 1) {
+        throw 'Unrecognized DLQ record'
+    }
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($body[0])))
+    $bodyCheck = "SHA2(CAST(payload AS CHAR CHARACTER SET utf8mb4),256)=LOWER('$hash')"
+    $source = 'SENT'
+    $offsetSql = "'$($offsetId[0])'"
+}
+$unconsumed = '1'
+if ($group) {
+    $unconsumed = "NOT EXISTS (SELECT 1 FROM ai_${receiver}_db.consumed_event WHERE consumer_group='$group' AND event_id='$EventId')"
+}
+$match = @"
+event_id='$EventId' AND topic='$Topic' AND biz_id='$BizId'
+AND payload->>'$.eventId'=event_id AND payload->>'$.bizId'=biz_id
+AND payload->>'$.payload.$key'=biz_id AND JSON_TYPE(payload->'$.payload.$key')='STRING'
+AND JSON_TYPE(payload->'$.schemaVersion')='INTEGER' AND payload->>'$.schemaVersion'='1'
+AND (topic<>'ai-order-expire' OR deliver_at IS NOT NULL) AND $bodyCheck
+"@
+if (!$Apply) {
+    $preview = Invoke-ReplaySql @"
+USE $database;
+SELECT JSON_OBJECT('eventId',event_id,'topic',topic,'bizId',biz_id,'version',lease_version,
+ 'state',state,'attempts',attempts,'lastError',last_error,'group','$group','unconsumed',$unconsumed,
+ 'deliverAt',deliver_at,'dlqOffsetId',$offsetSql) FROM outbox_event WHERE $match;
+"@
+    if (!$preview) { throw 'Event or broker evidence does not match' }
+    return ($preview | ConvertFrom-Json)
+}
+if ($Version -lt 0 -or [string]::IsNullOrWhiteSpace($Operator) -or $Operator.Length -gt 96 -or
+    [string]::IsNullOrWhiteSpace($Reason) -or $Reason.Length -gt 500) {
+    throw 'Apply requires the inspected Version, Operator and Reason'
+}
+$actor = ConvertTo-ReplayHex $Operator
+$note = ConvertTo-ReplayHex $Reason
+$changed = Invoke-ReplaySql @"
+USE $database;
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+START TRANSACTION;
+SET @locked=NULL;
+SELECT event_id INTO @locked FROM outbox_event WHERE $match AND state='$source'
+ AND lease_version=$Version AND owner IS NULL AND lease_until IS NULL FOR UPDATE;
+INSERT INTO outbox_replay(event_id,lease_version,topic,biz_id,previous_state,attempts,last_error,
+                          consumer_group,dlq_offset_id,operator_name,reason)
+SELECT event_id,lease_version,topic,biz_id,state,attempts,last_error,NULLIF('$group',''),$offsetSql,
+       CONVERT(0x$actor USING utf8mb4),CONVERT(0x$note USING utf8mb4)
+  FROM outbox_event WHERE event_id=@locked AND $unconsumed;
+SET @accepted=ROW_COUNT();
+UPDATE outbox_event SET state='PENDING',next_send_at=UTC_TIMESTAMP(3) WHERE event_id=@locked AND @accepted=1;
+SELECT ROW_COUNT();
+COMMIT;
+"@
+if ($changed -ne 1) { throw 'Replay refused. Check event, state, version, consumption and DLQ evidence.' }
+Write-Output "Requeued $Topic $EventId at version $Version"

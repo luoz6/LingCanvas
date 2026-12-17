@@ -1,0 +1,190 @@
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import { loginViaBff, registerViaBff, type PhoneCredentials } from '@/api/auth'
+import { ApiError, configureHttpAuth } from '@/api/http'
+import type { AuthSession } from '@/types/api'
+import { formatApiErrorMessage } from '@/utils/errorMap'
+import { maskMobile } from '@/utils/format'
+import { useCreationStore, type PendingTaskSubmission } from './creation'
+import { useCreditsStore } from './credits'
+import { useFavoritesStore } from './favorites'
+import { useMediaStore } from './media'
+import { useUiStore } from './ui'
+import { useBatchDraftStore } from './batchDraft'
+
+const SESSION_STORAGE_KEY = 'lingcanvas.session.v1'
+
+function loadStoredSession(): AuthSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<AuthSession>
+    if (parsed.code && parsed.token && parsed.userId && parsed.mobile && /^1[0-9]{10}$/.test(parsed.mobile)) {
+      return {
+        userId: String(parsed.userId),
+        code: String(parsed.code),
+        token: String(parsed.token),
+        mobile: parsed.mobile,
+        maskedLabel: maskMobile(parsed.mobile)
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function saveStoredSession(session: AuthSession | null): void {
+  try {
+    if (!session) {
+      sessionStorage.removeItem(SESSION_STORAGE_KEY)
+    } else {
+      sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session))
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export const useAuthStore = defineStore('auth', () => {
+  const uiStore = useUiStore()
+  const creditsStore = useCreditsStore()
+  const creationStore = useCreationStore()
+  const favoritesStore = useFavoritesStore()
+  const mediaStore = useMediaStore()
+  const batchDraftStore = useBatchDraftStore()
+
+  const session = ref<AuthSession | null>(loadStoredSession())
+  let initialized = false
+  let suspendedSubmission: { userId: string; snapshot: PendingTaskSubmission } | undefined
+
+  const isLoggedIn = computed(() => Boolean(session.value?.token && session.value?.code))
+
+  function clearUserStores(clearDraft: boolean): void {
+    mediaStore.revokeAll()
+    creditsStore.reset()
+    creationStore.resetUserData(clearDraft)
+    favoritesStore.reset()
+    if (clearDraft) batchDraftStore.reset()
+  }
+
+  function hydrateAuthenticatedUser(nextSession: AuthSession): void {
+    creditsStore.bindUser(nextSession.userId)
+    void creditsStore.refreshBalance()
+    void creationStore.loadInitialQuotes()
+    void creationStore.refreshTasks()
+  }
+
+  function handleUnauthorized(): void {
+    if (!session.value) return
+    const pending = creationStore.pendingSubmission
+    suspendedSubmission = pending ? { userId: session.value.userId, snapshot: { ...pending, state: 'UNCERTAIN' } } : undefined
+    session.value = null
+    saveStoredSession(null)
+    // Preserve draft on 401 session expiration per spec Section 5
+    clearUserStores(false)
+    uiStore.openLoginModal('登录已过期，重新登录后可继续。你的画面描述已保留。')
+  }
+
+  function init(): void {
+    if (initialized) return
+    initialized = true
+    configureHttpAuth({
+      getCredentials: () =>
+        session.value ? { code: session.value.code, token: session.value.token } : null,
+      onUnauthorized: handleUnauthorized
+    })
+    if (session.value) {
+      hydrateAuthenticatedUser(session.value)
+    }
+  }
+
+  function applyAuthenticatedSession(nextSession: AuthSession): void {
+    const previous = session.value
+    const snapshot = suspendedSubmission?.userId === nextSession.userId ? suspendedSubmission.snapshot
+      : previous?.userId === nextSession.userId ? creationStore.pendingSubmission : undefined
+    suspendedSubmission = undefined
+    if (previous && (previous.userId !== nextSession.userId || previous.token !== nextSession.token)) {
+      clearUserStores(true)
+    } else {
+      mediaStore.revokeAll()
+    }
+
+    if (snapshot && creationStore.pendingSubmission === null) creationStore.pendingSubmission = { ...snapshot, state: 'UNCERTAIN' }
+    session.value = nextSession
+    saveStoredSession(nextSession)
+    hydrateAuthenticatedUser(nextSession)
+    uiStore.completeLoginModal()
+    uiStore.pushToast(`已登录 ${nextSession.maskedLabel}`, 'success')
+  }
+
+  interface AuthResult {
+    ok: boolean
+    error?: string
+    switchToLogin?: boolean
+  }
+
+  async function authenticate(params: PhoneCredentials, register: boolean): Promise<AuthResult> {
+    const mobile = params.mobile.trim()
+    const { password } = params
+    if (!/^1[0-9]{10}$/.test(mobile)) return { ok: false, error: '请输入 11 位手机号。' }
+    if (!password.trim()) return { ok: false, error: '请输入密码。' }
+    if (register && (password.length < 8 || password.length > 128)) {
+      return { ok: false, error: '请设置 8 至 128 位密码。' }
+    }
+    if (register) {
+      try {
+        const result = await registerViaBff({ mobile, password })
+        if (!result.registered) return { ok: false, error: '注册失败，请稍后再试。' }
+      } catch (err) {
+        return {
+          ok: false,
+          switchToLogin: err instanceof ApiError && err.code === 'USER_EXIST',
+          error: formatApiErrorMessage(err, '注册失败，请稍后再试。')
+        }
+      }
+    }
+    try {
+      const res = await loginViaBff({ mobile, password })
+      applyAuthenticatedSession({
+        userId: String(res.userId),
+        code: res.code,
+        token: res.token,
+        mobile,
+        maskedLabel: maskMobile(mobile)
+      })
+      return { ok: true }
+    } catch (err) {
+      if (register) {
+        return { ok: false, switchToLogin: true, error: '注册成功，自动登录失败，请使用刚设置的密码登录。' }
+      }
+      return { ok: false, error: formatApiErrorMessage(err, '登录失败，请稍后再试。') }
+    }
+  }
+
+  function loginWithPassword(params: PhoneCredentials) {
+    return authenticate(params, false)
+  }
+
+  function registerWithPassword(params: PhoneCredentials) {
+    return authenticate(params, true)
+  }
+
+  function logout(): void {
+    suspendedSubmission = undefined
+    session.value = null
+    saveStoredSession(null)
+    // Spec: logging out clears draft, cached private images, balance, and page state
+    clearUserStores(true)
+    uiStore.pushToast('已退出登录', 'neutral')
+  }
+
+  return {
+    session,
+    isLoggedIn,
+    init,
+    loginWithPassword,
+    registerWithPassword,
+    logout
+  }
+})

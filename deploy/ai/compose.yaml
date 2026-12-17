@@ -1,0 +1,307 @@
+name: lingcanvas-ai-v0
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${AI_DB_PASSWORD:?Run scripts/ai/Start-Infrastructure.ps1 first}
+      TZ: UTC
+    ports: ["127.0.0.1:13316:3306"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ../../sql/ai:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysql -uroot -h127.0.0.1 -e 'SELECT 1 FROM ai_creation_db.consumed_event LIMIT 0'"]
+      interval: 4s
+      timeout: 4s
+      retries: 30
+  redis:
+    image: redis:7.2
+    ports: ["127.0.0.1:16389:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 15
+  campaign-redis:
+    image: redis:7.2
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 15
+  namesrv:
+    image: apache/rocketmq:5.2.0
+    command: sh mqnamesrv
+    environment:
+      JAVA_OPT_EXT: "-Xms128m -Xmx256m -Xmn64m -XX:ActiveProcessorCount=2"
+  broker:
+    image: apache/rocketmq:5.2.0
+    depends_on: [namesrv]
+    command: sh mqbroker -n namesrv:9876 -c /etc/rocketmq/ai.conf
+    environment:
+      NAMESRV_ADDR: namesrv:9876
+      JAVA_OPT_EXT: "-Xms384m -Xmx512m -Xmn128m -XX:ActiveProcessorCount=2"
+    volumes:
+      - ./broker.conf:/etc/rocketmq/ai.conf:ro
+      - broker-data:/home/rocketmq/store
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/10911' && (test -f /tmp/route-ready || (sh mqadmin topicRoute -n namesrv:9876 -t LingCanvasAi 2>&1 | grep -q ai-v0 && touch /tmp/route-ready))"]
+      interval: 5s
+      timeout: 15s
+      retries: 30
+  proxy:
+    image: apache/rocketmq:5.2.0
+    depends_on:
+      broker:
+        condition: service_healthy
+    command: sh mqproxy -n namesrv:9876 -pc /etc/rocketmq/proxy.json
+    environment:
+      NAMESRV_ADDR: namesrv:9876
+      JAVA_OPT_EXT: "-Xms128m -Xmx384m -Xmn64m -XX:ActiveProcessorCount=2"
+    volumes:
+      - ./proxy.json:/etc/rocketmq/proxy.json:ro
+    ports: ["127.0.0.1:18081:8081"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8081'"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+  object-store:
+    image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
+    command: server /data --address ":9000" --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${AI_OBJECT_ACCESS_KEY:?Run scripts/ai/Start-Infrastructure.ps1 first}
+      MINIO_ROOT_PASSWORD: ${AI_OBJECT_SECRET_KEY:?Run scripts/ai/Start-Infrastructure.ps1 first}
+    ports: ["127.0.0.1:19000:9000", "127.0.0.1:19001:9001"]
+    volumes:
+      - object-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/ready"]
+      interval: 4s
+      timeout: 3s
+      retries: 30
+  base-data:
+    profiles: [auth]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:6083/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    image: maven:3.9.11-eclipse-temurin-17
+    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    volumes:
+      - ../../lingcanvas-server/lingcanvas-base-data-service/target/lingcanvas-base-data-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+    depends_on: [mysql, redis]
+    environment:
+      SPRING_PROFILES_ACTIVE: ai
+      SPRING_CLOUD_NACOS_DISCOVERY_ENABLED: "false"
+      SPRING_CLOUD_NACOS_DISCOVERY_REGISTER_ENABLED: "false"
+      SPRING_CLOUD_SENTINEL_ENABLED: "false"
+      SPRING_BOOT_ADMIN_CLIENT_ENABLED: "false"
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health
+      MANAGEMENT_ENDPOINT_HEALTH_SHOWDETAILS: never
+      SPRING_DATASOURCE_DRIVERCLASSNAME: com.mysql.cj.jdbc.Driver
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/ai_local_auth?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC
+      SPRING_DATASOURCE_USERNAME: ai_auth
+      SPRING_DATASOURCE_PASSWORD: ${AI_AUTH_PASSWORD}
+  user:
+    profiles: [auth]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:6082/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    image: maven:3.9.11-eclipse-temurin-17
+    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    volumes:
+      - ../../lingcanvas-server/lingcanvas-user-service/target/lingcanvas-user-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+    depends_on: [mysql, redis]
+    environment:
+      SPRING_PROFILES_ACTIVE: ai
+      SPRING_CLOUD_NACOS_DISCOVERY_ENABLED: "false"
+      SPRING_CLOUD_NACOS_DISCOVERY_REGISTER_ENABLED: "false"
+      SPRING_CLOUD_SENTINEL_ENABLED: "false"
+      SPRING_BOOT_ADMIN_CLIENT_ENABLED: "false"
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health
+      MANAGEMENT_ENDPOINT_HEALTH_SHOWDETAILS: never
+      SPRING_DATASOURCE_DRIVERCLASSNAME: com.mysql.cj.jdbc.Driver
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/ai_local_auth?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC
+      SPRING_DATASOURCE_USERNAME: ai_auth
+      SPRING_DATASOURCE_PASSWORD: ${AI_AUTH_PASSWORD}
+      SPRING_APPLICATION_JSON: '{"spring.cloud.openfeign.client.config.lingcanvas-base-data-service.url":"http://base-data:6083"}'
+  gateway:
+    profiles: [auth]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:6085/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    image: maven:3.9.11-eclipse-temurin-17
+    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    volumes:
+      - ../../lingcanvas-server/lingcanvas-gateway-service/target/lingcanvas-gateway-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+    depends_on: [redis, base-data, user]
+    ports: ["127.0.0.1:16085:6085"]
+    environment:
+      AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
+      SPRING_PROFILES_ACTIVE: ai
+      SPRING_CLOUD_NACOS_DISCOVERY_ENABLED: "false"
+      SPRING_CLOUD_NACOS_DISCOVERY_REGISTER_ENABLED: "false"
+      SPRING_CLOUD_SENTINEL_ENABLED: "true"
+      SPRING_BOOT_ADMIN_CLIENT_ENABLED: "false"
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health
+      MANAGEMENT_ENDPOINT_HEALTH_SHOWDETAILS: never
+      SPRING_APPLICATION_JSON: '{"spring.cloud.openfeign.client.config.lingcanvas-base-data-service.url":"http://base-data:6083"}'
+      AI_GATEWAY_PURCHASE_QPS: ${AI_GATEWAY_PURCHASE_QPS:-200}
+      AI_GATEWAY_STATUS_QPS: ${AI_GATEWAY_STATUS_QPS:-100}
+      AI_GATEWAY_PAYMENT_QPS: ${AI_GATEWAY_PAYMENT_QPS:-100}
+      AI_GATEWAY_CANCEL_QPS: ${AI_GATEWAY_CANCEL_QPS:-100}
+      AI_GATEWAY_SHARED_ASSET_QPS: ${AI_GATEWAY_SHARED_ASSET_QPS:-10}
+      AI_ENV: ${AI_ENV:-local}
+  campaign:
+    profiles: [ai]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:16101/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    image: maven:3.9.11-eclipse-temurin-17
+    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    volumes:
+      - ../../lingcanvas-ai/lingcanvas-ai-campaign-service/target/lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+    depends_on: [mysql, proxy, campaign-redis]
+    ports: ["127.0.0.1:16101:16101"]
+    environment:
+      AI_MYSQL: mysql:3306
+      AI_BIND: 0.0.0.0
+      AI_MQ_ENDPOINTS: proxy:8081
+      AI_SERVICE_PASSWORD: ${AI_CAMPAIGN_PASSWORD}
+      AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
+      AI_ORDER_URL: http://order:16102
+      SPRING_DATA_REDIS_HOST: campaign-redis
+      SPRING_DATA_REDIS_TIMEOUT: 500ms
+      SPRING_DATA_REDIS_CONNECT_TIMEOUT: 500ms
+      MANAGEMENT_HEALTH_REDIS_ENABLED: "false"
+      AI_CAMPAIGN_RATE: ${AI_CAMPAIGN_RATE:-50}
+      AI_CAMPAIGN_BURST: ${AI_CAMPAIGN_BURST:-100}
+  order:
+    profiles: [ai]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:16102/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    image: maven:3.9.11-eclipse-temurin-17
+    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    volumes:
+      - ../../lingcanvas-ai/lingcanvas-ai-order-service/target/lingcanvas-ai-order-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+    depends_on: [mysql, proxy]
+    ports: ["127.0.0.1:16102:16102"]
+    environment:
+      AI_MYSQL: mysql:3306
+      AI_BIND: 0.0.0.0
+      AI_MQ_ENDPOINTS: proxy:8081
+      AI_SERVICE_PASSWORD: ${AI_ORDER_PASSWORD}
+      AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
+      AI_PAY_URL: http://pay:16103
+      AI_CREATION_URL: http://creation:16104
+      SPRING_TASK_SCHEDULING_POOL_SIZE: 3
+  pay:
+    profiles: [ai]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:16103/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    image: maven:3.9.11-eclipse-temurin-17
+    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    volumes:
+      - ../../lingcanvas-ai/lingcanvas-ai-pay-service/target/lingcanvas-ai-pay-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+    depends_on: [mysql, proxy]
+    ports: ["127.0.0.1:16103:16103"]
+    environment:
+      AI_MYSQL: mysql:3306
+      AI_BIND: 0.0.0.0
+      AI_MQ_ENDPOINTS: proxy:8081
+      AI_SERVICE_PASSWORD: ${AI_PAY_PASSWORD}
+      AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
+      AI_MOCK_PAYMENT: "true"
+  creation:
+    profiles: [ai]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:16104/actuator/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    image: maven:3.9.11-eclipse-temurin-17
+    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    volumes:
+      - wan-receipts:/wan-receipts
+      - ../../lingcanvas-ai/lingcanvas-ai-creation-service/target/lingcanvas-ai-creation-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+      proxy:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    ports: ["127.0.0.1:16104:16104"]
+    environment:
+      AI_MYSQL: mysql:3306
+      AI_BIND: 0.0.0.0
+      AI_MQ_ENDPOINTS: proxy:8081
+      AI_SERVICE_PASSWORD: ${AI_CREATION_PASSWORD}
+      AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
+      AI_OBJECT_ENDPOINT: http://object-store:9000
+      AI_WAN_RECEIPT_DIR: /wan-receipts
+      AI_WAN_REVIEW_KEY: ${AI_WAN_REVIEW_KEY:-}
+      AI_ASSET_REVIEW_KEY: ${AI_ASSET_REVIEW_KEY:-}
+      AI_COMMUNITY_ENABLED: ${AI_COMMUNITY_ENABLED:-false}
+      AI_COMMUNITY_RANK_ENABLED: ${AI_COMMUNITY_RANK_ENABLED:-false}
+      AI_INBOX_STREAM_ENABLED: ${AI_INBOX_STREAM_ENABLED:-false}
+      AI_REDIS_HOST: redis
+      AI_REDIS_PORT: "6379"
+      AI_ENV: ${AI_ENV:-local}
+      AI_WAN_ENABLED: ${AI_WAN_ENABLED:-false}
+      AI_OPS_WRITES_ENABLED: ${AI_OPS_WRITES_ENABLED:-false}
+      AI_RECONCILIATION_ENABLED: ${AI_RECONCILIATION_ENABLED:-false}
+      AI_ORDER_URL: http://order:16102
+      AI_PAY_URL: http://pay:16103
+      AI_CAMPAIGN_URL: http://campaign:16101
+      AI_WAN_AIMD_ENABLED: ${AI_WAN_AIMD_ENABLED:-false}
+      AI_WAN_AIMD_SUCCESSES: ${AI_WAN_AIMD_SUCCESSES:-8}
+      AI_WAN_AIMD_COOLDOWN_SECONDS: ${AI_WAN_AIMD_COOLDOWN_SECONDS:-30}
+      AI_CREATION_FAIR_DISPATCH: ${AI_CREATION_FAIR_DISPATCH:-true}
+      AI_DISPATCH_SCOPE: ${AI_DISPATCH_SCOPE:-PROVIDER}
+      AI_ROUTING_MODE: ${AI_ROUTING_MODE:-FIXED}
+      AI_ROUTING_SHADOW_POLICY: ${AI_ROUTING_SHADOW_POLICY:-AUTO}
+      AI_ROUTING_ACTIVE_POLICY: ${AI_ROUTING_ACTIVE_POLICY:-AUTO}
+      AI_ROUTING_DEMO_PROVIDERS: ${AI_ROUTING_DEMO_PROVIDERS:-}
+      AI_BATCH_ENABLED: ${AI_BATCH_ENABLED:-false}
+      AI_BATCH_BACKLOG_LIMIT: ${AI_BATCH_BACKLOG_LIMIT:-3}
+      AI_TASK_BACKLOG_LIMIT: ${AI_TASK_BACKLOG_LIMIT:-18}
+      AI_ADMISSION_RETRY_SECONDS: ${AI_ADMISSION_RETRY_SECONDS:-5}
+      AI_LIVE_USER_LIMIT: ${AI_LIVE_USER_LIMIT:-2}
+      AI_WAN_WORKSPACE: ${AI_WAN_WORKSPACE:-}
+      AI_WAN_KEY: ${AI_WAN_KEY:-}
+      AI_WAN_USER: ${AI_WAN_USER:-0}
+      AI_WAN_MAX_TASKS: ${AI_WAN_MAX_TASKS:-0}
+      AI_WAN_BUDGET_FEN: ${AI_WAN_BUDGET_FEN:-0}
+      AI_BUDGET_PLATFORM_DAILY_MICROS: ${AI_BUDGET_PLATFORM_DAILY_MICROS:-280000}
+      AI_BUDGET_WAN_DAILY_MICROS: ${AI_BUDGET_WAN_DAILY_MICROS:-280000}
+      AI_BUDGET_USER_DAILY_CALLS: ${AI_BUDGET_USER_DAILY_CALLS:-2}
+      AI_OBJECT_ACCESS_KEY: ${AI_OBJECT_ACCESS_KEY}
+      AI_OBJECT_SECRET_KEY: ${AI_OBJECT_SECRET_KEY}
+volumes:
+  mysql-data:
+    name: ${LC_VOLUME_PREFIX:-lingcanvas-ai-v0}_mysql-data
+  broker-data:
+    name: ${LC_VOLUME_PREFIX:-lingcanvas-ai-v0}_broker-data
+  object-data:
+    name: ${LC_VOLUME_PREFIX:-lingcanvas-ai-v0}_object-data
+  wan-receipts:
+    name: ${LC_VOLUME_PREFIX:-lingcanvas-ai-v0}_wan-receipts

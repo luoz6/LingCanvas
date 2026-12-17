@@ -1,0 +1,30 @@
+{
+  "recordedAt": "2026-12-17T10:39:40Z",
+  "id": "fair-dispatch",
+  "metrics": [
+    "FIFO 完成 32 项，提交 32 次，429 0 次，等待 P95 28 轮。",
+    "FAIR 完成 32 项，提交 32 次，429 0 次，等待 P95 1 轮。",
+    "本次本地计时，FIFO 等待 P95 1699 ms、领取 16.8 次/秒。公平调度等待 P95 98 ms、领取 15.5 次/秒。"
+  ],
+  "limitations": [
+    "轮次表示离散领取或提交步骤，无法换算为秒。",
+    "版本为采集工作树的 Git 基线，另记录实际采集测试文件摘要。",
+    "单次隔离对照，真实渠道、整机吞吐和公网延迟尚未验证。"
+  ],
+  "commands": [
+    "./scripts/ai/With-CreationTestDb.ps1 -Run { mvn -B -Pai -pl lingcanvas-ai/lingcanvas-ai-creation-service -am \"-Dlingcanvas.showcase=true\" \"-Dtest=CreationTaskTest#comparesFifoWithFairSchedulingForOccasionalSmallUsers+compareAdaptiveAndFixedConcurrencyUnderChangingSimulatedCapacity,CreationBatchTest#competingWorkersShareOneSlotAndScheduleNewOwnersBeforeTheSixthImage\" \"-Dsurefire.failIfNoSpecifiedTests=false\" test }"
+  ],
+  "source": "ISOLATED_TEST",
+  "verdict": "VERIFIED",
+  "environment": "Java 17、隔离 MySQL 8.0 容器与本地 Maven 测试进程",
+  "failures": [
+    "测试以失败结算释放槽位，完成数表示已处理任务。"
+  ],
+  "commit": "181d04c1699b01060b3aedb119ef035f77843d1a",
+  "samples": [
+    "同一输入各执行一次，每组 32 次领取，等待以 8 个零星任务为样本。",
+    "采集源 CreationTaskTest.java SHA-256 ff81840f827e5e92b9fabd1536f606ac93d209f504a2d13140e04341edb94b05",
+    "采集源 CreationBatchTest.java SHA-256 603bd2400365fadadfcb2dcef1d7e7f8944a9e288eedbf6dd30ad59daa77dcec"
+  ],
+  "workload": "24 个积压任务与 8 个零星用户请求，共用一个槽位，每次领取后固定等待 10 ms。"
+}

@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "buildId": "v7-1",
+  "generatedAt": "2026-12-17T10:42:00Z",
+  "cases": [
+    {
+      "id": "batch-partial",
+      "title": "三张图，两张成功",
+      "path": "cases/batch-partial.json",
+      "sha256": "65cfb9647821f904dbb0f76000c3b17b47c7c7fbe68d2541d7d8979f45c69cbd"
+    },
+    {
+      "id": "trade-once",
+      "title": "重复投递，只发放一次",
+      "path": "cases/trade-once.json",
+      "sha256": "eae25c06a98607a211b35061c39f4a39a51728abe7026f936811d07e0840af97"
+    },
+    {
+      "id": "unknown-receipt",
+      "title": "未知结果与迟到回执",
+      "path": "cases/unknown-receipt.json",
+      "sha256": "7bce66e78a1b6b8cf2569a896874cc540e6dfc932fc9452a4385295d11bbbd4a"
+    },
+    {
+      "id": "batch-fairness",
+      "title": "批次与单图争用槽位",
+      "path": "cases/batch-fairness.json",
+      "sha256": "c30a57016ce9d23d77f81737905e514a58714eb108aa51e4fa5c00c975f879d3"
+    }
+  ],
+  "comparisons": [
+    {
+      "id": "fair-vs-fifo",
+      "title": "FIFO 与公平调度",
+      "path": "comparisons/fair-vs-fifo.json",
+      "sha256": "00e09e4961ef0ee38ba18a2c26c01b9752239cbfbb3aeb911ac187135af63800"
+    },
+    {
+      "id": "aimd-vs-fixed",
+      "title": "固定并发与 AIMD",
+      "path": "comparisons/aimd-vs-fixed.json",
+      "sha256": "22393a671f3a9f559b582918b37c9897f3993bc8df845d4d7e0b3e5333c8ef7f"
+    }
+  ],
+  "reports": [
+    {
+      "id": "fair-dispatch",
+      "title": "公平调度对照记录",
+      "path": "reports/fair-dispatch.json",
+      "sha256": "8f427df4d4a9cbd0dfd9d8cb5583b0357d8da2f8e4e50b2cda74fda4698fecd5"
+    },
+    {
+      "id": "adaptive-concurrency",
+      "title": "并发窗口对照记录",
+      "path": "reports/adaptive-concurrency.json",
+      "sha256": "1db95fc16ba6eac17a3ba30763a5750913f959deeff1457b68136496e9d44fd6"
+    },
+    {
+      "id": "batch-dispatch",
+      "title": "六图批次竞争记录",
+      "path": "reports/batch-dispatch.json",
+      "sha256": "54a133afc309f8d163a79d6d4c94b14e9318197a164774d1687fa6ca1ffd2f4f"
+    },
+    {
+      "id": "single-host",
+      "title": "单机部署验收",
+      "path": "reports/single-host.json",
+      "sha256": "2f9d1ac2a69547b5dc11216f968e84e9d9818ee2d3ae8c519367c4773a89e9fc"
+    }
+  ]
+}

@@ -1,0 +1,78 @@
+{
+  "id": "trade-once",
+  "source": "ILLUSTRATION",
+  "unit": "ms",
+  "initial": {
+    "available": 0,
+    "frozen": 0,
+    "consumed": 0
+  },
+  "events": [
+    {
+      "seq": 1,
+      "at": 0,
+      "service": "Pay",
+      "action": "PAYMENT_CONFIRMED",
+      "ref": "O1",
+      "delta": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "seq": 2,
+      "at": 650,
+      "service": "Outbox",
+      "action": "DELIVERY_ATTEMPT",
+      "ref": "M1",
+      "delta": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "seq": 3,
+      "at": 1150,
+      "service": "Creation",
+      "action": "GRANT",
+      "ref": "O1",
+      "delta": [
+        100,
+        0,
+        0
+      ]
+    },
+    {
+      "seq": 4,
+      "at": 1650,
+      "service": "Outbox",
+      "action": "DELIVERY_ATTEMPT",
+      "ref": "M1",
+      "delta": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "seq": 5,
+      "at": 2100,
+      "service": "Creation",
+      "action": "DUPLICATE_IGNORED",
+      "ref": "M1",
+      "delta": [
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "assertions": {
+    "available": 100,
+    "frozen": 0,
+    "consumed": 0
+  },
+  "reportId": null
+}

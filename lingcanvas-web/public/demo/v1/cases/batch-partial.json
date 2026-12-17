@@ -1,0 +1,66 @@
+{
+  "id": "batch-partial",
+  "source": "ILLUSTRATION",
+  "unit": "ms",
+  "initial": {
+    "available": 100,
+    "frozen": 0,
+    "consumed": 0
+  },
+  "events": [
+    {
+      "seq": 1,
+      "at": 0,
+      "service": "Gateway",
+      "action": "BATCH_ACCEPTED",
+      "ref": "X1",
+      "delta": [
+        -30,
+        30,
+        0
+      ]
+    },
+    {
+      "seq": 2,
+      "at": 1400,
+      "service": "Creation",
+      "action": "DELIVERED",
+      "ref": "T1",
+      "delta": [
+        0,
+        -10,
+        10
+      ]
+    },
+    {
+      "seq": 3,
+      "at": 2100,
+      "service": "Creation",
+      "action": "DELIVERED",
+      "ref": "T2",
+      "delta": [
+        0,
+        -10,
+        10
+      ]
+    },
+    {
+      "seq": 4,
+      "at": 2500,
+      "service": "Creation",
+      "action": "FAILED_RELEASED",
+      "ref": "T3",
+      "delta": [
+        10,
+        -10,
+        0
+      ]
+    }
+  ],
+  "assertions": {
+    "available": 80,
+    "frozen": 0,
+    "consumed": 20
+  },
+  "reportId": null
+}

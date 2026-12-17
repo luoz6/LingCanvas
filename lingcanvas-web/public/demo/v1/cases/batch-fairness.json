@@ -1,0 +1,342 @@
+{
+  "initial": {
+    "frozen": 0,
+    "available": 100,
+    "consumed": 0
+  },
+  "id": "batch-fairness",
+  "source": "ISOLATED_TEST",
+  "unit": "round",
+  "events": [
+    {
+      "at": 0,
+      "action": "BATCH_ACCEPTED",
+      "delta": [
+        -60,
+        60,
+        0
+      ],
+      "seq": 1,
+      "ref": "X1",
+      "service": "Creation"
+    },
+    {
+      "at": 1,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 2,
+      "ref": "A1",
+      "service": "Creation"
+    },
+    {
+      "at": 1,
+      "action": "TASK_ACCEPTED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 3,
+      "ref": "B1",
+      "service": "Creation"
+    },
+    {
+      "at": 1,
+      "action": "TASK_ACCEPTED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 4,
+      "ref": "C1",
+      "service": "Creation"
+    },
+    {
+      "at": 1,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 5,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 1,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        -10,
+        10
+      ],
+      "seq": 6,
+      "ref": "A1",
+      "service": "Creation"
+    },
+    {
+      "at": 2,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 7,
+      "ref": "A2",
+      "service": "Creation"
+    },
+    {
+      "at": 2,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 8,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 2,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        -10,
+        10
+      ],
+      "seq": 9,
+      "ref": "A2",
+      "service": "Creation"
+    },
+    {
+      "at": 3,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 10,
+      "ref": "B1",
+      "service": "Creation"
+    },
+    {
+      "at": 3,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 11,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 3,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 12,
+      "ref": "B1",
+      "service": "Creation"
+    },
+    {
+      "at": 4,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 13,
+      "ref": "C1",
+      "service": "Creation"
+    },
+    {
+      "at": 4,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 14,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 4,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 15,
+      "ref": "C1",
+      "service": "Creation"
+    },
+    {
+      "at": 5,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 16,
+      "ref": "A3",
+      "service": "Creation"
+    },
+    {
+      "at": 5,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 17,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 5,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        -10,
+        10
+      ],
+      "seq": 18,
+      "ref": "A3",
+      "service": "Creation"
+    },
+    {
+      "at": 6,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 19,
+      "ref": "A4",
+      "service": "Creation"
+    },
+    {
+      "at": 6,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 20,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 6,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        -10,
+        10
+      ],
+      "seq": 21,
+      "ref": "A4",
+      "service": "Creation"
+    },
+    {
+      "at": 7,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 22,
+      "ref": "A5",
+      "service": "Creation"
+    },
+    {
+      "at": 7,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 23,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 7,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        -10,
+        10
+      ],
+      "seq": 24,
+      "ref": "A5",
+      "service": "Creation"
+    },
+    {
+      "at": 8,
+      "action": "CLAIMED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 25,
+      "ref": "A6",
+      "service": "Creation"
+    },
+    {
+      "at": 8,
+      "action": "CLAIM_MISSED",
+      "delta": [
+        0,
+        0,
+        0
+      ],
+      "seq": 26,
+      "ref": "X2",
+      "service": "Creation"
+    },
+    {
+      "at": 8,
+      "action": "DELIVERED",
+      "delta": [
+        0,
+        -10,
+        10
+      ],
+      "seq": 27,
+      "ref": "A6",
+      "service": "Creation"
+    }
+  ],
+  "reportId": "batch-dispatch",
+  "assertions": {
+    "frozen": 0,
+    "available": 40,
+    "consumed": 60
+  }
+}

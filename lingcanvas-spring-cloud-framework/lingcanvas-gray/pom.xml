@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.lingcanvas</groupId>
+        <artifactId>lingcanvas-spring-cloud-framework</artifactId>
+        <version>${revision}</version>
+    </parent>
+
+    <artifactId>lingcanvas-gray</artifactId>
+    <name>lingcanvas-gray</name>
+    <description>灰度服务组件框架</description>
+    <packaging>pom</packaging>
+
+    <modules>
+        <module>lingcanvas-gray-base</module>
+        <module>lingcanvas-gray-gateway</module>
+        <module>lingcanvas-gray-webmvc</module>
+    </modules>
+</project>
