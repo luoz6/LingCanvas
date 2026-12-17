@@ -103,7 +103,7 @@ watch(
 
 async function handleFavoriteClick(): Promise<void> {
   if (!authStore.isLoggedIn) {
-    uiStore.openLoginModal('登录后将返回当前分享页，你可以继续将这件作品收藏到「我的收藏」。')
+    uiStore.openLoginModal('登录后将返回当前分享页，你可以继续将这件作品收藏到「个人空间 · 收藏」。')
     return
   }
 
@@ -213,7 +213,7 @@ async function confirmRemoveFavorite(): Promise<void> {
               <span>
                 <template v-if="savingFav">保存中…</template>
                 <template v-else-if="isFavorited">已收藏</template>
-                <template v-else>收藏到我的收藏</template>
+                <template v-else>收藏作品</template>
               </span>
             </button>
 
@@ -229,7 +229,7 @@ async function confirmRemoveFavorite(): Promise<void> {
     <ConfirmModal
       :open="removeConfirmOpen"
       title="取消收藏这件作品？"
-      message="此操作仅从你的「我的收藏」中移除，不会影响原作品或他人查看。"
+      message="此操作仅从个人空间的收藏中移除，不会影响原作品或他人查看。"
       confirm-label="确认取消收藏"
       cancel-label="保留收藏"
       danger

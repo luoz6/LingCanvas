@@ -121,7 +121,8 @@ onScopeDispose(() => { request?.abort(); personalRequest?.abort() })
 
 <template>
   <main class="page-container">
-    <RouterLink class="btn btn-ghost" :to="{ name: 'explore', query: route.query }">返回灵感社区</RouterLink>
+    <RouterLink v-if="route.query.from === 'likes'" class="btn btn-ghost" to="/space?tab=likes">返回个人空间</RouterLink>
+    <RouterLink v-else class="btn btn-ghost" :to="{ name: 'explore', query: route.query }">返回灵感社区</RouterLink>
     <p v-if="loading" role="status">正在加载作品…</p>
     <div v-else-if="error" class="notice-banner warning" role="alert">
       <p>{{ error }}</p>
@@ -164,6 +165,7 @@ onScopeDispose(() => { request?.abort(); personalRequest?.abort() })
 </template>
 
 <style scoped>
+.post-actions button:first-child[aria-pressed=true] { background: #fff0f4; color: #c3204b; border-color: #ffccd8; }
 .post-detail { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(0,1fr); gap: clamp(18px,4vw,56px); margin-top: 16px; }
 .post-detail > :first-child { border-radius: var(--radius-md); }
 .post-caption { align-self: center; overflow-wrap: anywhere; }

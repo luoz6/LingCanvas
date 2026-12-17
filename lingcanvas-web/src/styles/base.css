@@ -106,18 +106,21 @@ a {
   gap: 8px;
   min-height: 44px;
   padding: 0 18px;
-  border-radius: var(--radius-md);
+  border-radius: 14px;
   border: 1px solid transparent;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
   font-size: 14px;
-  font-weight: 500;
+  font-weight: 600;
   line-height: 1;
   white-space: nowrap;
-  transition: background-color var(--transition-fast), border-color var(--transition-fast),
+  transition: box-shadow var(--transition-fast), background-color var(--transition-fast), border-color var(--transition-fast),
     color var(--transition-fast), transform var(--transition-fast), opacity var(--transition-fast);
 }
 
 .btn:active:not(:disabled) {
-  transform: scale(0.985);
+  transform: translateY(1px) scale(.97);
+  box-shadow: none;
 }
 
 .btn:disabled {
@@ -138,19 +141,24 @@ a {
 }
 
 .btn-primary {
-  background: var(--brand-primary);
+  background: linear-gradient(180deg, #7060e8, var(--brand-primary) 88%);
+  border-color: #4f3cc9;
+  box-shadow: inset 0 1px #ffffff4a, 0 2px 4px #392e911c, 0 5px 12px #5541cd1a;
   color: #FFFFFF;
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--brand-hover);
+  background: linear-gradient(180deg, #6451e0, var(--brand-hover));
+  box-shadow: inset 0 1px #ffffff40, 0 5px 14px #5143c938;
 }
 
 .btn-primary:active:not(:disabled) {
   background: var(--brand-active);
+  box-shadow: inset 0 2px 5px #17124d42;
 }
 
 .btn-secondary {
+  box-shadow: inset 0 -2px 2px #15152e04, 0 2px 4px #2525470a;
   background: var(--bg-surface);
   color: var(--text-primary);
   border-color: var(--border-strong);
@@ -158,7 +166,8 @@ a {
 
 .btn-secondary:hover:not(:disabled) {
   background: var(--bg-subtle);
-  border-color: #B9C4D4;
+  border-color: var(--brand-soft-border);
+  color: var(--brand-soft-text);
 }
 
 .btn-ghost {
@@ -192,6 +201,18 @@ a {
 
 .btn-block {
   width: 100%;
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .btn:is(.btn-primary,.btn-secondary):hover:not(:active,:disabled) { transform: translateY(-1px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0s !important;
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* Form Controls */

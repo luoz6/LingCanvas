@@ -40,7 +40,7 @@ export const useReferenceFavorites = defineStore('referenceFavorites', () => {
       localStorage.setItem(key, JSON.stringify(next))
       ids.value = next
       error.value = ''
-      ui.pushToast(remove ? '已取消收藏' : '已收藏到本机，可在「我的收藏」查看', 'success')
+      ui.pushToast(remove ? '已取消收藏' : '已收藏到本机，可在「个人空间 · 收藏」查看', 'success')
     } catch {
       error.value = '无法更新收藏，请允许网站使用本地存储后重试。'
       ui.pushToast(error.value, 'danger')

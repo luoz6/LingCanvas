@@ -126,8 +126,13 @@ export const router = createRouter({
     {
       path: '/favorites',
       name: 'favorites',
-      component: () => import('@/views/FavoritesView.vue'),
-      meta: { title: '我的收藏', screenId: '09' }
+      redirect: { path: '/space', query: { tab: 'favorites' } }
+    },
+    {
+      path: '/space',
+      name: 'space',
+      component: () => import('@/views/SpaceView.vue'),
+      meta: { title: '个人空间', screenId: '09' }
     },
     {
       path: '/:pathMatch(.*)*',

@@ -48,7 +48,7 @@ const navItems = [
   { name: 'explore', to: '/explore', label: '灵感社区' },
   { name: 'create', to: '/create', label: '创作' },
   { name: 'library', to: '/library', label: '任务与作品' },
-  { name: 'favorites', to: '/favorites', label: '我的收藏' }
+  { name: 'space', to: '/space', label: '个人空间' }
 ]
 
 const showBalanceSkeleton = computed(
@@ -119,7 +119,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
           >
             登录
           </button>
-          <RouterLink v-else to="/favorites" class="btn btn-ghost btn-sm tabular-nums">
+          <RouterLink v-else to="/space" class="btn btn-ghost btn-sm tabular-nums">
             {{ authStore.session?.maskedLabel }}
           </RouterLink>
         </template>

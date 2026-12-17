@@ -60,15 +60,7 @@ async function handleConfirmRemove(): Promise<void> {
 </script>
 
 <template>
-  <main class="page-container">
-    <div class="page-header fav-header">
-      <div>
-        <h1 class="page-title">我的收藏</h1>
-        <p class="page-subtitle">收集喜欢的画面，随时拿来继续创作。</p>
-      </div>
-      <RouterLink class="btn btn-primary" to="/explore?tab=inspiration">浏览图库 <PhArrowRight /></RouterLink>
-    </div>
-
+  <section>
     <section class="local">
       <h2 class="section-title">图库收藏 <span>{{ saved.items.length }}</span></h2>
       <p>仅保存在当前浏览器，清除网站数据后会移除。</p>
@@ -190,7 +182,7 @@ async function handleConfirmRemove(): Promise<void> {
       @confirm="handleConfirmRemove"
       @cancel="removingAssetId = null"
     />
-  </main>
+  </section>
 </template>
 
 <style scoped>

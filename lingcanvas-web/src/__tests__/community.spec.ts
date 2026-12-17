@@ -105,29 +105,44 @@ it('renders a page of twenty thumbnails, lazily loads later cards, and restores 
   const cards = Array.from({ length: 20 }, (_, index) => ({
     postId: String(index + 1), title: '公开作品 ' + (index + 1), alias: '创作者', category: 'PRODUCT',
     tags: ['warm'], thumbUrl: '/api/community/posts/' + (index + 1) + '/thumb?revision=1',
-    width: 768, height: 768, revision: 1
+    width: 768, height: 768, revision: 1, likeCount: 2
   }))
-  const fetchListing = vi.spyOn(globalThis,'fetch').mockImplementation(async (url) => {
+  const pinia = createPinia()
+  const auth = useAuthStore(pinia)
+  auth.init()
+  auth.session = { userId: 'owner', token: 'owner', code: 'test', mobile: '13800138000', maskedLabel: '138****8000' }
+  const fetchListing = vi.spyOn(globalThis,'fetch').mockImplementation(async (url,init) => {
+    if (String(url).includes('liked-ids')) return response(['1'])
+    if (String(url).endsWith('/1/like') && init?.method === 'DELETE') return response({ liked: false, likeCount: 1 })
     return response({ items: String(url).includes('tag=warm') ? cards.slice(0,1) : cards, nextCursor: null })
   })
   const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/space', component: { template: '<div />' } },
+    { path: '/create', component: { template: '<div />' } },
     { path: '/explore', name: 'explore', component: ExploreView },
     { path: '/explore/:postId', name: 'explore-post', component: { template: '<div />' } }
   ] })
   await router.push('/explore')
-  const wrapper = mount(ExploreView,{ global: { plugins: [router] } })
+  const wrapper = mount(ExploreView,{ global: { plugins: [router,pinia] } })
   await flushPromises()
   const images = wrapper.findAll('img')
   expect(images).toHaveLength(20)
   expect(images.every(img => /\/thumb\?revision=1$/.test(img.attributes('src') ?? ''))).toBe(true)
   expect(images.filter(img => img.attributes('loading') === 'lazy')).toHaveLength(16)
+  expect(fetchListing.mock.calls.filter(([url]) => String(url).includes('liked-ids'))).toHaveLength(1)
+  expect(wrapper.get('.like').attributes('aria-pressed')).toBe('true')
+  await wrapper.get('.like').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('.like').attributes('aria-pressed')).toBe('false')
+  expect(wrapper.get('.like').text()).toBe('1')
   await images[0].trigger('error')
   await wrapper.get('.thumbnail-error button').trigger('click')
   expect(wrapper.findAll('img')).toHaveLength(20)
   await wrapper.findAll('select')[1].setValue('warm')
   await flushPromises()
   expect(router.currentRoute.value.query.tag).toBe('warm')
-  expect(fetchListing.mock.calls.at(-1)?.[0]).toBe('/api/community/posts?tag=warm')
+  expect(fetchListing.mock.calls.map(([url]) => url)).toContain('/api/community/posts?tag=warm')
+  expect(fetchListing.mock.calls.at(-1)?.[0]).toBe('/api/community/liked-ids?ids=1')
   expect(wrapper.findAll('img')).toHaveLength(1)
   wrapper.unmount()
 })

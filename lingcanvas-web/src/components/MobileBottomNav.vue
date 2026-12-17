@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { PhSquaresFour, PhPaintBrushBroad, PhImagesSquare, PhBookmarkSimple, PhCompass } from '@phosphor-icons/vue'
+import { PhSquaresFour, PhPaintBrushBroad, PhImagesSquare, PhUserCircle, PhCompass } from '@phosphor-icons/vue'
 
 const route = useRoute()
 const hidden = computed(() => Boolean(route.meta.simplifiedHeader))
@@ -11,7 +11,7 @@ const tabs = [
   { name: 'explore', to: '/explore', label: '灵感', icon: PhCompass },
   { name: 'create', to: '/create', label: '创作', icon: PhPaintBrushBroad },
   { name: 'library', to: '/library', label: '作品', icon: PhImagesSquare },
-  { name: 'favorites', to: '/favorites', label: '收藏', icon: PhBookmarkSimple }
+  { name: 'space', to: '/space', label: '我的', icon: PhUserCircle }
 ]
 
 function isActive(name: string): boolean {

@@ -78,7 +78,7 @@ export const useFavoritesStore = defineStore('favorites', () => {
       return {
         ok: true,
         assetId: saved.assetId,
-        message: '已收藏到「我的收藏」'
+        message: '已收藏到「个人空间 · 收藏」'
       }
     } catch (err) {
       const status = (err as { status?: number })?.status

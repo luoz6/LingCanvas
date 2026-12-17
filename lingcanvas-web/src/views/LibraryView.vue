@@ -28,9 +28,10 @@ const uiStore = useUiStore()
 const router = useRouter()
 const route = useRoute()
 
+const props = defineProps<{ worksOnly?: boolean }>()
 type LibraryTab = 'tasks' | 'works' | 'batches'
 const activeTab = computed<LibraryTab>(() =>
-  route.query.tab === 'works' || route.query.tab === 'batches' ? route.query.tab : 'tasks'
+  props.worksOnly ? 'works' : route.query.tab === 'works' || route.query.tab === 'batches' ? route.query.tab : 'tasks'
 )
 const cancellingId = ref<string | null>(null)
 
@@ -101,7 +102,7 @@ watch([activeTab, () => authStore.session], () => {
 onScopeDispose(() => pageRequest?.abort())
 
 onMounted(() => {
-  if (authStore.isLoggedIn) {
+  if (!props.worksOnly && authStore.isLoggedIn) {
     void creationStore.refreshTasks()
   }
 })
@@ -109,7 +110,7 @@ onMounted(() => {
 watch(
   () => authStore.isLoggedIn,
   (loggedIn) => {
-    if (loggedIn) {
+    if (!props.worksOnly && loggedIn) {
       void creationStore.refreshTasks()
     }
   }
@@ -165,8 +166,8 @@ function openWorkDetail(task: ApiTaskView): void {
 </script>
 
 <template>
-  <main class="page-container">
-    <div class="page-header library-header">
+  <component :is="worksOnly ? 'section' : 'main'" :class="{ 'page-container': !worksOnly }">
+    <div v-if="!worksOnly" class="page-header library-header">
       <div>
         <h1 class="page-title">任务与作品</h1>
         <p class="page-subtitle">
@@ -193,8 +194,8 @@ function openWorkDetail(task: ApiTaskView): void {
 
     <div v-if="!authStore.isLoggedIn" class="empty-panel panel">
       <PhImageSquare :size="40" weight="duotone" class="empty-icon" />
-      <h2>登录后查看你的任务与作品</h2>
-      <p>你的私有作品和最近 50 条创作任务仅对你本人可见。</p>
+      <h2>登录后查看你的{{ worksOnly ? '作品' : '任务与作品' }}</h2>
+      <p>{{ worksOnly ? '生成的图片会自动保存在这里，默认仅自己可见。' : '你的私有作品和最近 50 条创作任务仅对你本人可见。' }}</p>
       <button
         type="button"
         class="btn btn-primary"
@@ -212,7 +213,7 @@ function openWorkDetail(task: ApiTaskView): void {
         </button>
       </div>
 
-      <div class="tabs-bar" role="tablist">
+      <div v-if="!worksOnly" class="tabs-bar" role="tablist">
         <button
           type="button"
           role="tab"
@@ -396,7 +397,7 @@ function openWorkDetail(task: ApiTaskView): void {
           @click="loadPage(invalidCursor)">{{ invalidCursor ? '重新加载列表' : pageError ? '重试' : '加载更多' }}</button>
       </template>
     </template>
-  </main>
+  </component>
 </template>
 
 <style scoped>
