@@ -26,6 +26,7 @@ export interface OwnedPost {
 }
 
 export interface PostInput {
+  publishNow?: boolean
   shareVersion: number
   revision: number
   listed: boolean

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { PhImages, PhHeart, PhBookmarkSimple, PhCompass, PhMagicWand } from '@phosphor-icons/vue'
+import { PhImages, PhHeart, PhBookmarkSimple, PhCompass, PhMagicWand, PhArrowLeft } from '@phosphor-icons/vue'
 import { useAuthStore } from '@/stores/auth'
 import { requestJson } from '@/api/http'
 import type { CommunityCard } from '@/api/community'
@@ -18,6 +18,7 @@ const tabs = [
   { key: 'likes', icon: PhHeart, title: '喜欢' }
 ]
 const active = computed(() => tabs.find(tab => tab.key === route.query.tab)?.key ?? 'works')
+const picking = computed(() => active.value === 'works' && route.query.publish === '1')
 const posts = ref<CommunityCard[]>([])
 const cursor = ref<string>()
 const busy = ref(false)
@@ -58,7 +59,12 @@ function remove(id: string) {
 
 <template>
   <main class="page-container">
-    <header class="space-header">
+    <header v-if="picking" class="picker-header">
+      <RouterLink to="/explore"><PhArrowLeft :size="16" />返回灵感社区</RouterLink>
+      <h1 class="page-title">选择要发布的作品</h1>
+      <p class="page-subtitle">从你在灵绘生成的图片中选一张，填写标题并预览。选中图片不会自动公开。</p>
+    </header>
+    <header v-else class="space-header">
       <div>
         <h1 class="page-title">个人空间</h1>
         <p class="page-subtitle">{{ auth.session?.maskedLabel ?? '访客模式' }} · {{ auth.isLoggedIn ? '管理你的作品与灵感' : '登录后可查看账号作品与互动' }}</p>
@@ -66,14 +72,14 @@ function remove(id: string) {
       <RouterLink v-if="active === 'works'" to="/create" class="btn btn-primary"><PhMagicWand :size="18" />开始创作</RouterLink>
       <RouterLink v-else to="/explore?tab=inspiration" class="btn btn-primary"><PhCompass :size="18" />浏览图库</RouterLink>
     </header>
-    <nav aria-label="个人空间">
+    <nav v-if="!picking" aria-label="个人空间">
       <RouterLink v-for="tab in tabs" :key="tab.key" :to="{ path: '/space', query: { tab: tab.key } }"
         :class="{ chosen: active === tab.key }" :aria-current="active === tab.key ? 'page' : undefined">
         <component :is="tab.icon" :size="19" :weight="active === tab.key ? 'fill' : 'regular'" />{{ tab.title }}
       </RouterLink>
     </nav>
     <div :key="active" class="space-panel">
-      <LibraryView v-if="active === 'works'" works-only />
+      <LibraryView v-if="active === 'works'" works-only :picking="picking" />
       <FavoritesView v-else-if="active === 'favorites'" />
       <section v-else>
         <h2 class="section-title">喜欢的参考图</h2>
@@ -93,6 +99,9 @@ function remove(id: string) {
 </template>
 
 <style scoped>
+.picker-header { margin-bottom: 24px; }
+.picker-header a { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 14px; color: var(--text-secondary); font-size: 14px; }
+.picker-header a:hover { color: var(--brand-primary); }
 .space-header, nav, nav a { display: flex; align-items: center; gap: 8px; }
 .space-header { justify-content: space-between; margin-bottom: 22px; }
 nav { padding: 5px; border-radius: 16px; width: fit-content; background: #eaeaf4; gap: 3px; margin-bottom: 26px; }
@@ -107,7 +116,7 @@ nav a:last-child.chosen svg { color: #e52f57; }
 @media (max-width: 700px) {
   nav { width: 100%; margin-bottom: 20px; }
   nav a { padding: 0; flex: 1; font-size: 14px; gap: 5px; }
-  .page-subtitle { display: none; }
+  .space-header .page-subtitle { display: none; }
   .space-header { margin-bottom: 14px; }
 }
 </style>

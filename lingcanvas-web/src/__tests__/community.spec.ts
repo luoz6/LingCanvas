@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import CommunityConsent from '@/components/CommunityConsent.vue'
 import { useAuthStore } from '@/stores/auth'
 import ExploreView from '@/views/ExploreView.vue'
+import WorkDetailView from '@/views/WorkDetailView.vue'
 import ExplorePostView from '@/views/ExplorePostView.vue'
 import RecipeEditor from '@/components/RecipeEditor.vue'
 import { useCreationStore } from '@/stores/creation'
@@ -23,8 +24,8 @@ function setup() {
   auth.init()
   auth.session = { userId: 'owner', token: 'owner', code: 'test', mobile: '13800138000', maskedLabel: '138****8000' }
   const wrapper = mount(CommunityConsent,{
-    props: { assetId: '901', shareVersion: 3, published: true, recipe },
-    global: { plugins: [pinia], stubs: { Teleport: true } }
+    props: { assetId: '901', shareVersion: 3, recipe },
+    global: { plugins: [pinia], stubs: { Teleport: true, PrivateImage: true, RouterLink: true } }
   })
   return {wrapper,auth}
 }
@@ -41,12 +42,12 @@ it('requires a public-content preview and separate remix consent before applying
   })
   const {wrapper} = setup()
   await flushPromises()
-  const controls=wrapper.findAll('input[type=checkbox]')
-  expect((controls[0].element as HTMLInputElement).checked).toBe(false)
-  await controls[0].setValue(true)
+  expect(wrapper.text()).not.toContain('撤回投稿')
+  expect(wrapper.find('form').exists()).toBe(false)
+  await wrapper.get('.community-consent .btn-primary').trigger('click')
   await wrapper.get('input[type=text]').setValue('白瓷杯')
-  expect((wrapper.findAll('.consent-choice input')[1].element as HTMLInputElement).checked).toBe(false)
-  await wrapper.findAll('.consent-choice input')[1].setValue(true)
+  expect((wrapper.get('.remix input').element as HTMLInputElement).checked).toBe(false)
+  await wrapper.get('.remix input').setValue(true)
   await wrapper.get('form').trigger('submit')
   expect(body).toBeUndefined()
   expect(wrapper.get('[role=dialog]').text()).toContain('窗边的白瓷杯')
@@ -72,12 +73,136 @@ it('permits withdrawal while the community flag is disabled', async () => {
   })
   const {wrapper}=setup()
   await flushPromises()
-  await wrapper.findAll('.consent-choice input')[0].setValue(false)
-  await wrapper.get('form').trigger('submit')
-  await wrapper.get('[role=dialog] .btn-primary').trigger('click')
+  expect(wrapper.text()).not.toContain('编辑投稿')
+  await wrapper.findAll('button').find(button => button.text() === '从社区撤下')!.trigger('click')
+  await wrapper.get('[role=dialog] .btn-danger').trigger('click')
   await flushPromises()
   expect(saved).toEqual({shareVersion:3,revision:1,listed:false})
-  expect(wrapper.text()).toContain('已撤下广场')
+  expect(wrapper.text()).toContain('已撤回，原分享链接仍可使用')
+  wrapper.unmount()
+})
+
+it.each([false, true])('publishes only after explicit confirmation and respects directPublish=%s', async (directPublish) => {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const auth = useAuthStore()
+  auth.init()
+  auth.session = { userId: 'owner', token: 'owner', code: 'test', mobile: '13800138000', maskedLabel: '138****8000' }
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/works/:assetId', name: 'work-detail', component: WorkDetailView },
+    { path: '/s/:token', component: { template: '<div />' } },
+    { path: '/explore/:postId', component: { template: '<div />' } },
+    { path: '/create', component: { template: '<div />' } }
+  ] })
+  await router.push(directPublish ? '/works/901' : '/works/901?publish=1')
+  const base = '/api/assets/901'
+  const asset = { assetId: '901', visibility: 'PRIVATE', directPublish }
+  const shareVersion = directPublish ? 0 : 3
+  const post = { ...initial, listed: true, revision: 1, postId: '700', title: '窗边', status: 'PENDING' }
+  let approved = false
+  let submitted = false
+  let withdrawn = false
+  const calls: string[] = []
+  const writes: unknown[] = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const path = String(url)
+    calls.push(path)
+    if (init?.body) writes.push(JSON.parse(String(init.body)))
+    if (path === base + '/recipe') return response({ taskId: '11', recipe })
+    if (path === base + '/sharing/withdraw') {
+      withdrawn = true
+      return response({ ...asset, auditStatus: 'APPROVED', version: 4 })
+    }
+    if (directPublish && submitted && path === base + '/sharing') return response({ ...asset, auditStatus: 'APPROVED',
+      visibility: 'PUBLIC', version: 1, sharePath: '/api/shared-assets/abc' })
+    if (path === base + '/sharing') return response(approved
+      ? { ...asset, auditStatus: 'APPROVED', version: 2 } : { ...asset, auditStatus: directPublish ? 'PENDING' : 'UNREVIEWED', version: 0 })
+    if (path === base + '/sharing/submit') return response({ ...asset, auditStatus: 'PENDING', version: 1 })
+    if (path === base + '/sharing/publish') return response({ ...asset, auditStatus: 'APPROVED',
+      visibility: 'PUBLIC', version: 3, sharePath: '/api/shared-assets/abc' })
+    if (path === base + '/post') {
+      if (withdrawn) return response({ ...initial, status: 'HIDDEN', shareVersion: 4 })
+      if (init?.method === 'PUT') {
+        submitted = true
+        return response(directPublish ? { ...post, shareVersion: 1, status: 'LIVE', thumbnailStatus: 'PENDING' } : post)
+      }
+      return response(submitted ? { ...post, shareVersion: directPublish ? 1 : 3, status: 'LIVE', thumbnailStatus: 'READY' }
+        : { ...initial, shareVersion })
+    }
+    return response([])
+  })
+  const wrapper = mount(WorkDetailView, { global: { plugins: [pinia, router], stubs: { Teleport: true, PrivateImage: true } } })
+  const click = async (label: string) => {
+    await wrapper.findAll('button').find(b => b.text() === label)!.trigger('click')
+    await flushPromises()
+  }
+  await flushPromises()
+  if (directPublish) {
+    expect(wrapper.text()).not.toContain('审核')
+    expect(wrapper.text()).toContain('仅自己可见')
+    expect(wrapper.text()).not.toContain('目前仅通过链接分享')
+    expect(wrapper.text()).toContain('生成链接')
+    await click('发布作品')
+    expect(wrapper.text()).not.toContain('生成链接')
+  } else {
+    expect(wrapper.find('.community-consent').exists()).toBe(false)
+    await click('提交图片审核')
+    expect(wrapper.text()).toContain('图片审核中')
+    approved = true
+    await click('刷新审核进度')
+    expect(calls).not.toContain(base + '/post')
+    await click('开启链接分享')
+    expect(writes).toEqual([{ version: 0 }, { version: 2 }])
+  }
+  await wrapper.get('input[type=text]').setValue('窗边')
+  await wrapper.get('form').trigger('submit')
+  expect(wrapper.get('[role=dialog]').text()).not.toContain(recipe.prompt)
+  expect(writes).toHaveLength(directPublish ? 0 : 2)
+  await click(directPublish ? '确认发布' : '确认提交')
+  expect(writes.at(-1)).toEqual({ title: '窗边', listed: true, allowRemix: false, category: 'PRODUCT', tags: [],
+    shareVersion, revision: 0, publishNow: directPublish || undefined })
+  if (directPublish) {
+    expect(writes).toHaveLength(1)
+    expect(wrapper.text()).toContain('复制链接')
+    expect(wrapper.text()).not.toContain('审核')
+  } else {
+    expect(wrapper.text()).toContain('等待文案审核')
+    await click('刷新状态')
+  }
+  expect(wrapper.get('.community-consent a').attributes('href')).toBe('/explore/700')
+  if (directPublish) {
+    await router.replace('/works/901?publish=1')
+    await click('撤回全部分享')
+    await click('保持公开')
+    expect(withdrawn).toBe(false)
+    await click('撤回全部分享')
+    await click('确认撤回')
+    expect(wrapper.text()).toContain('仅自己可见')
+    expect(wrapper.text()).toContain('生成链接')
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.find('.community-consent a').exists()).toBe(false)
+  }
+  wrapper.unmount()
+})
+
+it('allows a rejected post to be edited and keeps the draft private when preview is cancelled', async () => {
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => response({
+    ...initial, status: 'REJECTED', listed: true, revision: 2, title: '原题', publicReason: '请修改标题'
+  }))
+  const { wrapper } = setup()
+  await flushPromises()
+  expect(wrapper.text()).toContain('请修改标题')
+  await wrapper.findAll('button').find(button => button.text() === '修改并重提')!.trigger('click')
+  expect((wrapper.get('input[type=text]').element as HTMLInputElement).value).toBe('原题')
+  await wrapper.get('input[type=text]').setValue('新题')
+  const tags = wrapper.findAll('.tags input')
+  for (const tag of tags.slice(0, 3)) await tag.setValue(true)
+  expect(tags[3].attributes('disabled')).toBeDefined()
+  await wrapper.get('form').trigger('submit')
+  expect(wrapper.get('[role=dialog]').text()).toContain('新题')
+  await wrapper.get('[role=dialog] .btn-secondary').trigger('click')
+  expect(wrapper.find('form').exists()).toBe(true)
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false)
   wrapper.unmount()
 })
 

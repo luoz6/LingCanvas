@@ -5,8 +5,8 @@ import {
   PhArrowLeft,
   PhArrowSquareOut,
   PhArrowsClockwise,
-  PhCheckCircle,
-  PhCopy,
+  PhCheck,
+  PhCaretDown,
   PhDownloadSimple,
   PhGlobe,
   PhLock,
@@ -25,6 +25,7 @@ import { ApiError } from '@/api/http'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import PrivateImage from '@/components/PrivateImage.vue'
 import CommunityConsent from '@/components/CommunityConsent.vue'
+import ShareOption from '@/components/ShareOption.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useCreationStore } from '@/stores/creation'
 import { useMediaStore } from '@/stores/media'
@@ -49,6 +50,7 @@ const route = useRoute()
 const router = useRouter()
 
 const assetId = computed(() => String(route.params.assetId || ''))
+const picking = computed(() => route.query.publish === '1')
 const sharing = ref<ApiAssetSharing | null>(null)
 const loadingSharing = ref(false)
 const notFound = ref(false)
@@ -95,29 +97,17 @@ const looksWithdrawnBefore = computed(() => {
   return withdrawnLocally.value || sharing.value.version >= 4
 })
 
-const sharingStateLabel = computed(() => {
-  if (!sharing.value) return { label: '', tone: 'neutral' as const }
-  const s = sharing.value
-  if (s.visibility === 'PUBLIC') {
-    return { label: '已公开', tone: 'success' as const }
-  }
-  if (s.auditStatus === 'UNREVIEWED') {
-    return { label: '私有 · 未提交审核', tone: 'neutral' as const }
-  }
-  if (s.auditStatus === 'PENDING') {
-    return { label: '私有 · 审核中', tone: 'warning' as const }
-  }
-  if (s.auditStatus === 'REJECTED') {
-    return { label: '私有 · 审核未通过', tone: 'danger' as const }
-  }
-  if (s.auditStatus === 'BLOCKED') return { label: '私有 · 已封禁分享', tone: 'danger' as const }
-  if (looksWithdrawnBefore.value) {
-    return { label: '撤回后 · 私有且已通过', tone: 'info' as const }
-  }
-  return { label: '私有 · 审核已通过', tone: 'info' as const }
-})
+const published = computed(() => sharing.value?.visibility === 'PUBLIC')
+const direct = computed(() => sharing.value?.directPublish === true)
+const editingPost = ref(false)
+const publishSteps = ['图片审核', '开启分享', '社区投稿']
+const stepIndex = computed(() => published.value ? 2 : sharing.value?.auditStatus === 'APPROVED' ? 1 : 0)
+const reviewLabels = {
+  UNREVIEWED: '仅自己可见', PENDING: '图片审核中', APPROVED: '图片已通过',
+  REJECTED: '图片未通过', BLOCKED: '已限制分享'
+}
 
-async function loadSharing(showToastOnSuccess = false): Promise<void> {
+async function loadSharing(): Promise<void> {
   if (!authStore.isLoggedIn || !assetId.value) return
   const sequence = ++sharingSequence
   loadingSharing.value = true
@@ -128,9 +118,6 @@ async function loadSharing(showToastOnSuccess = false): Promise<void> {
     if (sequence !== sharingSequence) return
     sharing.value = result
     conflictNotice.value = ''
-    if (showToastOnSuccess) {
-      uiStore.pushToast('已刷新当前作品的审核与可见性状态', 'neutral')
-    }
   } catch (err) {
     if (sequence !== sharingSequence) return
     if (err instanceof ApiError && err.status === 404) {
@@ -165,9 +152,11 @@ watch(
     loadError.value = ''
     conflictNotice.value = ''
     withdrawnLocally.value = false
+    withdrawModalOpen.value = false
     appealText.value = ''
     appealOpen.value = false
     actionLoading.value = false
+    editingPost.value = false
     if (authStore.isLoggedIn) {
       void loadSharing()
     }
@@ -211,78 +200,43 @@ async function handleDownload(): Promise<void> {
   }
 }
 
-async function handleConflictOrError(err: unknown): Promise<void> {
-  if (err instanceof ApiError && err.status === 409) {
-    conflictNotice.value = formatApiErrorMessage(err, '作品状态已更新，请确认最新状态。')
-    await loadSharing(false)
-    return
-  }
-  uiStore.pushToast(formatApiErrorMessage(err), 'danger')
-}
-
-async function handleSubmitReview(): Promise<void> {
-  if (!sharing.value) return
-  conflictNotice.value = ''
-  actionLoading.value = true
-  try {
-    sharing.value = await submitAssetForReview(sharing.value.assetId, sharing.value.version)
-    uiStore.pushToast('已提交审核，审核完成前作品仍仅对你自己可见。', 'success')
-  } catch (err) {
-    await handleConflictOrError(err)
-  } finally {
-    actionLoading.value = false
-  }
-}
-
-async function handleAppeal(): Promise<void> {
+async function updateSharing(action: 'review' | 'appeal' | 'publish' | 'withdraw'): Promise<void> {
   const current = sharing.value
-  const session = authStore.session
-  if (!current?.canAppeal || !session || actionLoading.value || appealText.value.trim().length < 2) return
+  if (!current || !authStore.isLoggedIn || actionLoading.value || loadingSharing.value) return
+  if (action === 'appeal' && (!current.canAppeal || appealText.value.trim().length < 2)) return
+  const sequence = ++sharingSequence
   actionLoading.value = true
   conflictNotice.value = ''
+  loadError.value = ''
   try {
-    const saved = await appealAssetReview(current.assetId, current.version, appealText.value.trim())
-    if (authStore.session !== session || assetId.value !== current.assetId) return
-    sharing.value = saved
+    const update = {
+      review: submitAssetForReview,
+      appeal: (id: string, version: number) => appealAssetReview(id, version, appealText.value.trim()),
+      publish: publishAsset,
+      withdraw: withdrawAsset
+    }[action]
+    const result = await update(current.assetId, current.version)
+    if (sequence !== sharingSequence) return
+    sharing.value = result
+    withdrawnLocally.value = action === 'withdraw'
     appealText.value = ''
     appealOpen.value = false
-    uiStore.pushToast('已提交复核申请，作品保持私有。', 'success')
   } catch (err) {
-    if (authStore.session === session && assetId.value === current.assetId) await handleConflictOrError(err)
+    if (sequence !== sharingSequence) return
+    if (err instanceof ApiError && err.status === 409) {
+      actionLoading.value = false
+      withdrawModalOpen.value = false
+      const notice = formatApiErrorMessage(err, '作品状态已更新，请确认最新状态。')
+      await loadSharing()
+      if (sharingSequence === sequence + 1) conflictNotice.value = notice
+    } else {
+      loadError.value = formatApiErrorMessage(err)
+    }
   } finally {
-    if (authStore.session === session && assetId.value === current.assetId) actionLoading.value = false
-  }
-}
-
-async function handlePublish(): Promise<void> {
-  if (!sharing.value) return
-  conflictNotice.value = ''
-  actionLoading.value = true
-  try {
-    sharing.value = await publishAsset(sharing.value.assetId, sharing.value.version)
-    withdrawnLocally.value = false
-    uiStore.pushToast('作品已发布，已生成新的公开分享链接。', 'success')
-  } catch (err) {
-    await handleConflictOrError(err)
-  } finally {
-    actionLoading.value = false
-  }
-}
-
-async function confirmWithdraw(): Promise<void> {
-  if (!sharing.value) return
-  conflictNotice.value = ''
-  actionLoading.value = true
-  try {
-    sharing.value = await withdrawAsset(sharing.value.assetId, sharing.value.version)
-    withdrawnLocally.value = true
-    withdrawModalOpen.value = false
-    uiStore.pushToast('已撤回分享，旧链接已失效并恢复为私有。', 'warning')
-  } catch (err) {
-    withdrawModalOpen.value = false
-    await handleConflictOrError(err)
-  } finally {
-    actionLoading.value = false
+    if (sequence === sharingSequence) {
+      withdrawModalOpen.value = false
+      actionLoading.value = false
+    }
   }
 }
 
@@ -300,9 +254,9 @@ async function handleCopyShareLink(): Promise<void> {
 <template>
   <main class="page-container">
     <div class="back-row">
-      <button type="button" class="back-btn" @click="router.push('/library')">
+      <button type="button" class="back-btn" @click="router.push(picking ? '/space?publish=1' : '/library')">
         <PhArrowLeft :size="16" />
-        <span>返回任务与作品</span>
+        <span>{{ picking ? '重新选择作品' : '返回任务与作品' }}</span>
       </button>
     </div>
 
@@ -348,107 +302,71 @@ async function handleCopyShareLink(): Promise<void> {
         </div>
       </section>
 
-      <!-- Right: Download & Sharing Management Panel (360px) -->
       <aside class="sidebar-panel panel" aria-label="作品操作与分享管理">
-        <div class="side-block">
-          <div class="side-head">
-            <h1 class="work-title">{{ displayTitle }}</h1>
-            <span class="status-badge" :class="sharingStateLabel.tone">
-              <PhGlobe v-if="sharing.visibility === 'PUBLIC'" :size="13" weight="fill" />
-              <PhLock v-else :size="13" weight="fill" />
-              <span>{{ sharingStateLabel.label }}</span>
-            </span>
-          </div>
-
-          <dl class="meta-dl">
-            <div class="meta-row">
-              <dt>作品编号</dt>
-              <dd class="mono">{{ sharing.assetId }}</dd>
-            </div>
-            <div class="meta-row">
-              <dt>规格</dt>
-              <dd class="tabular-nums">768 × 768 · PNG</dd>
-            </div>
-            <div v-if="relatedTask" class="meta-row">
-              <dt>生成时间</dt>
-              <dd class="tabular-nums">{{ formatLocalDateTime(relatedTask.createdAt) }}</dd>
-            </div>
-            <div v-if="relatedTask" class="meta-row">
-              <dt>消耗算力</dt>
-              <dd class="tabular-nums">{{ relatedTask.costCredits }} 点</dd>
-            </div>
-            <div class="meta-row">
-              <dt>状态版本</dt>
-              <dd class="mono">v{{ sharing.version }}</dd>
-            </div>
-          </dl>
-
-          <button
-            type="button"
-            class="btn btn-primary btn-lg btn-block"
-            :disabled="downloading"
-            @click="handleDownload"
-          >
-            <PhDownloadSimple :size="18" weight="bold" />
-            <span>{{ downloading ? '准备下载…' : '下载 PNG' }}</span>
+        <div class="side-head">
+          <h1 class="work-title">{{ displayTitle }}</h1>
+          <button type="button" class="btn btn-ghost btn-sm download" :aria-label="downloading ? '准备中…' : '下载原图'"
+            :disabled="downloading" @click="handleDownload">
+            <PhDownloadSimple :size="17" /><span>{{ downloading ? '准备中…' : '下载原图' }}</span>
           </button>
         </div>
 
-        <div class="side-divider" />
-        <section v-if="recipe" class="side-block recipe-summary" aria-label="创作参数">
-            <h2 class="section-title">创作参数</h2>
-            <p>{{ recipe.recipe.prompt }}</p>
-            <p>{{ fallbackModelQuote(recipe.recipe.modelId).modelName }} · {{ recipe.recipe.width }} × {{ recipe.recipe.height }}</p>
-            <p>任务 {{ recipe.taskId }}<template v-if="recipe.recipe.sourceTaskId"> · 复用自 {{ recipe.recipe.sourceTaskId }}</template></p>
-            <RouterLink class="btn btn-secondary btn-sm"
-              :to="{ path: '/create', query: { sourceTaskId: recipe.taskId } }">使用这组参数</RouterLink>
-        </section>
-        <div v-else-if="recipeError" class="notice-banner warning">
-          <span>{{ recipeError }}</span>
-          <button type="button" class="btn btn-secondary btn-sm" @click="loadRecipe">重试</button>
-        </div>
-        <div v-if="recipe || recipeError" class="side-divider" />
+        <section class="side-block publish-panel" aria-label="分享与社区发布" aria-live="polite">
+          <div class="publish-head">
+            <h2 class="section-title">{{ editingPost ? '灵感社区' : '分享与发布' }}</h2>
+            <span v-if="!published" class="status-badge"
+              :class="direct ? 'private' : sharing.auditStatus === 'PENDING' ? 'warning' : sharing.auditStatus === 'APPROVED' ? 'success' : 'neutral'">
+              <PhLock :size="13" />{{ direct ? '仅自己可见' : reviewLabels[sharing.auditStatus] }}
+            </span>
+          </div>
+          <ol v-if="!direct && !['REJECTED','BLOCKED'].includes(sharing.auditStatus)" class="steps" aria-label="发布流程">
+            <li v-for="(label, i) in publishSteps" :key="label" :class="{ done: i < stepIndex }"
+              :aria-current="i === stepIndex ? 'step' : undefined">
+              <span><PhCheck v-if="i < stepIndex" weight="bold" :size="13" /><template v-else>{{ i + 1 }}</template></span>
+              {{ label }}
+            </li>
+          </ol>
 
-        <!-- Sharing State Machine -->
-        <div class="side-block">
-          <h2 class="section-title">可见性与分享</h2>
-
+          <p v-if="loadError" class="notice-banner danger" role="alert">{{ loadError }}</p>
           <div v-if="conflictNotice" class="notice-banner warning conflict-box" role="alert">
             <span>{{ conflictNotice }}</span>
-            <button type="button" class="btn btn-secondary btn-sm" @click="loadSharing(true)">
+            <button type="button" class="btn btn-secondary btn-sm" @click="loadSharing()">
               重查状态
             </button>
           </div>
 
-          <!-- 1. Private · Unreviewed -->
-          <template v-if="sharing.visibility === 'PRIVATE' && sharing.auditStatus === 'UNREVIEWED'">
+          <CommunityConsent v-if="direct || published" :asset-id="sharing.assetId" :share-version="sharing.version"
+            :direct="direct" :busy="actionLoading || loadingSharing" :start-editing="picking && !withdrawnLocally" :recipe="recipe?.recipe"
+            @refresh-sharing="loadSharing()" @editing="editingPost = $event" />
+
+          <template v-else-if="sharing.visibility === 'PRIVATE' && sharing.auditStatus === 'UNREVIEWED'">
             <p class="share-desc">
-              当前仅自己可见。若希望生成公开链接分享给朋友，请先提交内容审核；审核通过后仍由你决定是否发布。
+              先提交图片审核。通过后，你可以只分享链接，也可以继续投稿，让大家在社区看到这张图。
             </p>
             <button
               type="button"
-              class="btn btn-secondary btn-block"
+              class="btn btn-primary btn-block"
               :disabled="actionLoading"
-              @click="handleSubmitReview"
+              @click="updateSharing('review')"
             >
               <PhPaperPlaneTilt :size="16" />
-              <span>{{ actionLoading ? '提交中…' : '提交审核' }}</span>
+              <span>{{ actionLoading ? '提交中…' : '提交图片审核' }}</span>
             </button>
           </template>
 
           <!-- 2. Private · Pending -->
           <template v-else-if="sharing.visibility === 'PRIVATE' && sharing.auditStatus === 'PENDING'">
             <p class="share-desc">
-              作品正在等待运营审核，目前仍为仅自己可见状态。审核不承诺处理时长，你可以随时刷新查看结果。
+              图片仍仅自己可见。审核结果会发到消息中心，通过后请回到这里开启分享。
             </p>
             <button
               type="button"
               class="btn btn-secondary btn-block"
               :disabled="loadingSharing"
-              @click="loadSharing(true)"
+              @click="loadSharing()"
             >
               <PhArrowsClockwise :size="16" :class="{ 'icon-spin': loadingSharing }" />
-              <span>{{ loadingSharing ? '刷新中…' : '刷新状态' }}</span>
+              <span>{{ loadingSharing ? '刷新中…' : '刷新审核进度' }}</span>
             </button>
           </template>
 
@@ -459,7 +377,7 @@ async function handleCopyShareLink(): Promise<void> {
             </div>
             <button v-if="sharing.canAppeal && !appealOpen" type="button" class="btn btn-secondary btn-block"
               :disabled="actionLoading" @click="appealOpen = true">申请一次复核</button>
-            <form v-if="sharing.canAppeal && appealOpen" class="appeal-form" @submit.prevent="handleAppeal">
+            <form v-if="sharing.canAppeal && appealOpen" class="appeal-form" @submit.prevent="updateSharing('appeal')">
               <label for="asset-appeal">复核说明</label>
               <textarea id="asset-appeal" v-model="appealText" rows="3" minlength="2" maxlength="500" required />
               <button type="submit" class="btn btn-primary btn-block" :disabled="actionLoading || appealText.trim().length < 2">
@@ -475,76 +393,86 @@ async function handleCopyShareLink(): Promise<void> {
 
           <!-- 4. Private · Approved -->
           <template v-else-if="sharing.visibility === 'PRIVATE' && sharing.auditStatus === 'APPROVED'">
-            <div class="notice-banner success">
-              <div class="approved-row">
-                <PhCheckCircle :size="18" weight="fill" />
-                <span>
-                  <template v-if="looksWithdrawnBefore">
-                    审核结论仍有效。此前撤回的旧链接已永久失效，重新发布将生成新的分享链接。
-                  </template>
-                  <template v-else>
-                    审核已通过！作品目前仍为私有，点击下方按钮确认发布后，持有链接的人即可查看这张图。
-                  </template>
-                </span>
-              </div>
-            </div>
+            <p class="share-desc">
+              <template v-if="looksWithdrawnBefore">之前的链接已失效。重新开启后会生成新链接。</template>
+              目前仅自己可见。开启后，任何拿到链接的人都能查看原图。投稿到社区还需你单独确认。
+            </p>
             <button
               type="button"
               class="btn btn-primary btn-block"
               :disabled="actionLoading"
-              @click="handlePublish"
+              @click="updateSharing('publish')"
             >
               <PhGlobe :size="16" weight="bold" />
-              <span>{{ actionLoading ? '发布中…' : looksWithdrawnBefore ? '重新发布' : '发布作品' }}</span>
+              <span>{{ actionLoading ? '开启中…' : looksWithdrawnBefore ? '重新开启链接分享' : '开启链接分享' }}</span>
             </button>
           </template>
 
-          <!-- 5. Public -->
-          <template v-else>
-            <p class="share-desc">
-              作品已公开。复制的是完整分享页地址，朋友在聊天窗口打开时可以直接看图并登录收藏。
-            </p>
-            <div class="share-link-box">
-              <div class="share-link-text mono">{{ sharePageUrl }}</div>
+          <ShareOption v-if="!editingPost && (direct || published)">
+            <template #title>链接分享</template>
+            <template #description>{{ published ? '持有链接的人可查看原图' : '仅获得链接的人可查看' }}</template>
+            <button v-if="published" type="button" class="btn btn-secondary btn-sm" aria-label="复制分享链接"
+              :disabled="!shareToken || actionLoading" @click="handleCopyShareLink">复制链接</button>
+            <button v-else type="button" class="btn btn-secondary btn-sm" :disabled="actionLoading || loadingSharing"
+              @click="updateSharing('publish')">{{ actionLoading ? '生成中…' : '生成链接' }}</button>
+          </ShareOption>
+          <div v-if="published && !editingPost" class="share-actions">
+            <RouterLink v-if="shareToken" :to="'/s/' + shareToken" class="btn btn-ghost btn-sm">
+              预览分享页 <PhArrowSquareOut :size="15" />
+            </RouterLink>
+            <button type="button" class="btn btn-ghost btn-sm withdraw" :disabled="actionLoading"
+              @click="withdrawModalOpen = true">撤回全部分享</button>
+          </div>
+        </section>
+
+        <details class="work-info">
+          <summary>作品信息与创作参数<PhCaretDown :size="16" /></summary>
+          <dl class="meta-dl">
+            <div class="meta-row">
+              <dt>作品编号</dt>
+              <dd class="mono">{{ sharing.assetId }}</dd>
             </div>
-            <div class="share-actions">
-              <button type="button" class="btn btn-primary btn-block" @click="handleCopyShareLink">
-                <PhCopy :size="16" weight="bold" />
-                <span>复制分享链接</span>
-              </button>
-              <RouterLink
-                v-if="shareToken"
-                :to="`/s/${shareToken}`"
-                class="btn btn-secondary btn-block"
-              >
-                <PhArrowSquareOut :size="16" />
-                <span>打开公开分享页预览</span>
-              </RouterLink>
-              <button
-                type="button"
-                class="btn btn-danger-outline btn-block"
-                :disabled="actionLoading"
-                @click="withdrawModalOpen = true"
-              >
-                撤回分享
-              </button>
+            <div class="meta-row">
+              <dt>规格</dt>
+              <dd class="tabular-nums"><template v-if="recipe">{{ recipe.recipe.width }} × {{ recipe.recipe.height }} · </template>PNG</dd>
             </div>
-          </template>
-          <CommunityConsent :asset-id="sharing.assetId" :share-version="sharing.version"
-            :published="sharing.visibility === 'PUBLIC'" :recipe="recipe?.recipe" />
-        </div>
+            <div v-if="relatedTask" class="meta-row">
+              <dt>生成时间</dt>
+              <dd class="tabular-nums">{{ formatLocalDateTime(relatedTask.createdAt) }}</dd>
+            </div>
+            <div v-if="relatedTask" class="meta-row">
+              <dt>消耗算力</dt>
+              <dd class="tabular-nums">{{ relatedTask.costCredits }} 点</dd>
+            </div>
+            <div class="meta-row">
+              <dt>状态版本</dt>
+              <dd class="mono">v{{ sharing.version }}</dd>
+            </div>
+          </dl>
+          <section v-if="recipe" class="side-block recipe-summary" aria-label="创作参数">
+            <p>{{ recipe.recipe.prompt }}</p>
+            <p>{{ fallbackModelQuote(recipe.recipe.modelId).modelName }} · {{ recipe.recipe.width }} × {{ recipe.recipe.height }}</p>
+            <p>任务 {{ recipe.taskId }}<template v-if="recipe.recipe.sourceTaskId"> · 复用自 {{ recipe.recipe.sourceTaskId }}</template></p>
+            <RouterLink class="btn btn-secondary btn-sm"
+              :to="{ path: '/create', query: { sourceTaskId: recipe.taskId } }">使用这组参数</RouterLink>
+          </section>
+          <div v-else-if="recipeError" class="notice-banner warning">
+            <span>{{ recipeError }}</span>
+            <button type="button" class="btn btn-secondary btn-sm" @click="loadRecipe">重试</button>
+          </div>
+        </details>
       </aside>
     </div>
 
     <ConfirmModal
       :open="withdrawModalOpen"
       title="确认撤回公开分享？"
-      message="撤回后作品将立刻恢复为私有，原分享链接即刻失效，其他用户收藏列表也会隐藏该作品。请注意：此前已被他人下载或保存的本地副本无法收回。"
+      message="作品将恢复为仅自己可见，链接立即失效。社区投稿和同款授权将一并撤回，其他人的收藏中也会隐藏这张图。已下载的副本无法收回。"
       confirm-label="确认撤回"
       cancel-label="保持公开"
       danger
       :loading="actionLoading"
-      @confirm="confirmWithdraw"
+      @confirm="updateSharing('withdraw')"
       @cancel="withdrawModalOpen = false"
     />
   </main>
@@ -554,7 +482,7 @@ async function handleCopyShareLink(): Promise<void> {
 .appeal-form { display: grid; gap: 0.5rem; margin-top: 0.75rem; }
 .appeal-form textarea { font: inherit; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: 0.5rem; resize: vertical; }
 .recipe-summary { padding-block: 12px; overflow-wrap: anywhere; }
-.recipe-summary p { white-space: pre-wrap; }
+.recipe-summary p { margin: 0; white-space: pre-wrap; }
 .back-row {
   margin-bottom: var(--space-4);
 }
@@ -596,7 +524,7 @@ async function handleCopyShareLink(): Promise<void> {
 
 .detail-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) minmax(360px, 400px);
   gap: var(--space-6);
   align-items: start;
 }
@@ -627,6 +555,8 @@ async function handleCopyShareLink(): Promise<void> {
 }
 
 .sidebar-panel {
+  container-type: inline-size;
+  min-width: 0;
   padding: var(--space-6);
   display: flex;
   flex-direction: column;
@@ -639,16 +569,61 @@ async function handleCopyShareLink(): Promise<void> {
   gap: 14px;
 }
 
-.side-head {
+.side-head, .publish-head, .section-title, .share-actions {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
 }
+.side-head, .publish-head { justify-content: space-between; }
+.sidebar-panel :deep(.btn) { border-radius: 9px; box-shadow: none; gap: 6px; }
+.sidebar-panel :deep(.btn-primary) { background: var(--brand-primary); border-color: transparent; }
+.sidebar-panel :deep(.btn-primary:hover:not(:disabled)) { background: var(--brand-hover); box-shadow: none; }
+.sidebar-panel :deep(.btn-primary:active:not(:disabled)) { background: var(--brand-active); }
+.download { padding-inline: 8px; margin-right: -8px; font-weight: 500; }
+.section-title { font-size: 16px; }
+.publish-panel { padding: 20px 0 22px; border-block: 1px solid var(--border-subtle); gap: 20px; }
+.status-badge.private { padding: 0; color: var(--text-muted); gap: 4px; }
+@container (max-width: 272px) {
+  .download span { display: none; }
+  .download { min-width: 44px; }
+}
+.steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.steps li { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.steps li + li { flex: 1; }
+.steps li + li::before { content: ''; height: 1px; flex: 1; margin-left: 5px; background: var(--border-strong); }
+.steps span { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--bg-muted); }
+.steps [aria-current] { color: var(--brand-primary); font-weight: 600; }
+.steps [aria-current] span { background: var(--brand-primary); color: white; }
+.steps .done span { background: var(--tone-success-bg); color: var(--tone-success-text); }
+.work-info summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  font-weight: 500;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+.work-info summary::-webkit-details-marker { display: none; }
+.work-info[open] summary svg { transform: rotate(180deg); }
+.work-info[open] summary { margin-bottom: 12px; }
+.work-info summary:hover { color: var(--brand-primary); }
+.share-actions { flex-wrap: wrap; margin: -8px -6px -6px; }
+.share-actions .btn { padding-inline: 6px; font-weight: 500; }
+.withdraw { margin-left: auto; }
+.withdraw:hover:not(:disabled) { color: var(--tone-danger-text); background: var(--tone-danger-bg); }
 
 .work-title {
   margin: 0;
-  font-size: 20px;
+  font-size: clamp(16px, 5.2cqi, 18px);
   font-weight: 600;
   word-break: break-all;
 }
@@ -679,11 +654,6 @@ async function handleCopyShareLink(): Promise<void> {
   word-break: break-all;
 }
 
-.side-divider {
-  height: 1px;
-  background: var(--border-subtle);
-}
-
 .share-desc {
   margin: 0;
   font-size: 14px;
@@ -691,38 +661,15 @@ async function handleCopyShareLink(): Promise<void> {
   line-height: 1.6;
 }
 
-.approved-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
+.conflict-box { align-items: center; }
 
-.conflict-box {
-  align-items: center;
+@media (min-width: 769px) and (min-height: 700px) {
+  .viewer-panel { position: sticky; top: calc(var(--nav-height) + 16px); }
 }
-
-.share-link-box {
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-}
-
-.share-link-text {
-  font-size: 12px;
-  color: var(--text-primary);
-  word-break: break-all;
-}
-
-.share-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
 @media (max-width: 768px) {
   .detail-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
 
   .viewer-panel,
@@ -730,8 +677,9 @@ async function handleCopyShareLink(): Promise<void> {
     padding: var(--space-4);
   }
 
+  .viewer-img-box { max-width: min(100%, 38dvh); }
   .viewer-stage {
-    min-height: 300px;
+    min-height: 0;
     padding: var(--space-3);
   }
 }
