@@ -1,0 +1,181 @@
+package com.lingcanvas.ai.campaign;
+
+import io.micrometer.core.instrument.MeterRegistry;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.connection.ReturnType;
+import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.stereotype.Component;
+
+@Component
+class CampaignQueueRedis {
+    enum Result { OK, CREATED, REPLAY, CONFLICT, ALREADY_HELD, ALREADY_PURCHASED, SOLD_OUT,
+        BUSY, NOT_READY, NOT_OPEN, PRICE_CHANGED, CAPACITY, OPEN, PREPARING, PURCHASE_MISMATCH, OWNER_MISMATCH, INCOMPLETE_WRITE }
+
+    record Hold(String purchase, String reservation) {}
+    record Offer(String product, long version, long price, long credits, Instant start, Instant end, int total) {}
+
+    private static final DefaultRedisScript<String> PREPARE = script("prepare");
+    private static final DefaultRedisScript<String> ENABLE = script("enable");
+    private static final DefaultRedisScript<String> USER = script("user");
+    private static final DefaultRedisScript<String> RESERVE = script("reserve");
+    private static final DefaultRedisScript<String> APPLY = script("result");
+    private static final DefaultRedisScript<String> REBUILD = script("rebuild");
+    @SuppressWarnings("rawtypes")
+    private static final DefaultRedisScript<List> DUE = new DefaultRedisScript<>("""
+            local time = redis.call('TIME')
+            local now = time[1] * 1000 + math.floor(time[2] / 1000)
+            return redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',now,'LIMIT',0,16)
+            """,List.class);
+
+    private final StringRedisTemplate redis;
+    private final MeterRegistry meters;
+    private final String prefix;
+    private final String rate;
+    private final String burst;
+    private final String maxHolds;
+
+    CampaignQueueRedis(StringRedisTemplate redis, MeterRegistry meters, @Value("${AI_ENV:local}") String environment,
+                       @Value("${AI_CAMPAIGN_RATE:50}") int rate, @Value("${AI_CAMPAIGN_BURST:100}") int burst,
+                       @Value("${AI_CAMPAIGN_MAX_HOLDS:10000}") int maxHolds) {
+        if (!environment.matches("[a-zA-Z0-9_-]{1,40}") || maxHolds < 1) {
+            throw new IllegalArgumentException("Invalid Campaign Redis configuration");
+        }
+        this.redis = redis;
+        this.meters = meters;
+        this.prefix = "lc:"+environment+":flash:v1:";
+        this.rate = Integer.toString(rate);
+        this.burst = Integer.toString(burst);
+        this.maxHolds = Integer.toString(maxHolds);
+    }
+
+    private static DefaultRedisScript<String> script(String name) {
+        var script = new DefaultRedisScript<String>();
+        script.setLocation(new ClassPathResource("campaign-queue-"+name+".lua"));
+        script.setResultType(String.class);
+        return script;
+    }
+
+    private String namespace(CampaignRuntime.Route route) { return prefix+"{"+route.campaign()+"}:"; }
+
+    private List<String> keys(CampaignRuntime.Route route) {
+        String namespace = namespace(route);
+        String epoch = namespace+"e:"+route.epoch()+":";
+        return List.of(namespace+"meta",epoch+"stock",epoch+"users",epoch+"requests",epoch+"holds",
+                epoch+"pending",namespace+"gate",namespace+"publish-fence");
+    }
+
+    Result prepare(CampaignRuntime.Route route,Offer offer) {
+        return run(PREPARE,keys(route),epoch(route),offer.product(),Long.toString(offer.version()),
+                Long.toString(offer.price()),Long.toString(offer.credits()),Long.toString(offer.start().toEpochMilli()),
+                Long.toString(offer.end().toEpochMilli()),Integer.toString(offer.total()),rate,burst,maxHolds);
+    }
+
+    Result enable(CampaignRuntime.Route route) { return run(ENABLE,keys(route),epoch(route)); }
+
+    Result reserve(CampaignRuntime.Route route, PurchaseReplay.Key key, byte[] hash, Hold hold,
+                   PurchaseController.Purchase quote) {
+        var started = io.micrometer.core.instrument.Timer.start(meters);
+        Result result = Result.NOT_READY;
+        try {
+            String user = Long.toString(key.user());
+            String ns = namespace(route);
+            result = run(USER,List.of(ns+"meta",ns+"urate:"+user),epoch(route));
+            if (result == Result.OK) {
+                result = run(RESERVE,keys(route),epoch(route),user,key.requestId(),HexFormat.of().formatHex(hash),
+                        hold.purchase(),hold.reservation(),quote.packageId(),Long.toString(quote.packageVersion()),
+                        Long.toString(quote.campaignPriceFen()),Integer.toString(route.divisor()));
+            }
+            return result;
+        } finally {
+            started.stop(meters.timer("ai.campaign.admission","mode","REDIS_MQ","outcome",result.name()));
+        }
+    }
+
+    record Projection(long reservation,String target,Long purchase,Long user) {}
+    record Fence(long campaign,long source,long version,long rebuild,long target,long deadline) {
+        Fence withDeadline(long expires) { return new Fence(campaign,source,version,rebuild,target,expires); }
+    }
+
+    int maxHolds() { return Integer.parseInt(maxHolds); }
+
+    Result rebuild(String operation,Fence fence,String... extra) {
+        var arguments=new ArrayList<>(List.of(operation,Long.toString(fence.source()),Long.toString(fence.version()),
+                Long.toString(fence.rebuild()),Long.toString(fence.target()),Long.toString(fence.deadline())));
+        arguments.addAll(Arrays.asList(extra));
+        var target=new CampaignRuntime.Route(fence.campaign(),CampaignRuntime.Mode.REDIS_MQ,fence.target(),"REBUILDING");
+        return run(REBUILD,keys(target),arguments.toArray(String[]::new));
+    }
+
+    Result writeSnapshot(String operation,Fence fence,List<CampaignStockAudit.Hold> holds) {
+        var arguments=new ArrayList<String>(holds.size()*6);
+        for (var hold : holds) {
+            arguments.addAll(List.of(Long.toString(hold.reservation()),Long.toString(hold.purchase()),
+                    Long.toString(hold.user()),hold.request(),hold.hash(),hold.state()));
+        }
+        return rebuild(operation,fence,arguments.toArray(String[]::new));
+    }
+
+    Result publish(Fence fence,CampaignStockAudit.Snapshot stock) {
+        var offer=stock.offer();
+        return rebuild("publish",fence,Integer.toString(stock.available()),Integer.toString(stock.holds().size()),
+                stock.ended() ? "ENDED" : "OPEN",offer.product(),Long.toString(offer.version()),
+                Long.toString(offer.price()),Long.toString(offer.credits()),Long.toString(offer.start().toEpochMilli()),
+                Long.toString(offer.end().toEpochMilli()),Integer.toString(offer.total()),rate,burst,maxHolds);
+    }
+
+    Result health(CampaignRuntime.Route route) {
+        return rebuild("health",new Fence(route.campaign(),route.epoch(),0,0,route.epoch(),0));
+    }
+
+    Map<Long,Integer> available(List<CampaignRuntime.Route> routes) {
+        if (routes.isEmpty()) return Map.of();
+        byte[] script=REBUILD.getScriptAsString().getBytes(StandardCharsets.UTF_8);
+        List<Object> stocks=redis.executePipelined((RedisCallback<Object>) connection -> {
+            for (var route : routes) {
+                var keys=keys(route);
+                var arguments=new ArrayList<>(keys);
+                arguments.addAll(List.of("stock",epoch(route),"0","0",epoch(route),"0"));
+                byte[][] raw=arguments.stream().map(value -> value.getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
+                connection.scriptingCommands().eval(script,ReturnType.VALUE,keys.size(),raw);
+            }
+            return null;
+        });
+        Map<Long,Integer> available=new LinkedHashMap<>();
+        for (int i=0;i<routes.size();i++) {
+            if (stocks.get(i) instanceof String stock && stock.matches("0|[1-9][0-9]{0,9}")) {
+                available.put(routes.get(i).campaign(),Integer.valueOf(stock));
+            }
+        }
+        return available;
+    }
+
+    Result apply(CampaignRuntime.Route route,Projection projection) {
+        return run(APPLY,keys(route),epoch(route),Long.toString(projection.reservation()),projection.target(),
+                projection.purchase()==null ? "" : projection.purchase().toString(),
+                projection.user()==null ? "" : projection.user().toString());
+    }
+
+    List<String> due(CampaignRuntime.Route route) {
+        List<?> rows = redis.execute(DUE,List.of(keys(route).get(5)));
+        return rows == null ? List.of() : rows.stream().map(String.class::cast).toList();
+    }
+
+    private String epoch(CampaignRuntime.Route route) { return Long.toString(route.epoch()); }
+
+    private Result run(DefaultRedisScript<String> script,List<String> keys,String... args) {
+        String result = redis.execute(script,keys,(Object[]) args);
+        if (result == null) return Result.NOT_READY;
+        return Result.valueOf(result);
+    }
+}

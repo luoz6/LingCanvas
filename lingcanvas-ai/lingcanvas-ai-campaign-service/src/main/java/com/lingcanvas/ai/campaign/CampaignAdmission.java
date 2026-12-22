@@ -1,5 +1,7 @@
 package com.lingcanvas.ai.campaign;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.util.List;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
@@ -17,6 +19,7 @@ class CampaignAdmission {
     private final StringRedisTemplate redis;
     private final String rate;
     private final String capacity;
+    private final MeterRegistry meters;
 
     private static DefaultRedisScript<Long> bucket() {
         var script = new DefaultRedisScript<Long>();
@@ -25,7 +28,7 @@ class CampaignAdmission {
         return script;
     }
 
-    CampaignAdmission(StringRedisTemplate redis,
+    CampaignAdmission(StringRedisTemplate redis, MeterRegistry meters,
                       @Value("${AI_CAMPAIGN_RATE:50}") int rate,
                       @Value("${AI_CAMPAIGN_BURST:100}") int capacity) {
         if (rate < 1 || rate > 1_000_000 || capacity < 1 || capacity > 1_000_000) {
@@ -34,16 +37,24 @@ class CampaignAdmission {
         this.redis=redis;
         this.rate=Integer.toString(rate);
         this.capacity=Integer.toString(capacity);
+        this.meters=meters;
     }
 
     void take(long campaign) {
-        Long allowed;
+        var elapsed = Timer.start(meters);
+        String outcome = "unavailable";
         try {
-            allowed=redis.execute(BUCKET,List.of("lingcanvas:campaign:admission:"+campaign),rate,capacity);
+            Long allowed=redis.execute(BUCKET,List.of("lingcanvas:campaign:admission:"+campaign),rate,capacity);
+            if (allowed==null) throw new ResponseStatusException(SERVICE_UNAVAILABLE,"CAMPAIGN_ADMISSION_UNAVAILABLE");
+            if (allowed==0L) {
+                outcome = "busy";
+                throw new ResponseStatusException(TOO_MANY_REQUESTS,"CAMPAIGN_BUSY");
+            }
+            outcome = "allowed";
         } catch (DataAccessException unavailable) {
             throw new ResponseStatusException(SERVICE_UNAVAILABLE,"CAMPAIGN_ADMISSION_UNAVAILABLE",unavailable);
+        } finally {
+            elapsed.stop(meters.timer("ai.campaign.admission", "mode", "MYSQL", "outcome", outcome));
         }
-        if (allowed==null) throw new ResponseStatusException(SERVICE_UNAVAILABLE,"CAMPAIGN_ADMISSION_UNAVAILABLE");
-        if (allowed==0L) throw new ResponseStatusException(TOO_MANY_REQUESTS,"CAMPAIGN_BUSY");
     }
 }

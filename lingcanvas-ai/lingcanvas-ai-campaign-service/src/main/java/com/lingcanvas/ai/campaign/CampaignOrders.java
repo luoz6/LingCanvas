@@ -29,6 +29,17 @@ class CampaignOrders {
         throw new ResponseStatusException(SERVICE_UNAVAILABLE,"ORDER_STATUS_UNAVAILABLE");
     }
 
+    private record PurchasePresence(Boolean hasOrder) {}
+
+    boolean hasOrderForAnyPurchase(List<String> numbers) {
+        var result=order.post().uri("/internal/reconciliation/purchases").body(Map.of("purchaseNos",numbers))
+                .retrieve().toEntity(PurchasePresence.class);
+        if (result.getStatusCode().value()!=200 || result.getBody()==null || result.getBody().hasOrder()==null) {
+            throw new ResponseStatusException(SERVICE_UNAVAILABLE,"ORDER_STATUS_UNAVAILABLE");
+        }
+        return result.getBody().hasOrder();
+    }
+
     Map<String, OrderSummary> lookupPage(List<String> purchaseNos, long user) {
         var result = order.post().uri("/internal/orders/by-purchases").header(USER, Long.toString(user))
                 .body(Map.of("purchaseNos", purchaseNos)).retrieve()

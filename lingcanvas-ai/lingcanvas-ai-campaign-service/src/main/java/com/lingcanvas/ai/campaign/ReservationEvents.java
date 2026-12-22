@@ -15,20 +15,29 @@ import static com.lingcanvas.ai.trade.Trade.*;
 class ReservationEvents {
     private final JdbcTemplate db;
     private final TradeMessages messages;
+    private final CampaignDbBudget budget;
+    private final CampaignRuntime runtime;
+    private final CampaignReservations reservations;
+    private final CampaignQueueTasks tasks;
 
-    ReservationEvents(JdbcTemplate db, TradeMessages messages) {
+    ReservationEvents(JdbcTemplate db,TradeMessages messages,CampaignDbBudget budget,CampaignRuntime runtime,
+                      CampaignReservations reservations,CampaignQueueTasks tasks) {
         this.db=db;
         this.messages=messages;
+        this.budget=budget;
+        this.runtime=runtime;
+        this.reservations=reservations;
+        this.tasks=tasks;
     }
 
     @Bean(destroyMethod="close")
     PushConsumer reservationSold() throws ClientException {
-        return messages.listen("campaign-sold",PAID,Paid.class,(event,trace)->paid(event));
+        return messages.listen("campaign-sold",PAID,Paid.class,budget::terminal,(event,trace)->paid(event));
     }
 
     @Bean(destroyMethod="close")
     PushConsumer reservationReleased() throws ClientException {
-        return messages.listen("campaign-release",ORDER_CLOSED,OrderClosed.class,(event,trace)->closed(event));
+        return messages.listen("campaign-release",ORDER_CLOSED,OrderClosed.class,budget::terminal,(event,trace)->closed(event));
     }
 
     void paid(Paid event) {
@@ -43,7 +52,7 @@ class ReservationEvents {
     }
 
     record Evidence(long reservation,long order,long purchase,Long user,Long credits,Long amount,Boolean sold) {}
-    private record Owner(long campaign,long user,long purchase,long credits,long amount) {}
+    private record Owner(long campaign,long user,long purchase,long credits,long amount,String mode) {}
     private record Quota(long reservation,String status) {}
     private record Reservation(String status,Long order,Long unverifiedOrder) {}
 
@@ -54,16 +63,18 @@ class ReservationEvents {
 
     private void apply(Evidence event,boolean verifiedByOrder) {
         var owners=db.query("""
-                SELECT r.campaign_id,r.user_id,r.purchase_no,p.snapshot->>'$.credits',p.snapshot->>'$.amountFen'
+                SELECT r.campaign_id,r.user_id,r.purchase_no,p.snapshot->>'$.credits',p.snapshot->>'$.amountFen',p.admission_mode
                   FROM campaign_reservation r JOIN purchase_request p ON p.purchase_no=r.purchase_no
                  WHERE r.reservation_id=?
-                """,(row,i)->new Owner(row.getLong(1),row.getLong(2),row.getLong(3),row.getLong(4),row.getLong(5)),
+                """,(row,i)->new Owner(row.getLong(1),row.getLong(2),row.getLong(3),row.getLong(4),row.getLong(5),row.getString(6)),
                 event.reservation());
         if (owners.isEmpty()) {
             exception(event.reservation(),event.order(),"UNKNOWN_RESERVATION");
             return;
         }
         var owner=owners.get(0);
+        var route=runtime.terminal(owner.campaign());
+        if (!route.mode().name().equals(owner.mode())) throw new IllegalStateException("Reservation mode does not match runtime");
         if (owner.purchase()!=event.purchase()
                 || (event.user()!=null && owner.user()!=event.user())
                 || (event.credits()!=null && owner.credits()!=event.credits())
@@ -127,6 +138,10 @@ class ReservationEvents {
                 UPDATE campaign_reservation SET status=?,order_no=?,released_at=IF(?,NULL,UTC_TIMESTAMP(3)),next_check_at=NULL
                  WHERE reservation_id=? AND status='RESERVED'
                 """,target,event.order(),event.sold(),event.reservation()));
+        reservations.recordStock(owner.campaign(),event.reservation(),event.sold() ? "SELL" : "RELEASE",event.sold() ? 0 : 1);
+        if (route.mode()==CampaignRuntime.Mode.REDIS_MQ) {
+            tasks.append(route,event.reservation(),target);
+        }
     }
 
     void exception(long reservation,Long order,String reason) {

@@ -8,6 +8,7 @@ import org.springframework.core.annotation.Order;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -31,6 +32,9 @@ class PurchaseHistoryErrors {
                 return body(401, "UNAUTHORIZED", "请先登录。", traceId);
             }
             if (status.getStatusCode().value() == 400) return invalid(traceId);
+            if (status.getStatusCode().value() == 429) {
+                return body(429, "CAMPAIGN_BUSY", "查询较多，请稍后重试。", traceId);
+            }
         }
         if (error instanceof MethodArgumentTypeMismatchException) return invalid(traceId);
         LOG.error("Purchase history failed traceId={} type={}", traceId, error.getClass().getSimpleName());
@@ -49,7 +53,8 @@ class PurchaseHistoryErrors {
     }
 
     private static ResponseEntity<Body> body(int status, String code, String message, String traceId) {
-        return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).header("X-Trace-Id", traceId)
-                .body(new Body(code, message, traceId));
+        var response = ResponseEntity.status(status).cacheControl(CacheControl.noStore()).header("X-Trace-Id", traceId);
+        if (status == 429) response.header(HttpHeaders.RETRY_AFTER,"1");
+        return response.body(new Body(code, message, traceId));
     }
 }

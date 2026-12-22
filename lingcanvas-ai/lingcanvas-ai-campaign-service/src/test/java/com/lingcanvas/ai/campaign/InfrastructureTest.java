@@ -4,6 +4,7 @@ import com.lingcanvas.ai.mq.RocketTransport;
 import com.lingcanvas.ai.outbox.LocalEvents;
 import com.lingcanvas.ai.trade.Trade;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
@@ -39,6 +40,7 @@ class InfrastructureTest {
     @Autowired RocketTransport transport;
     @Autowired ObjectMapper json;
     @Autowired RestClient client;
+    @Autowired MeterRegistry meters;
 
     @ParameterizedTest
     @ValueSource(strings = {"ACTIVE", "DRAFT"})
@@ -52,7 +54,8 @@ class InfrastructureTest {
         var orderLookup = new CampaignOrders(client,"http://localhost");
         var reservations = new CampaignReservations(jdbc);
         var admission = mock(CampaignAdmission.class);
-        var winner = new PurchaseController(jdbc, tx, isolated, json, orderLookup,reservations,admission);
+        var winner = new PurchaseController(jdbc, tx, isolated, json, orderLookup,reservations,admission,
+                new PurchaseReplay(jdbc,meters,1,100,300,1),meters,new CampaignDbBudget(meters,5,1,1,200),new CampaignRuntime(jdbc),mock(CampaignQueue.class));
         var gatedTx = new TransactionTemplate(tx.getTransactionManager()) {
             @Override
             public <T> T execute(TransactionCallback<T> action) {
@@ -63,7 +66,8 @@ class InfrastructureTest {
                 return super.execute(action);
             }
         };
-        var retry = new PurchaseController(jdbc, gatedTx, isolated, json, orderLookup,reservations,admission);
+        var retry = new PurchaseController(jdbc, gatedTx, isolated, json, orderLookup,reservations,admission,
+                new PurchaseReplay(jdbc,meters,1,100,300,1),meters,new CampaignDbBudget(meters,5,1,1,200),new CampaignRuntime(jdbc),mock(CampaignQueue.class));
         jdbc.update("INSERT INTO credit_package(package_id,version,price_fen,credits,status) VALUES (?,1,100,10,'ACTIVE')",
                 Trade.id(product));
         try {

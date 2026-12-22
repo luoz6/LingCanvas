@@ -5,16 +5,27 @@ spring:
   application:
     name: lingcanvas-ai-campaign-service
   datasource:
-    url: jdbc:mysql://${AI_MYSQL:127.0.0.1:13316}/ai_campaign_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&allowPublicKeyRetrieval=true&useSSL=false
+    url: jdbc:mysql://${AI_MYSQL:127.0.0.1:13316}/ai_campaign_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&allowPublicKeyRetrieval=true&useSSL=false&connectTimeout=${AI_CAMPAIGN_DB_CONNECT_TIMEOUT_MS:1000}&socketTimeout=${AI_CAMPAIGN_DB_SOCKET_TIMEOUT_MS:5000}
     username: ai_campaign
     password: ${AI_SERVICE_PASSWORD}
     hikari:
-      maximum-pool-size: 5
+      maximum-pool-size: ${AI_CAMPAIGN_DB_POOL_SIZE:5}
+      connection-timeout: ${AI_CAMPAIGN_DB_CONNECT_TIMEOUT_MS:1000}
+  transaction:
+    default-timeout: 3s
 management:
   endpoints:
     web:
       exposure:
         include: health,metrics
 ai:
+  outbox:
+    senders: ${AI_CAMPAIGN_OUTBOX_SENDERS:1}
+    db-operations: ${AI_CAMPAIGN_OUTBOX_DB_OPERATIONS:1}
+    scan-ms: ${AI_CAMPAIGN_OUTBOX_SCAN_MS:2000}
   rocketmq:
     endpoints: ${AI_MQ_ENDPOINTS:127.0.0.1:18081}
+    consumer-threads:
+      campaign-confirm: ${AI_MQ_THREADS_CAMPAIGN_CONFIRM:3}
+      campaign-sold: ${AI_MQ_THREADS_CAMPAIGN_SOLD:1}
+      campaign-release: ${AI_MQ_THREADS_CAMPAIGN_RELEASE:1}

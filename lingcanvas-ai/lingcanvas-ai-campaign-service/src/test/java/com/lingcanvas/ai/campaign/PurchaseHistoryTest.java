@@ -42,7 +42,8 @@ class PurchaseHistoryTest {
     void setup() {
         var client = RestClient.builder().defaultHeader("X-AI-Internal", "local-only");
         order = MockRestServiceServer.bindTo(client).build();
-        var history = new PurchaseHistoryController(db, new CampaignOrders(client.build(), "http://orders"), "secret");
+        var history = new PurchaseHistoryController(db, new CampaignOrders(client.build(), "http://orders"),
+                new CampaignDbBudget(new io.micrometer.core.instrument.simple.SimpleMeterRegistry(),5,1,1,100), "secret");
         mvc = MockMvcBuilders.standaloneSetup(history).setControllerAdvice(new PurchaseHistoryErrors()).build();
         insert(FIRST, OWNER, "normal-1", "NORMAL", null);
         insert(SECOND, OWNER, "flash-2", "SECKILL", 123L);

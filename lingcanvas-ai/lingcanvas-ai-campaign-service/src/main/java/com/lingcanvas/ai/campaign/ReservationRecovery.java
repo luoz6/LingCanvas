@@ -2,14 +2,20 @@ package com.lingcanvas.ai.campaign;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.lingcanvas.ai.trade.TradeMessages;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicLong;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.slf4j.LoggerFactory;
@@ -33,83 +39,168 @@ class ReservationRecovery {
     private final ReservationEvents events;
     private final ExecutorService lookups;
     private final Timer lookupTime;
+    private final CampaignDbBudget budget;
+    private final CampaignRuntime runtime;
     private final AtomicLong dueCount=new AtomicLong();
     private final AtomicLong oldestDueSeconds=new AtomicLong();
+    private final ArrayBlockingQueue<Due> deferred = new ArrayBlockingQueue<>(MAX_BATCHES_PER_SCAN*RecoveryScheduling.BATCH_SIZE);
+    private final ConcurrentHashMap<Long,Due> inFlight = new ConcurrentHashMap<>();
+    private final Counter budgetRejected;
+    private final Counter retryOverflow;
+    private final Counter completedChecks;
 
     ReservationRecovery(JdbcTemplate db,TransactionTemplate tx,TradeMessages messages,
                         CampaignOrders orders,ReservationEvents events,
-                        @Qualifier("reservationLookups") ExecutorService lookups,MeterRegistry registry) {
+                        @Qualifier("reservationLookups") ExecutorService lookups,MeterRegistry registry,
+                        CampaignDbBudget budget,CampaignRuntime runtime) {
         this.db=db;
         this.tx=new TransactionTemplate(tx.getTransactionManager());
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.tx.setTimeout(3);
         this.messages=messages;
         this.orders=orders;
         this.events=events;
         this.lookups=lookups;
+        this.budget=budget;
+        this.runtime=runtime;
         this.lookupTime=registry.timer("lingcanvas.campaign.order.lookup");
         registry.gauge("lingcanvas.campaign.recovery.due",dueCount);
         registry.gauge("lingcanvas.campaign.recovery.oldest.due.seconds",oldestDueSeconds);
+        registry.gauge("lingcanvas.campaign.recovery.inflight",inFlight,java.util.Map::size);
+        registry.gauge("lingcanvas.campaign.recovery.deferred",deferred,java.util.Collection::size);
+        registry.gauge("lingcanvas.campaign.recovery.unresolved.age.seconds",this,ReservationRecovery::oldestUnresolved);
+        budgetRejected=registry.counter("lingcanvas.campaign.recovery.budget.rejected");
+        retryOverflow=registry.counter("lingcanvas.campaign.recovery.retry.overflow");
+        completedChecks=registry.counter("lingcanvas.campaign.recovery.success");
     }
 
-    private record Due(long reservation, String purchase, long user, LocalDateTime createBy) {}
+    private record Due(long reservation,long campaign,String purchase,long user,LocalDateTime createBy,LocalDateTime createdAt,
+                       LocalDateTime claimedUntil, long claimedAtNanos, long ageAtClaimSeconds) {
+        Due claim(LocalDateTime now, long sampledAt) {
+            LocalDateTime until = now.plusSeconds(60);
+            if (createBy.isAfter(now)) {
+                var shortLease = now.plusSeconds(15);
+                until = createBy.isBefore(shortLease) ? createBy : shortLease;
+            }
+            return new Due(reservation,campaign,purchase,user,createBy,createdAt,until,sampledAt,
+                    Duration.between(createdAt,now).toSeconds());
+        }
+
+        long age(long nowNanos) {
+            return ageAtClaimSeconds+java.util.concurrent.TimeUnit.NANOSECONDS.toSeconds(nowNanos-claimedAtNanos);
+        }
+    }
+
+    private long oldestUnresolved() {
+        long now = System.nanoTime();
+        return java.util.stream.Stream.concat(inFlight.values().stream(),deferred.stream())
+                .mapToLong(due -> due.age(now)).reduce(oldestDueSeconds.get(),Math::max);
+    }
 
     @Scheduled(fixedDelayString="${ai.campaign.recovery-ms:2000}",scheduler="reservationScheduler")
     void scan() {
+        try {
+            scanDue();
+        } catch (RejectedExecutionException busy) {
+            budgetRejected.increment();
+        }
+    }
+
+    private void scanDue() {
+        rescheduleDeferred();
         for (int batch=0;batch<MAX_BATCHES_PER_SCAN;batch++) {
-            var due=claim();
+            var due=budget.runWithPermit(CampaignDbBudget.Work.TERMINAL,this::claim);
+            due.forEach(row -> inFlight.put(row.reservation(),row));
             CompletableFuture.allOf(due.stream()
                     .map(row->CompletableFuture.runAsync(()->check(row),lookups))
                     .toArray(CompletableFuture[]::new)).join();
             if (due.size()<RecoveryScheduling.BATCH_SIZE) break;
         }
-        db.query("""
+        budget.terminal(() -> db.query("""
                 SELECT COUNT(*),COALESCE(TIMESTAMPDIFF(SECOND,MIN(created_at),UTC_TIMESTAMP(3)),0)
                   FROM campaign_reservation WHERE status='RESERVED' AND next_check_at<=UTC_TIMESTAMP(3)
                 """,rs->{
             dueCount.set(rs.getLong(1));
             oldestDueSeconds.set(Math.max(0,rs.getLong(2)));
-        });
+        }));
     }
 
     private void check(Due due) {
         try {
             reconcile(due);
+            completedChecks.increment();
+        } catch (RejectedExecutionException busy) {
+            budgetRejected.increment();
+            if (!deferred.offer(due)) retryOverflow.increment();
         } catch (RuntimeException retryLater) {
             LoggerFactory.getLogger(ReservationRecovery.class).warn("Reservation {} is still pending ({})",
                     due.reservation(),retryLater.getClass().getSimpleName());
+        } finally {
+            inFlight.remove(due.reservation(),due);
         }
     }
 
-    private List<Due> claim() {
-        return tx.execute(status -> {
-            var due=db.query("""
-                    SELECT reservation_id,purchase_no,user_id,create_by FROM campaign_reservation
-                     FORCE INDEX (ix_reservation_check)
-                     WHERE status='RESERVED' AND next_check_at<=UTC_TIMESTAMP(3)
-                     ORDER BY next_check_at,reservation_id LIMIT ? FOR UPDATE SKIP LOCKED
-                    """,(r,i)->new Due(r.getLong(1),r.getString(2),r.getLong(3),r.getObject(4,LocalDateTime.class)),
-                    RecoveryScheduling.BATCH_SIZE);
-            for (var row : due) {
-                db.update("""
-                        UPDATE campaign_reservation SET next_check_at=CASE
-                            WHEN create_by>UTC_TIMESTAMP(3) THEN LEAST(create_by,UTC_TIMESTAMP(3)+INTERVAL 15 SECOND)
-                            ELSE UTC_TIMESTAMP(3)+INTERVAL 60 SECOND END
-                         WHERE reservation_id=?
-                        """,row.reservation());
+    private void rescheduleDeferred() {
+        if (deferred.isEmpty()) return;
+        var retries = List.copyOf(deferred);
+        budget.terminal(() -> {
+            for (Due due : retries) {
+                boolean settled = Boolean.TRUE.equals(tx.execute(status -> {
+                    if (runtime.share(due.campaign()).freezeTerminal()) return false;
+                    long delayMicros = 2_000_000 + Math.floorMod(due.reservation(),1_000_000L);
+                    db.update("""
+                            UPDATE campaign_reservation
+                               SET next_check_at=LEAST(next_check_at,TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3)))
+                             WHERE reservation_id=? AND status='RESERVED' AND next_check_at=?
+                            """,delayMicros,due.reservation(),due.claimedUntil());
+                    return true;
+                }));
+                if (settled) deferred.remove(due);
             }
-            return due;
         });
+    }
+
+    private List<Due> claim() {
+        record Locator(long reservation,long campaign) {}
+        var due=db.query("""
+                SELECT r.reservation_id,r.campaign_id FROM campaign_reservation r FORCE INDEX (ix_reservation_check)
+                  JOIN campaign_runtime c ON c.campaign_id=r.campaign_id
+                 WHERE r.status='RESERVED' AND r.next_check_at<=UTC_TIMESTAMP(3) AND c.freeze_t3=FALSE
+                 ORDER BY r.next_check_at,r.reservation_id LIMIT ?
+                """,(r,i) -> new Locator(r.getLong(1),r.getLong(2)),RecoveryScheduling.BATCH_SIZE);
+        var claimed=new ArrayList<Due>(due.size());
+        for (var candidate : due) {
+            var row=tx.execute(status -> claim(candidate.reservation(),candidate.campaign()));
+            if (row!=null) claimed.add(row);
+        }
+        return claimed;
+    }
+
+    private Due claim(long reservation,long campaign) {
+        if (runtime.share(campaign).freezeTerminal()) return null;
+        var rows=db.query("""
+                SELECT purchase_no,user_id,create_by,created_at FROM campaign_reservation
+                 WHERE reservation_id=? AND campaign_id=? AND status='RESERVED' AND next_check_at<=UTC_TIMESTAMP(3)
+                 FOR UPDATE SKIP LOCKED
+                """,(r,i) -> new Due(reservation,campaign,r.getString(1),r.getLong(2),r.getObject(3,LocalDateTime.class),
+                r.getObject(4,LocalDateTime.class),null,0,0),reservation,campaign);
+        if (rows.isEmpty()) return null;
+        long sampledAt=System.nanoTime();
+        var now=db.queryForObject("SELECT UTC_TIMESTAMP(3)",LocalDateTime.class);
+        var row=rows.get(0).claim(now,sampledAt);
+        db.update("UPDATE campaign_reservation SET next_check_at=? WHERE reservation_id=?",row.claimedUntil(),reservation);
+        return row;
     }
 
     private void reconcile(Due due) {
         var view=lookupTime.record(()->orders.lookup(due.purchase(),due.user()));
         if (view==null) {
-            tx.executeWithoutResult(s->missing(due));
+            budget.terminal(() -> tx.executeWithoutResult(s->missing(due)));
             return;
         }
         long order=id(view.orderNo());
         if (!Long.toString(due.reservation()).equals(view.reservationId())) {
-            events.exception(due.reservation(),order,"ORDER_RESERVATION_MISMATCH");
+            budget.terminal(() -> events.exception(due.reservation(),order,"ORDER_RESERVATION_MISMATCH"));
             return;
         }
         Boolean sold=switch(view.orderStatus()) {
@@ -118,13 +209,14 @@ class ReservationRecovery {
             case "PENDING_PAYMENT","CLOSING" -> null;
             default -> throw new IllegalStateException("Unexpected order status");
         };
-        tx.executeWithoutResult(s->events.observe(new ReservationEvents.Evidence(due.reservation(),order,
-                id(due.purchase()),due.user(),view.credits(),view.amountFen(),sold)));
+        budget.terminal(() -> tx.executeWithoutResult(s->events.observe(new ReservationEvents.Evidence(due.reservation(),order,
+                id(due.purchase()),due.user(),view.credits(),view.amountFen(),sold))));
     }
 
     private record Missing(int terminations,int replays,boolean expired,Long boundOrder) {}
 
     private void missing(Due due) {
+        var route=runtime.terminal(due.campaign());
         var rows=db.query("""
                 SELECT terminate_count,create_replay_count,create_by<=UTC_TIMESTAMP(3),order_no
                   FROM campaign_reservation WHERE reservation_id=? AND status='RESERVED' FOR UPDATE
@@ -133,7 +225,13 @@ class ReservationRecovery {
         var row=rows.get(0);
         if (row.boundOrder()!=null) {
             events.exception(due.reservation(),row.boundOrder(),"BOUND_ORDER_NOT_FOUND");
-        } else if (row.expired()) {
+            return;
+        }
+        if (route.mode()==CampaignRuntime.Mode.REDIS_MQ) {
+            db.update("UPDATE campaign_reservation SET order_missing=TRUE WHERE reservation_id=? AND order_missing=FALSE",
+                    due.reservation());
+        }
+        if (row.expired()) {
             terminate(due,row.terminations());
         } else if (row.replays()<MAX_CREATE_REPLAYS) {
             replayCreate(due);
@@ -146,6 +244,7 @@ class ReservationRecovery {
         var candidates=db.query("""
                 SELECT event_id,payload FROM outbox_event WHERE topic=? AND biz_id=?
                    AND state IN ('SENT','FAILED') AND attempts<13 AND next_send_at<=UTC_TIMESTAMP(3)
+                   AND COALESCE(last_error,'') NOT IN ('DEADLINE_EXPIRED','INVALID_BUSINESS_ID','INVALID_PAYLOAD')
                  FOR UPDATE
                 """,(r,i)->new Outbox(r.getString(1),r.getString(2)),CREATE,due.purchase());
         if (candidates.isEmpty()) return;

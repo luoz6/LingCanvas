@@ -4,15 +4,22 @@ import com.lingcanvas.ai.outbox.LocalEvents;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -23,6 +30,7 @@ import static org.springframework.http.HttpStatus.*;
 @RestController
 @RequestMapping("/api/purchases")
 class PurchaseController {
+    private static final Logger LOG = LoggerFactory.getLogger(PurchaseController.class);
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final LocalEvents events;
@@ -30,9 +38,16 @@ class PurchaseController {
     private final CampaignOrders orders;
     private final CampaignReservations reservations;
     private final CampaignAdmission admission;
+    private final PurchaseReplay replay;
+    private final MeterRegistry meters;
+    private final CampaignDbBudget budget;
+    private final CampaignRuntime runtime;
+    private final CampaignQueue queue;
 
     PurchaseController(JdbcTemplate db, TransactionTemplate tx, LocalEvents events, ObjectMapper json,
-                       CampaignOrders orders, CampaignReservations reservations, CampaignAdmission admission) {
+                       CampaignOrders orders, CampaignReservations reservations, CampaignAdmission admission,
+                       PurchaseReplay replay, MeterRegistry meters, CampaignDbBudget budget,
+                       CampaignRuntime runtime,CampaignQueue queue) {
         this.db = db;
         this.tx = tx;
         this.events = events;
@@ -40,6 +55,11 @@ class PurchaseController {
         this.orders = orders;
         this.reservations = reservations;
         this.admission = admission;
+        this.replay = replay;
+        this.meters = meters;
+        this.budget = budget;
+        this.runtime = runtime;
+        this.queue = queue;
     }
 
     record Purchase(String orderType, String packageId, String campaignId, Long packageVersion,
@@ -50,19 +70,16 @@ class PurchaseController {
     }
     record Accepted(String requestId, String purchaseNo) {}
     record Status(String requestId, String purchaseNo, String orderNo, String orderStatus,
-                  String fulfillmentStatus, Instant expireAt, long amountFen, long credits) {}
-    private record Saved(String number, byte[] hash, long price, long credits) {
-        Accepted replay(String key, byte[] expected) {
-            if (!MessageDigest.isEqual(hash, expected)) throw new ResponseStatusException(CONFLICT, "IDEMPOTENCY_CONFLICT");
-            return new Accepted(key, number);
-        }
-    }
+                  String fulfillmentStatus, Instant expireAt, long amountFen, long credits, String rejectionCode) {}
+    private record Saved(String number, long price, long credits, String mode, String state, String reason) {}
 
     private Optional<Saved> find(long user, String key) {
         return db.query("""
-                SELECT purchase_no,payload_hash,snapshot->>'$.amountFen',snapshot->>'$.credits'
-                  FROM purchase_request WHERE user_id=? AND request_id=?
-                """, (r, i) -> new Saved(r.getString(1), r.getBytes(2), r.getLong(3), r.getLong(4)),
+                SELECT p.purchase_no,p.snapshot->>'$.amountFen',p.snapshot->>'$.credits',p.admission_mode,i.state,i.reason
+                  FROM purchase_request p LEFT JOIN campaign_intent i
+                    ON i.purchase_no=p.purchase_no AND i.reservation_id=p.reservation_id AND i.user_id=p.user_id
+                 WHERE p.user_id=? AND p.request_id=?
+                """, (r, i) -> new Saved(r.getString(1),r.getLong(2),r.getLong(3),r.getString(4),r.getString(5),r.getString(6)),
                 user, key).stream().findFirst();
     }
 
@@ -70,6 +87,7 @@ class PurchaseController {
     @ResponseStatus(HttpStatus.ACCEPTED)
     Accepted submit(@RequestHeader(USER) long user, @RequestHeader("Idempotency-Key") String key,
                     @RequestBody Purchase request) {
+        if (user <= 0) throw new ResponseStatusException(UNAUTHORIZED,"UNAUTHORIZED");
         if (!key.matches("[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,95}")) {
             throw new ResponseStatusException(BAD_REQUEST, "INVALID_REQUEST_ID");
         }
@@ -90,51 +108,149 @@ class PurchaseController {
         long packageId = id(request.packageId());
         long campaignId = flash ? id(request.campaignId()) : 0;
         byte[] hash = digest(request);
-        var prior = find(user, key);
-        if (prior.isPresent()) return prior.get().replay(key, hash);
+        var identity = new PurchaseReplay.Key(user, key);
+        var elapsed = Timer.start(meters);
+        String mode = flash ? "MYSQL" : "NORMAL";
+        String outcome = "error";
         try {
-            if (flash) admission.take(campaignId);
-            return tx.execute(status -> {
-                Snapshot snapshot = db.query("""
-                        SELECT version,price_fen,credits FROM credit_package
-                        WHERE package_id=? AND status='ACTIVE' FOR SHARE
-                        """, (r, i) -> new Snapshot(request.packageId(), r.getLong(1), r.getLong(2),
-                                r.getLong(3), null), packageId).stream().findFirst()
-                        .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "PACKAGE_UNAVAILABLE"));
-                if (request.packageVersion() != null && request.packageVersion() != snapshot.packageVersion()) {
-                    throw new ResponseStatusException(CONFLICT, "PRICE_CHANGED");
-                }
-                if (flash) {
-                    snapshot=reservations.quote(campaignId,snapshot);
-                    if (request.campaignPriceFen()!=snapshot.amountFen()) {
-                        throw new ResponseStatusException(CONFLICT,"PRICE_CHANGED");
-                    }
-                }
-                String no = newId();
-                String reservation = flash ? newId() : null;
-                db.update("""
-                        INSERT INTO purchase_request(purchase_no,user_id,request_id,payload_hash,order_type,package_id,snapshot,reservation_id)
-                        VALUES (?,?,?,?,?,?,?,?)
-                        """, id(no), user, key, hash, request.orderType(), packageId, encode(snapshot),
-                        reservation==null ? null : id(reservation));
-                Instant createBy = flash ? reservations.reserve(snapshot,user,no,reservation).toInstant(ZoneOffset.UTC) : null;
-                events.append(CREATE, no, no, new Create(no, Long.toString(user), request.orderType(), snapshot,reservation,createBy), null);
-                return new Accepted(key, no);
-            });
-        } catch (DuplicateKeyException | ResponseStatusException rejection) {
-            // A concurrent purchase can commit before a price change or withdrawal. Read outside
-            // the rolled-back transaction so the original snapshot wins even under REPEATABLE READ.
-            return find(user, key).orElseThrow(() -> rejection).replay(key, hash);
+            var prior = replay.find(identity);
+            if (prior.isPresent()) {
+                Accepted result = accepted(identity,hash,prior.get());
+                outcome = "accepted";
+                return result;
+            }
+            var route = flash ? runtime.cachedAdmission(campaignId,budget) : null;
+            if (route != null) mode = route.mode().name();
+            Accepted result = accept(identity, request, packageId, route, hash, mode);
+            outcome = "accepted";
+            return result;
+        } catch (ResponseStatusException rejection) {
+            if (rejection.getStatusCode().value() == 429) outcome = "busy";
+            else if (rejection.getStatusCode().is4xxClientError()) outcome = "rejected";
+            throw rejection;
+        } finally {
+            elapsed.stop(meters.timer("ai.campaign.purchase.submit", "mode", mode, "outcome", outcome));
         }
+    }
+
+    private Accepted accept(PurchaseReplay.Key key, Purchase request, long packageId, CampaignRuntime.Route route,
+                            byte[] hash, String mode) {
+        CampaignQueueRedis.Hold hold = null;
+        if (route != null) {
+            if (!route.open()) throw CampaignRuntime.unavailable();
+            if (route.queueFull()) throw new ResponseStatusException(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS,"CAMPAIGN_BUSY");
+            if (route.mode()==CampaignRuntime.Mode.MYSQL) admission.take(route.campaign());
+            else {
+                var result = queue.admit(route,key,hash,request);
+                if (result.replay()) return resolveTemporaryReplay(key,hash);
+                hold = result.hold();
+            }
+        }
+        final var temporary = hold;
+        String number;
+        try {
+            number = budget.call(CampaignDbBudget.Work.ADMISSION, () ->
+                    meters.timer("ai.campaign.purchase.transaction", "mode", mode).record(() ->
+                            tx.execute(status -> persist(key,request,packageId,route,hash,temporary))));
+        } catch (DuplicateKeyException duplicate) {
+            if (temporary != null) queue.reclaim(route,temporary);
+            return accepted(key,hash,replay.verifyAfterRollback(key).orElseThrow(() -> temporary == null
+                    ? duplicate : CampaignQueue.unknown()));
+        } catch (ResponseStatusException rejection) {
+            if (temporary != null) queue.reclaim(route,temporary);
+            switch (rejection.getReason()) {
+                case "PRICE_CHANGED", "PACKAGE_UNAVAILABLE", "CAMPAIGN_UNAVAILABLE", "ALREADY_RESERVED", "ALREADY_PURCHASED" -> {
+                    return accepted(key,hash,replay.verifyAfterRollback(key).orElseThrow(() -> rejection));
+                }
+                default -> throw rejection;
+            }
+        } catch (DataAccessException | TransactionException failure) {
+            Optional<PurchaseReplay.Committed> found;
+            try {
+                found = replay.verifyAfterRollback(key);
+            } catch (ResponseStatusException unavailable) {
+                failure.addSuppressed(unavailable);
+                throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", failure);
+            }
+            if (found.isPresent()) return accepted(key, hash, found.get());
+            throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", failure);
+        }
+        replay.remember(key, new PurchaseReplay.Committed(number, hash));
+        return new Accepted(key.requestId(), number);
+    }
+
+    private String persist(PurchaseReplay.Key key,Purchase request,long packageId,CampaignRuntime.Route route,
+                           byte[] hash,CampaignQueueRedis.Hold hold) {
+        if (route != null) runtime.requireOpen(route);
+        if (hold != null) queue.guard(route,hold);
+        Snapshot snapshot = db.query("""
+                SELECT version,price_fen,credits FROM credit_package
+                 WHERE package_id=? AND status='ACTIVE' FOR SHARE
+                """,(r,i) -> new Snapshot(request.packageId(),r.getLong(1),r.getLong(2),r.getLong(3),null),
+                packageId).stream().findFirst()
+                .orElseThrow(() -> new ResponseStatusException(NOT_FOUND,"PACKAGE_UNAVAILABLE"));
+        if (request.packageVersion()!=null && request.packageVersion()!=snapshot.packageVersion()) {
+            throw new ResponseStatusException(CONFLICT,"PRICE_CHANGED");
+        }
+        LocalDateTime acceptedAt = null;
+        if (route != null) {
+            snapshot = reservations.quote(route.campaign(),snapshot);
+            if (request.campaignPriceFen()!=snapshot.amountFen()) throw new ResponseStatusException(CONFLICT,"PRICE_CHANGED");
+            if (hold != null) acceptedAt = reservations.acceptedAt(snapshot);
+        }
+        String no = hold == null ? newId() : hold.purchase();
+        String reservation = hold != null ? hold.reservation() : route != null ? newId() : null;
+        db.update("""
+                INSERT INTO purchase_request(purchase_no,user_id,request_id,payload_hash,order_type,package_id,
+                                             snapshot,reservation_id,admission_mode)
+                VALUES (?,?,?,?,?,?,?,?,?)
+                """,id(no),key.user(),key.requestId(),hash,request.orderType(),packageId,encode(snapshot),
+                reservation==null ? null : id(reservation),hold==null ? "MYSQL" : "REDIS_MQ");
+        if (hold != null) {
+            queue.enqueue(route,hold,key.user(),acceptedAt);
+            events.append(CAMPAIGN_CONFIRM,no,no,new CampaignConfirm(no,reservation,Long.toString(route.campaign()),
+                    Long.toString(route.epoch())),null);
+            // Acquire the shared counter last. A failed reservation rolls back the whole purchase.
+            runtime.reserveQueueSlot(route);
+        } else {
+            Instant createBy = route != null ? reservations.reserve(snapshot,key.user(),no,reservation).toInstant(ZoneOffset.UTC) : null;
+            events.append(CREATE,no,no,new Create(no,Long.toString(key.user()),request.orderType(),snapshot,reservation,createBy),null);
+        }
+        return no;
+    }
+
+    private Accepted resolveTemporaryReplay(PurchaseReplay.Key key,byte[] hash) {
+        Optional<PurchaseReplay.Committed> found;
+        try {
+            found = replay.verifyAfterRollback(key);
+        } catch (ResponseStatusException unavailable) {
+            throw new ResponseStatusException(SERVICE_UNAVAILABLE,"PURCHASE_RESULT_UNKNOWN",unavailable);
+        }
+        return accepted(key,hash,found.orElseThrow(CampaignQueue::unknown));
+    }
+
+    private Accepted accepted(PurchaseReplay.Key key, byte[] hash, PurchaseReplay.Committed saved) {
+        if (!MessageDigest.isEqual(saved.hash(), hash)) throw new ResponseStatusException(CONFLICT, "IDEMPOTENCY_CONFLICT");
+        return new Accepted(key.requestId(), saved.number());
     }
 
     @GetMapping("/{requestId}")
     Status lookup(@RequestHeader(USER) long user, @PathVariable("requestId") String key) {
-        Saved saved = find(user, key).orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "PURCHASE_NOT_FOUND"));
+        Saved saved = budget.call(CampaignDbBudget.Work.DETAIL, () -> find(user, key))
+                .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "PURCHASE_NOT_FOUND"));
+        if ("REDIS_MQ".equals(saved.mode())) {
+            if (saved.state()==null) {
+                LOG.error("Purchase is missing its queue intent purchase={}",saved.number());
+                throw new ResponseStatusException(SERVICE_UNAVAILABLE,"STATUS_UNAVAILABLE");
+            }
+            if (!"CONFIRMED".equals(saved.state())) {
+                return new Status(key,saved.number(),null,saved.state(),"NONE",null,saved.price(),saved.credits(),saved.reason());
+            }
+        }
         OrderView view = orders.lookup(saved.number(),user);
-        if (view == null) return new Status(key, saved.number(), null, "ACCEPTED", "NONE", null, saved.price(), saved.credits());
+        if (view == null) return new Status(key, saved.number(), null, "ACCEPTED", "NONE", null, saved.price(), saved.credits(),null);
         return new Status(key, saved.number(), view.orderNo(), view.orderStatus(), view.fulfillmentStatus(),
-                view.expireAt(), view.amountFen(), view.credits());
+                view.expireAt(), view.amountFen(), view.credits(),null);
     }
 
     private String encode(Object value) {

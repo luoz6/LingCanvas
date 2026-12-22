@@ -4,6 +4,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
@@ -23,6 +24,35 @@ class RecoveryScheduling {
     ThreadPoolTaskScheduler reservationScheduler() {
         var scheduler=new ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("reservation-scan-");
+        return scheduler;
+    }
+
+    @Bean
+    ThreadPoolTaskScheduler campaignQueueScheduler() {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("campaign-queue-");
+        return scheduler;
+    }
+
+    @Bean
+    ThreadPoolTaskScheduler campaignRebuildScheduler() {
+        var scheduler=new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("campaign-rebuild-");
+        return scheduler;
+    }
+
+    @Bean
+    ThreadPoolTaskScheduler campaignAdmissionScheduler() {
+        var scheduler=new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("campaign-admission-");
+        return scheduler;
+    }
+
+    @Bean
+    ThreadPoolTaskScheduler campaignProjectionScheduler(@Value("${ai.campaign.projection.workers:2}") int workers) {
+        var scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setThreadNamePrefix("campaign-projection-");
+        scheduler.setPoolSize(workers);
         return scheduler;
     }
 

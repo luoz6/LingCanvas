@@ -1,10 +1,12 @@
 package com.lingcanvas.ai.campaign;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lingcanvas.ai.catalog.CatalogCache;
 import com.lingcanvas.ai.outbox.CampaignOutboxFixture;
 import com.lingcanvas.ai.trade.TradeMessages;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executors;
@@ -16,6 +18,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionSystemException;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -34,6 +38,8 @@ class CampaignReservationsTest {
     private JdbcTemplate db;
     private TransactionTemplate tx;
     private PurchaseController purchases;
+    private SimpleMeterRegistry meters;
+    private CampaignDbBudget budget;
     private ReservationEvents outcomes;
     private ReservationRecovery recovery;
     private PurchaseController.Purchase quote;
@@ -51,14 +57,16 @@ class CampaignReservationsTest {
         dataSource=new HikariDataSource(pool);
         db=new JdbcTemplate(dataSource);
         tx=new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        meters=new SimpleMeterRegistry();
+        budget=new CampaignDbBudget(meters,16,2,2,5_000);
         var json=new ObjectMapper().findAndRegisterModules();
         var outbox=CampaignOutboxFixture.create(db,json,tx);
         var messages=new TradeMessages(null,outbox,json);
-        purchases=new PurchaseController(db,tx,outbox,json,orders,new CampaignReservations(db),admission);
-        outcomes=new ReservationEvents(db,messages);
+        purchases=new PurchaseController(db,tx,outbox,json,orders,new CampaignReservations(db),admission,
+                new PurchaseReplay(db,meters,32,100,300,1),meters,budget,new CampaignRuntime(db),mock(CampaignQueue.class));
+        outcomes=new ReservationEvents(db,messages,budget,new CampaignRuntime(db),new CampaignReservations(db),null);
         lookups=new RecoveryScheduling().reservationLookups();
-        recovery=new ReservationRecovery(db,tx,messages,orders,outcomes,lookups,
-                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        recovery=new ReservationRecovery(db,tx,messages,orders,outcomes,lookups,meters,budget,new CampaignRuntime(db));
         quote=new PurchaseController.Purchase("SECKILL",Long.toString(product),Long.toString(campaign),1L,45L);
         db.update("INSERT INTO credit_package(package_id,price_fen,credits,status) VALUES (?,100,20,'ACTIVE')",product);
         db.update("""
@@ -74,12 +82,14 @@ class CampaignReservationsTest {
         try {
             db.update("DELETE e FROM outbox_event e JOIN purchase_request p ON e.biz_id=CAST(p.purchase_no AS CHAR) WHERE p.package_id=?",product);
             db.update("DELETE e FROM reservation_exception e JOIN campaign_reservation r USING(reservation_id) WHERE r.campaign_id=?",campaign);
+            db.update("DELETE FROM campaign_stock_flow WHERE campaign_id=?",campaign);
             db.update("DELETE FROM campaign_reservation WHERE campaign_id=?",campaign);
             db.update("DELETE FROM campaign_user_quota WHERE campaign_id=?",campaign);
             db.update("DELETE FROM purchase_request WHERE package_id=?",product);
             db.update("DELETE FROM campaign WHERE package_id=?",product);
             db.update("DELETE FROM credit_package WHERE package_id=?",product);
         } finally {
+            meters.close();
             dataSource.close();
         }
     }
@@ -134,6 +144,134 @@ class CampaignReservationsTest {
         String purchase=purchases.submit(id(newId()),"new-price",current).purchaseNo();
         assertEquals(57,db.queryForObject("SELECT snapshot->>'$.amountFen' FROM purchase_request WHERE purchase_no=?",
                 Long.class,id(purchase)));
+        assertEquals(0,available());
+    }
+
+    @Test
+    void activityLimitAndSelloutDoNotVerifyAgain() {
+        doThrow(new ResponseStatusException(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS, "CAMPAIGN_BUSY"))
+                .when(admission).take(campaign);
+        assertEquals("CAMPAIGN_BUSY", assertThrows(ResponseStatusException.class, () -> reserve("limited")).getReason());
+        assertEquals(1, meters.get("ai.campaign.replay.query").tag("phase", "cold").timer().count());
+        assertNull(meters.find("ai.campaign.purchase.transaction").timer());
+        assertNull(meters.find("ai.campaign.replay.query").tag("phase", "verify").timer());
+        reset(admission);
+        reserve("winner");
+        assertEquals("CAMPAIGN_SOLD_OUT", assertThrows(ResponseStatusException.class,
+                () -> purchases.submit(user+1,"sold-out",quote)).getReason());
+        assertEquals(3, meters.get("ai.campaign.replay.query").tag("phase", "cold").timer().count());
+        assertNull(meters.find("ai.campaign.replay.query").tag("phase", "verify").timer());
+    }
+
+    @Test
+    void exhaustedAdmissionLeavesDatabaseCapacityForDetailsAndTerminalWork() throws Exception {
+        var baseline = new CampaignDbBudget(meters,5,1,1,25);
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var complete = new java.util.concurrent.CountDownLatch(1);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var admission = worker.submit(() -> baseline.call(CampaignDbBudget.Work.ADMISSION,
+                    () -> tx.execute(status -> {
+                        started.countDown();
+                        try { assertTrue(complete.await(5,TimeUnit.SECONDS)); }
+                        catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                        return true;
+                    })));
+            assertTrue(started.await(5,TimeUnit.SECONDS));
+            assertEquals(1,dataSource.getHikariPoolMXBean().getActiveConnections());
+            assertEquals("CAMPAIGN_BUSY",assertThrows(ResponseStatusException.class,() ->
+                    baseline.call(CampaignDbBudget.Work.ADMISSION,() -> fail("Busy work entered the database"))).getReason());
+            assertEquals(1,baseline.call(CampaignDbBudget.Work.DETAIL,this::available));
+            baseline.terminal(() -> tx.executeWithoutResult(status -> db.update(
+                    "UPDATE campaign SET available=0 WHERE campaign_id=?",campaign)));
+            assertEquals(0,available());
+            complete.countDown();
+            assertTrue(admission.get(5,TimeUnit.SECONDS));
+        } finally {
+            complete.countDown();
+            worker.shutdownNow();
+        }
+    }
+
+    @Test
+    void recoveryWithNoTerminalPermitRemainsVisibleAndRetriesSoon() throws Exception {
+        String purchase = reserve("deferred-recovery");
+        String reservation = reservation(purchase);
+        String order = newId();
+        db.update("""
+                UPDATE campaign_reservation SET create_by=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND,
+                    next_check_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE reservation_id=?
+                """,id(reservation));
+        var limited = new CampaignDbBudget(meters,5,1,1,25);
+        var worker = Executors.newSingleThreadExecutor();
+        var held = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var holdingTask = new java.util.concurrent.atomic.AtomicReference<Future<?>>();
+        var recoveryMeters = new SimpleMeterRegistry();
+        try {
+            when(orders.lookup(purchase,user)).thenAnswer(call -> {
+                holdingTask.set(worker.submit(() -> limited.terminal(() -> {
+                    held.countDown();
+                    try { assertTrue(release.await(5,TimeUnit.SECONDS)); }
+                    catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                })));
+                assertTrue(held.await(5,TimeUnit.SECONDS));
+                return new OrderView(order,"CLOSED","NONE",null,45,20,reservation);
+            }).thenReturn(new OrderView(order,"CLOSED","NONE",null,45,20,reservation));
+            var json = new ObjectMapper().findAndRegisterModules();
+            var messages = new TradeMessages(null,CampaignOutboxFixture.create(db,json,tx),json);
+            var testRecovery = new ReservationRecovery(db,tx,messages,orders,outcomes,lookups,recoveryMeters,limited,new CampaignRuntime(db));
+            testRecovery.scan();
+            assertEquals(0,available());
+            assertEquals(1,recoveryMeters.get("lingcanvas.campaign.recovery.deferred").gauge().value());
+            assertTrue(recoveryMeters.get("lingcanvas.campaign.recovery.budget.rejected").counter().count() >= 1);
+            release.countDown();
+            holdingTask.get().get(5,TimeUnit.SECONDS);
+            testRecovery.scan();
+            assertTrue(db.queryForObject("""
+                    SELECT next_check_at<=UTC_TIMESTAMP(3)+INTERVAL 3 SECOND
+                      FROM campaign_reservation WHERE reservation_id=?
+                    """,Boolean.class,id(reservation)));
+            assertEquals(0,recoveryMeters.get("lingcanvas.campaign.recovery.deferred").gauge().value());
+            db.update("UPDATE campaign_reservation SET next_check_at=UTC_TIMESTAMP(3) WHERE reservation_id=?",id(reservation));
+            testRecovery.scan();
+            assertEquals(1,available());
+            assertEquals(1,recoveryMeters.get("lingcanvas.campaign.recovery.success").counter().count());
+        } finally {
+            release.countDown();
+            worker.shutdownNow();
+            recoveryMeters.close();
+        }
+    }
+
+    @Test
+    void purchaseDetailsCarryNoStoreOnSuccessAndFailure() throws Exception {
+        reserve("private-detail");
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(purchases)
+                .addFilters(new CampaignApplication().purchaseNoStore().getFilter()).build();
+        for (String key : java.util.List.of("private-detail","missing-detail")) {
+            var response = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                    .get("/api/purchases/{requestId}",key).header(USER,Long.toString(user))).andReturn().getResponse();
+            assertEquals(key.equals("private-detail") ? 200 : 404,response.getStatus());
+            assertEquals("no-store",response.getHeader("Cache-Control"));
+        }
+    }
+
+    @Test
+    void resolvesMissingCommitAcknowledgementFromThePrimary() {
+        var uncertain = new TransactionTemplate(tx.getTransactionManager()) {
+            @Override public <T> T execute(TransactionCallback<T> action) {
+                super.execute(action);
+                throw new TransactionSystemException("lost commit acknowledgement");
+            }
+        };
+        var json = new ObjectMapper().findAndRegisterModules();
+        var controller = new PurchaseController(db, uncertain, CampaignOutboxFixture.create(db,json,tx), json,
+                orders, new CampaignReservations(db), admission, new PurchaseReplay(db,meters,1,100,300,1), meters,budget,new CampaignRuntime(db),mock(CampaignQueue.class));
+        String number = controller.submit(user,"lost-ack",quote).purchaseNo();
+        assertEquals(number,controller.submit(user,"lost-ack",quote).purchaseNo());
+        assertEquals(1,meters.get("ai.campaign.replay.query").tag("phase", "verify").timer().count());
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM outbox_event WHERE biz_id=?",Integer.class,number));
         assertEquals(0,available());
     }
 
@@ -231,12 +369,43 @@ class CampaignReservationsTest {
                 INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
                 VALUES (?,?,1,'2000-01-01',UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
                 """,second,product);
-        var catalog=new CatalogController(db);
+        var catalog=new CatalogController(db, CatalogCache.disabled(), meters, budget,new CampaignRuntime(db),null, 0, 1);
         var page=catalog.campaigns(1,null,null,false);
         var next=catalog.campaigns(1,page.getHeaders().getFirst("X-Next-Campaign-Start"),
                 page.getHeaders().getFirst("X-Next-Campaign-Id"),false);
         assertEquals(Long.toString(Math.max(campaign,second)),next.getBody().get(0).campaignId());
         assertEquals(Long.toString(second),catalog.campaigns(1,null,null,true).getBody().get(0).campaignId());
+    }
+
+    @Test
+    void cachedCampaignHomePageKeepsItsCursorAndExpiresAtFirstEnd() throws InterruptedException {
+        db.update("UPDATE campaign SET start_at='2000-01-01',end_at=UTC_TIMESTAMP(3)+INTERVAL 2 SECOND WHERE campaign_id=?",campaign);
+        long firstExtra = campaign - 101;
+        for (int i=0; i<100; i++) {
+            db.update("""
+                    INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                    VALUES (?,?,1,'2001-01-01',UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
+                    """, firstExtra+i,product);
+        }
+        // Refresh the near end just before the cache load so fixture insertion time cannot consume its TTL.
+        db.update("UPDATE campaign SET end_at=UTC_TIMESTAMP(3)+INTERVAL 2 SECOND WHERE campaign_id=?",campaign);
+        var catalog=new CatalogController(db,CatalogCache.disabled(),meters,budget,new CampaignRuntime(db),null,60_000,1);
+        var first=catalog.campaigns(100,null,null,false);
+        assertEquals(Long.toString(campaign),first.getBody().get(0).campaignId());
+        String start=first.getHeaders().getFirst("X-Next-Campaign-Start");
+        String number=first.getHeaders().getFirst("X-Next-Campaign-Id");
+        assertEquals(Long.toString(firstExtra+98),number);
+
+        db.update("UPDATE campaign SET available=0 WHERE campaign_id=?",campaign);
+        assertEquals(first,catalog.campaigns(100,null,null,false));
+        assertEquals(1,meters.get("ai.campaign.catalog.query").timer().count());
+        assertEquals(Long.toString(firstExtra+99),catalog.campaigns(100,start,number,false).getBody().get(0).campaignId());
+        assertEquals(Long.toString(firstExtra),catalog.campaigns(100,null,null,true).getBody().get(0).campaignId());
+
+        Thread.sleep(2_050);
+        var refreshed=catalog.campaigns(100,null,null,false);
+        assertEquals(Long.toString(firstExtra),refreshed.getBody().get(0).campaignId());
+        assertNull(refreshed.getHeaders().getFirst("X-Next-Campaign-Id"));
     }
 
     @Test
