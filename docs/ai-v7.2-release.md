@@ -22,6 +22,8 @@ docker image load --input images.tar
 
 ## 初始化和启动
 
+可选的目录同步默认关闭。启用前预拉取 `canal/canal-server:v1.1.8`，将 `AI_CATALOG_CACHE_ENABLED` 设为 `true` 并为 `AI_CANAL_PASSWORD` 单独生成 32 位十六进制随机值。初始化脚本将创建复制账号，启动 cdc 配置下的 Canal，并验证 binlog 连接。该账号具有实例级复制权限，仅在可信网络内使用。升级时保留 Canal 游标卷，停止整套服务时也要带上 `--profile cdc`。
+
 在发布目录之外准备环境文件、HTTPS 证书链和私钥、专用 RSA 渠道密钥。TLS 证书需要覆盖 `LC_PUBLIC_ORIGIN` 使用的域名。生产环境采用可受信任的证书，签名容器的 UID 1000 应能读取渠道私钥。公开访问时将 `LC_WEB_BIND` 配置为目标机入口地址。镜像和发布目录只携带环境变量样例。
 
 签名渠道可用 `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` 生成私钥，再用 `openssl pkey -pubout` 导出公钥。给每个数据库账户和内部服务分别创建随机凭据。由初始化脚本写入专用渠道的公钥，私钥由认证进程只读挂载。

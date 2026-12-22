@@ -147,9 +147,151 @@ docker compose -f deploy/ai/compose.yaml --profile auth --profile ai stop
 
 核对每批领取 16 条，最多 8 个并行查单，满批时继续扫，单次最多 8 批。Campaign 的本地 Actuator 提供 `lingcanvas.campaign.recovery.due`、`lingcanvas.campaign.recovery.oldest.due.seconds` 和 `lingcanvas.campaign.order.lookup`，分别记录到期积压、其中最老预占的年龄和查单耗时。
 
-在本地 Compose 运行 `python -B scripts/ai/Test-CampaignLoad.py --restart` 可用 1 万个临时会话竞争 1000 份库存，输出网关繁忙、Redis 繁忙、售罄、受理和批量建单延迟。脚本抽查模拟支付及一次算力发放，重启 Campaign 和 Order 验证原建单恢复。临时认证数据在脚本结束时清理，交易和消息记录留在本地库。用不同 `AI_CAMPAIGN_RATE` 和网关限额重跑时，新建活动使用独立令牌桶。
+在本地 Compose 运行 `python -B scripts/ai/Test-CampaignLoad.py --restart` 可用 1 万个临时会话竞争 1000 份库存，输出网关繁忙、活动服务繁忙、售罄、受理和批量建单延迟。脚本按每个受理号核对建单，在同一次数据库读取中校验库存守恒，并抽查模拟支付及一次算力发放。`--restart` 会重启 Campaign 和 Order，验证原建单事件恢复。临时认证数据在脚本结束时清理，交易和消息记录留在本地库。用不同 `AI_CAMPAIGN_RATE` 和网关限额重跑时，新建活动使用独立令牌桶。
 
 升级由启动脚本应用 [12-campaign-reservations.sql](../sql/ai/12-campaign-reservations.sql) 和 [13-reservation-recovery.sql](../sql/ai/13-reservation-recovery.sql)。补投 `ai-order-paid` 的活动侧死信时，为补投脚本传入 `-ConsumerGroup campaign-sold`。关单结果对应 `campaign-release`，终止请求对应 `order-terminate`。
+
+#### V8.0 MYSQL 基线
+
+每个 Campaign 实例最多缓存 1 万条已提交的购买号与请求摘要，写入后 60 秒过期。`AI_CAMPAIGN_REPLAY_READS` 和 `AI_CAMPAIGN_LIST_READS` 默认各允许一个主库查询并发。冷幂等读在获取 JDBC 连接前按到达顺序等待查询许可，`AI_CAMPAIGN_REPLAY_WAIT_MS` 默认 100 毫秒。收到带 `Retry-After` 的 429 后，保留原键并等待指定时间再重试。`-Verify` 启动的 Campaign 使用 `AI_CAMPAIGN_LIST_CACHE_MS=0` 验证直插活动后的即时读取，首页缓存和游标由独立的 MySQL 用例验证。
+
+Campaign 本地 Actuator 的 `ai.campaign.replay.query` 按 `phase=cold` 和 `phase=verify` 分别记录首次幂等查询、事务回滚后的核对次数和耗时。`ai.campaign.replay.wait` 记录等待许可的时间，`ai.campaign.replay.busy` 与 `ai.campaign.admission` 可区分查询额度不足和活动令牌不足。`ai.campaign.purchase.submit`、`ai.campaign.purchase.transaction` 和 `ai.campaign.catalog.query` 分别记录提交、写事务和活动列表查询耗时。
+
+2026-12-21 在本地 Compose 用单网关、单 Campaign 实例测量。32 个并发客户端提交 10,000 个不同用户的请求，库存 1,000 份。网关额度 200 QPS，活动桶每秒 50 个令牌、突发 100，Campaign Hikari 池为 5。Docker 可用 16 个逻辑 CPU 和约 15.3 GiB 内存，Campaign JVM 使用 2 个活动处理器。
+
+| 版本 | 202 并建单 | 网关 429 | 活动服务 429 | 剩余库存 | 提交耗时 | 受理 P99 | 建单 P99 | MySQL 全局行锁等待增量 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 改动前 | 703 | 7,645 | 1,652 | 297 | 12.87 秒 | 985.8 ms | 11,599 ms | 23,432 ms |
+| 单并发，立即拒绝 | 98 | 8,600 | 1,302 | 902 | 6.39 秒 | 408.2 ms | 1,650 ms | 8,080 ms |
+| 单并发，等待上限 100 ms | 667 | 6,889 | 2,444 | 333 | 15.57 秒 | 351.6 ms | 27,649 ms | 48,711 ms |
+| 相同参数复测 | 531 | 7,583 | 1,886 | 469 | 12.34 秒 | 347.0 ms | 21,441 ms | 37,867 ms |
+
+两次 100 ms 配置的活动服务 429 均来自幂等查询等待超时，活动令牌桶未触发拒绝。两轮主库冷读分别为 667 和 531 次，事务回滚后二次核对均为零。各轮的受理号均可定位且完成建单，库存守恒，抽样支付各产生一次发放。
+
+有界等待把立即拒绝配置的受理速率从约 15 笔/秒恢复到约 43 笔/秒，改动前约为 55 笔/秒。两轮受理 P99 均下降，建单 P99 和全局行锁等待均上升，当前资源配置下的瓶颈仍集中在主库接入及异步建单链路。上述为本地 MYSQL 突发样本，V8.6 仍需按规格进行固定到达率、重复测量与跨模式对照。
+
+#### V8.1 发布与数据库预算
+
+每个发送线程只在空闲时认领一条消息。启用并行发送后，其中一个线程为建单及活动确认以外的主题保留。发布器提交认领、续租或结果事务后才进行后续工作，等待 MQ 回执时归还 JDBC 连接。建单租约为 15 秒，发布等待最多 5 秒。抢购建单以 `campaign_reservation.create_by` 为准，普通建单沿用无业务截止时间的协议。过期的待发抢购建单记录为 `DEADLINE_EXPIRED`，保留记录供核对。确认主题的 8 秒租约和 3 秒等待策略随框架提供，V8.2 将用主库排队凭证接入确认截止时间。
+
+Campaign 默认使用 5 个连接、1 个发送线程和 2 秒扫描间隔。基线中受理与目录共享 1 个额度，冷幂等、详情、终态及恢复、Outbox 各有 1 个额度。16 连接候选组分别给受理、冷幂等与详情、终态及恢复、Outbox、目录分配 4、3、2、2、2 个额度，余下 3 个额度留给后续确认。消费组并发可通过 `AI_MQ_THREADS_<GROUP>` 覆盖，组名转换为大写并用下划线替换连字符。
+
+本地用 `python -B scripts/ai/Test-CampaignLoad.py --outbox-probes 400` 发送每批 400 条真实 Broker 探针。下表均使用 200 毫秒扫描间隔，默认打开的事务后唤醒与周期兜底继续生效。
+
+| 发送线程 | 连接池 | Outbox 数据库额度 | 对照次数 | Broker 已确认发送速率 | 入队至回执落库 P99 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 5 | 1 | 3 | 42.13～45.38 条/秒 | 8.737～9.412 秒 |
+| 4 | 5 | 1 | 3 | 45.54～51.92 条/秒 | 7.634～8.703 秒 |
+| 4 | 16 | 2 | 1 | 80.22 条/秒 | 4.951 秒 |
+
+各批探针均在一次发送尝试和一次认领内收到确认。模拟发送完成后进程退出的专项用例验证了租约到期会重发原事件号，旧持有者的回执无法覆盖新持有者的状态。16 连接候选组的 Outbox 认领许可平均等待约 6.5 毫秒，混合样本最大约 461 毫秒。Actuator 的 `ai.outbox.db.wait`、`ai.outbox.db` 和 `ai.outbox.publish` 分别记录许可等待、数据库阶段和 Broker 发送时间。
+
+候选组用同一 1 万请求脚本在 7.65 秒内受理并建单 233 笔，库存剩余 767，抽样支付发放一次。受理 P99 为 266.8 毫秒，建单 P99 为 715 毫秒。受理速率约 30.5 笔/秒。该结果用于资源对照，本地与生产示例仍采用 5 连接基线作为默认配置。
+
+#### V8.1.1 审查修订
+
+新库初始化会应用 [28-outbox-dispatch-class.sql](../sql/ai/28-outbox-dispatch-class.sql)。已有本地库由 `Start-V0.ps1` 应用该迁移。已有发布库在启动新版服务前须应用同一文件，`Initialize-Release.ps1` 会检查四个 Outbox 表的分类列和两组索引。分类由主题生成，覆盖历史行和直接 SQL 插入的消息。预留槽位按 `CORE` 等值查询，分别使用 `ix_class_ready` 和 `ix_class_lease`。
+
+同键查询的合并等待默认 300 毫秒，冷读 SQL 默认超时 1 秒，连接等待和 JDBC 网络读取默认分别为 1 秒和 5 秒。合并等待超时返回 `PURCHASE_RESULT_UNKNOWN`，共享查询可以继续完成。购买查询的成功和错误响应均带 `Cache-Control: no-store`，包括网关直接拒绝的请求。
+
+发布截止时间以 MySQL 计算的剩余时间为准。发布器仅用单调时钟扣除取样之后的耗时。非法购买编号、非法建单信封和缺少业务记录分别登记为 `INVALID_BUSINESS_ID`、`INVALID_PAYLOAD` 和 `MISSING_BUSINESS`，其他事件继续认领。数据库临时错误仍回滚认领，以便扫描重试。
+
+恢复任务单独报告 `lingcanvas.campaign.recovery.inflight`、`deferred`、`budget.rejected`、`retry.overflow`、`success` 和 `unresolved.age.seconds`。终态处理未取得数据库额度时，下一轮扫描会尝试把仍属于原认领的预占改为 2～3 秒后重查。进程重启或短重试队列达到上限时，原有持久核对时间继续兜底。
+
+本地 `python -B scripts/ai/Test-CampaignLoad.py --order-create-probes 400` 用独立主题测量购买类索引、业务截止时间查询和超时 Producer。探针只测 Broker 回执。真实订单对照使用 `python -B scripts/ai/Test-CampaignLoad.py --arrival-rate 50 --duration 60`。脚本按绝对时间发送，有界客户端满载时单独计数，报告实际发出量、受理率、建单吞吐、预占与建单延迟以及 Outbox 积压。两种发送配置应在相同到达速率、库存和其他资源预算下对照。
+
+隔离 Compose 使用独立 MySQL、Redis 和 RocketMQ。两组均使用 5 个 Campaign 连接、1 个 Outbox 数据库额度和 200 毫秒扫描间隔。每组先发 80 条建单探针，再以 20 QPS 提交 60 秒，初始库存各 1,200 份。
+
+| 发送线程 | 探针确认速率 | 实际发出请求 | 客户端饱和 | 受理并建单 | 服务端 429 | 受理 P99 | 建单 P99 | Outbox 积压峰值 | 停止提交后排空 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 26.47 条/秒 | 1,172 | 28 | 1,162 | 10 | 58.0 ms | 7.603 s | 110 条 | 8.02 s |
+| 4 | 16.46 条/秒 | 1,198 | 2 | 1,186 | 12 | 85.3 ms | 22.019 s | 337 条 | 22.41 s |
+
+两组网关 429 和售罄数均为零。探针均一次认领并获得发送确认。两组库存守恒，各抽查一笔支付及单次算力发放。MySQL 全局行锁等待分别增加 58 ms 和 53 ms，Outbox 最老待发年龄峰值分别为 7.425 s 和 21.866 s。每种配置各测一轮，客户端实际发出量有差异，结果用于本次回归和后续对照。
+
+#### V8.2 预扣与持久排队
+
+[29-campaign-queue.sql](../sql/ai/29-campaign-queue.sql) 为已有活动补 `MYSQL` 运行记录，通过数据库触发器为新增活动建立同事务的运行记录。新版启动前，`Start-V0.ps1` 停止 Campaign 并迁移活动库。已有发布库需先执行迁移。交易 Redis 使用独立卷、AOF 和 `noeviction`，内存上限由 `AI_CAMPAIGN_REDIS_MEMORY` 配置，默认 128 MiB。
+
+隔离环境使用 `AI_ENV=local`、`AI_CAMPAIGN_QUEUE_TEST_ENABLED=true` 和独立的 `AI_CAMPAIGN_QUEUE_TEST_KEY`。对尚未开场且从未交易的活动调用 `POST /internal/campaign-queue/{campaignId}/prepare`，同时携带 `X-AI-Internal` 和 `X-Campaign-Ops-Key`。预热读取主库活动和套餐，在 Redis 核对初始库存与代次后开放该活动。预热失败的 `PREPARING` 活动需核对后另建测试场次，避免覆写可疑 Redis 库存。发布 Compose 将测试入口关闭。
+
+抢购仍使用原来的 `POST /api/purchases`。Redis 预扣后，MySQL 一次提交购买请求、排队凭证和 `ai-campaign-confirm`。确认消息携带购买号、预占号、活动号和代次。详情及历史可直接查询 `QUEUED`、`REJECTED`，排队截止后以 `QUEUE_EXPIRED` 记录拒绝，并按数据库的回补任务恢复临时名额。Redis 主节点变化、关键键异常或脚本异常会阻止该场新受理，已持久化的请求仍可按原键查找。
+
+用 `With-CreationTestDb.ps1 -CampaignRedis` 运行 Campaign 专项测试时会创建独立的 MySQL 和 Redis 容器。测试覆盖最后一份库存竞争、队首超时、同键重放、预热后改价、临时凭证回收与提交并发，以及 Redis 库存异常暂停。
+
+隔离 Compose 实跑通过了 HTTP 202、同键重放和实际 RocketMQ 确认发布。凭证在 30 秒后自然转为 `QUEUE_EXPIRED`，Redis 余量从 0 恢复至 1，MySQL 余量保持 1，正式预占和建单事件均为零。
+
+#### V8.3 正式预占与库存终态
+
+启动新版 Campaign 前应用 [30-campaign-stock-flow.sql](../sql/ai/30-campaign-stock-flow.sql)。新预占、销售确认和释放分别在业务事务内记录 `RESERVE`、`SELL`、`RELEASE`。升级前已存在的预占在后续发生终态变化时记录该次变更，历史余额基线留待 V8.4 对账。发布配置仍关闭 Redis 队列受理入口。
+
+Campaign 消费 `ai-campaign-confirm` 时锁定活动代次和排队凭证，用原受理时点核对活动窗口。库存与配额通过 MySQL 保存点提交到外层消费事务，正式预占、建单事件和消费去重一并提交。业务拒绝回滚保存点，提交拒绝原因和临时回补任务。事务异常由 RocketMQ 重新投递。已发建单事件沿用原编号和 `create_by`，Order 返回的明确终态决定结算或释放。
+
+投影任务由独立调度器按租约处理，Redis 脚本允许先应用终态，再吸收迟到的确认任务。支付保留用户占用，关单只释放原预占的绑定。Redis 有临时名额而 MySQL 库存为零时，拒绝结果立即阻止新增受理，后台在独立事务内暂停该代次。默认每实例同活动同时处理一笔确认，可通过 `AI_CAMPAIGN_CONFIRM_PER_ACTIVITY` 调整。
+
+隔离 RocketMQ 实跑中，Order 首次处理建单消息时注入数据库异常。订单和消费去重记录均回滚，Campaign 保持原发送记录为 `SENT`。解除故障后，Broker 重投原事件并只建一单。生产端发送次数为 1，Campaign 业务补投次数为 0。同场再验证支付到账和关单释放，初始两份库存最终已售一份、可用一份，MySQL 与 Redis 余量一致，四条库存流水与实际变更匹配。
+
+随后释放名额的用户重新购买，并发发起支付与关单。支付成功，关单请求返回 202，最终订单为 `PAID`、预占为 `SOLD`。该订单只发放一次算力、只写入一条终态流水，MySQL 与 Redis 余量均为 0。
+
+#### V8.3.1 排队与库存投影修订
+
+已有数据库部署新版前应用 [31-campaign-projection-backlog.sql](../sql/ai/31-campaign-projection-backlog.sql)，本地 `Start-V0.ps1` 会执行迁移。旧任务的年龄从已记录的下次运行时间起算，最长从迁移时点起计。
+
+Redis 预扣和回补只接受标准十进制库存。回补开始前写入中间状态，最后登记完成标记。重试会核验完成标记、用户及请求绑定和待核对索引。旧版已写入 `RELEASED` 且仍需投影的记录缺少完成标记，重试时会保留任务并暂停活动，等待库存核对。投影前从主库查明购买归属，将购买号和用户号传给 Lua。孤儿回收由 `ABORTED` Guard 和临时绑定共同约束。
+
+数据库许可等待或数据库暂时不可用时由重试和任务租约兜底。Redis 或归属异常仍触发活动暂停。同场确认默认最多等待 200 毫秒，之后才要求 Broker 重投，等待过程在获取 JDBC 连接之前。Actuator 的 `ai.campaign.confirm.deliveries` 和 `ai.campaign.confirm.committed` 可用来观察真实投递与确认提交。
+
+活动运行信息最多缓存 500 毫秒，当前实例在预热、暂停及库存差异提交后主动失效。T1 每次在主库校验运行状态、代次和积压。投影事务提交后唤醒有界工作线程，500 毫秒定时扫描兜底。排队扫描每批默认 64 条、每轮最多 8 批。投影默认 2 个工作线程，每个线程每轮最多处理 256 条，达到上限后继续调度。
+
+最老未投影任务达到 30 秒会告警，并在该活动当前代次暂停新增受理。积压降到阈值以内后恢复该准入条件。可通过 `ai.campaign.intent.queued`、`ai.campaign.intent.oldest.seconds`、`ai.campaign.projection.pending`、`ai.campaign.projection.oldest.seconds` 和 `ai.campaign.runtime.paused` 查看当前状态。计数器记录超时、重试、孤儿回收和库存差异事件。
+
+隔离环境的后端专项回归通过 98 项，另有 1 项条件压测跳过。1,000 笔同时过期的凭证在约 52 秒内全部回补。真实 RocketMQ 验证中，8 笔购买均在 2.2 秒内完成确认、建单和投影，关单后 MySQL 和 Redis 均恢复 1 份库存。售罄后的 10,000 次冷请求均返回 HTTP 409，MySQL 共执行 10,000 次幂等查询、27 次活动路由查询和 0 次 T1 受理查询。
+
+#### V8.4 活动库存对账与重建
+
+已有数据库升级前先应用 [32-campaign-rebuild.sql](../sql/ai/32-campaign-rebuild.sql)，本地 `Start-V0.ps1` 会执行迁移。配置独立的 `AI_CAMPAIGN_OPS_KEY` 才能调用运维接口。以下接口同时验证 `X-AI-Internal` 与 `X-Campaign-Ops-Key`，仅从服务间网络访问。
+
+| 方法和路径 | 用途 |
+| --- | --- |
+| `GET /internal/campaign-queue/{campaignId}/rebuild` | 查询当前代次、版本、屏障、重建进度和最近核对结果 |
+| `POST /internal/campaign-queue/{campaignId}/pause` | 停止新增受理并记录操作依据，原有请求继续查单和完成终态 |
+| `POST /internal/campaign-queue/{campaignId}/rebuild` | 停止新增受理，排空后启动同一活动的库存重建 |
+
+写操作的 JSON 包含 `expectedEpoch`、`expectedVersion`、`operator` 和 `reason`，均为字符串。代次和版本从查询接口取得，版本变化后重新核对活动状态。重建正常开始时会经历 `DRAINING`、`STAGING`、`FROZEN` 和 `COMMITTED`。切换在活动结束后完成时，运行状态为 `ENDED`。
+
+协调者在 MySQL 一致性快照中校验库存守恒、用户配额、购买归属和逐笔库存流水，并通过 Order 服务核对已拒绝凭证。Redis 的存量绑定在新代次分批写入。冻结终态后重新读取快照，追平期间完成的支付、关单及库存变化，校验新代次的库存和绑定再发布。MySQL 在同一切换事务中记录覆盖依据、切换代次并解除屏障。后台分批核销旧投影并回收旧 Redis 键。
+
+默认租约 30 秒，终态屏障预算 8 秒，由 `AI_CAMPAIGN_REBUILD_LEASE_SECONDS` 和 `AI_CAMPAIGN_REBUILD_FREEZE_SECONDS` 配置。实例在发布前后中断时，由其他实例持更高版本和新代次继续。租约过期不会解除屏障。发现账务差异会写入 `campaign_rebuild.last_error`。重建失败时，只有成功隔离 Redis 写入后才能解除屏障并保留 `PAUSED` 状态。定位问题可查 `campaign_rebuild`、`campaign_rebuild_attempt` 和 `ai.campaign.rebuild.terminal.deferred`。
+
+重建时预留新旧两代库存键的空间，并保持 MySQL 与 Redis 主机时钟同步。隔离回归覆盖 Redis 数据清空、发布前后接管、冻结期间消息重投、追平关单、库存流水缺失和已拒绝凭证存在订单的情况。真实 RocketMQ 环境用 8 笔已确认购买验证了 Redis 重启自动暂停、原键查询、恢复新代次以及关单后两端各回补 1 份库存。
+
+#### V8.5 购买进度与动态准入
+
+已有数据库升级时先停止旧 Campaign 实例，再应用 [33-campaign-admission-control.sql](../sql/ai/33-campaign-admission-control.sql)。迁移按当前代次的持久凭证初始化排队数，本地 `Start-V0.ps1` 会执行迁移。受理事务占用一个排队名额，T2 确认或超时拒绝与归还名额在同一个事务中提交。默认每场最多 256 笔未确认请求，可用 `AI_CAMPAIGN_ADMISSION_MAX_QUEUED` 调整。到达上限返回 429 和 `Retry-After`，原请求号仍可查单和重放。
+
+动态准入按场次记录在 MySQL，由各实例共享。最老排队达到 5 秒时，Redis 令牌桶的速率和突发额度减半。达到 15 秒，或正式预占后满 30 秒仍未核实订单号，会暂停新增。三次连续健康采样分别用于恢复到四分之一、二分之一及全速。采样至少间隔 10 秒，超过 40 秒未更新时关闭新增。库存差异和投影积压仍由各自的准入条件控制。可通过 `ai.campaign.admission.pressure` 查看准入档位变化。
+
+目录缓存保留活动快照及分页游标。响应前批量读取 MySQL 准入状态和当前 Redis 代次库存，`availableOnly` 继续按数据库有货筛选。活动暂停或实时库存不可核对时，目录保留数据库展示库存并返回 `admissionAvailable=false`，Web 禁用抢购。
+
+Web 区分已受理待查询、排队、建单和拒绝，拒绝后停止轮询。首次查询抖动为 300～800 毫秒，随后退避并遵守 `Retry-After`。页面隐藏时暂停，30 秒后提供历史页入口。结果未知时先查询原请求号，短暂查不到时仍使用同一个键重试。状态字段向后兼容，缺少准入标志的旧目录仍按原库存语义显示。Redis 秒杀入口保持本地测试开关控制。
+
+#### V8.6 隔离验收
+
+[验收记录](ai-v86-acceptance.md) 汇总双模式压测、故障演练和 A01～A23 的覆盖情况。使用 [Test-CampaignLoad.py](../scripts/ai/Test-CampaignLoad.py) 的 `--compose-file`、`--env-file`、`--project`、`--gateway-port` 和 `--campaign-port` 指定同一套隔离环境。`--mode REDIS_MQ` 从环境读取 `AI_INTERNAL_KEY` 和 `AI_CAMPAIGN_QUEUE_TEST_KEY`，自动预热新场次。`--sold-out-probes 10000` 在首轮耗尽库存后继续施压。`--pause` 使用隔离环境的 `AI_CAMPAIGN_OPS_KEY` 验证暂停后新请求被拒绝且已受理请求仍能重放、查单和结算。`--expire-in-queue` 暂停并恢复隔离 Broker，验证排队过期、迟到确认和回补。
+
+#### 重建与动态准入修复
+
+已有数据库启动新版 Campaign 前应用 [34-campaign-recovery.sql](../sql/ai/34-campaign-recovery.sql)。本地启动脚本随队列迁移执行，新建数据库随初始化执行。
+
+- 重建从持久购买和 COMMITTED guard 反查 intent。缺失时记录 `MISSING_INTENT` 并保持 `PAUSED`。用原购买记录、确认 Outbox 和 Order 记录核对并恢复缺失凭证，再发起重建。
+- 排队计数校准在活动运行记录的排他锁下按当前代次的 QUEUED 凭证重新计数。确认或过期处理检测到计数缺失或归还失败时，先回滚业务事务，再尝试校准并暂停新增。运维可用同样的鉴权和请求体调用 `POST /internal/campaign-queue/{campaignId}/reconcile-queue-count`。差异写入 `campaign_queue_count_audit`。校准后的场次继续处理存量请求。
+- 每次重建最多三次库存构建尝试，重建预算为 90 秒。超限后使用更高版本隔离 Redis 写入，成功后解除 MySQL 终态屏障，活动保持 `PAUSED`。Redis 无法确认隔离时保持屏障并告警。已确认隔离的终态可继续记入 MySQL，Redis 投影待后续成功重建覆盖。
+- 准入从最旧样本开始，每轮最多扫描 16 批、每批 64 场，跳过已结束场次。可通过 `ai.campaign.admission.sample.oldest.seconds` 和 `ai.campaign.admission.sample.stale` 观察采样覆盖。反压使用 CREATE Outbox 积压和 Order 明确查无记录的证据。已发送但尚未绑定的订单有 30 秒核对窗口。
+- 自动故障暂停、实际计数校准、人工暂停和重建操作会推进运维版本。收到 `CAMPAIGN_REBUILD_VERSION_CONFLICT` 后，重新查询活动状态和版本再提交。重建尝试次数按该操作的构建记录计算。
+- 默认每 15 秒检查仍在开放的场次。优先核对计数偏高的场次，每轮最多处理 16 场。扫描跳过正持有运行锁的场次，取得锁后按当前代次重新核对，修复时暂停新增，记录审计及 `ai.campaign.queue.count.repaired`。
+- 反压采样和主动计数校准共享独立的数据库许可。5 连接配置下，冷幂等读取和购买受理共用一个前台许可。查单、交易终态和 Relay 各保留一个。连接池达到 16 时，按已配置的幂等读取和 Relay 许可扣除采样所需的额度，再分配最多 4 个购买受理许可。
+
+隔离环境将排队上限设为 1，并中断 RocketMQ 投递，验证了排队详情、429 和 `Retry-After`、积压暂停、原键重放及超时拒绝历史。随后模拟连续健康窗口并恢复实际投递，验证了新订单可付款、队列名额释放和目录实时库存。专项回归通过 108 项，另有 1 项条件压测跳过。网关回归通过 3 项，Web 回归通过 91 项。
 
 ### V3a 创作任务加权公平调度
 
@@ -213,7 +355,26 @@ FROM ai_creation_db.provider_slot WHERE provider_id = 402 GROUP BY status;
 
 作者操作使用登录会话。写入请求传 `{"version":0}`，用当前作品版本替换 0。收到 `409` 时重新查询状态。审核提交使用待审版本，另带 `outcome`（`APPROVED` 或 `REJECTED`）、`reviewer` 和 `note`。每件作品首轮审核一次。审核通过后由作者发布，重新发布沿用原审核结论并生成新链接。
 
-审核接口仅从 Creation 服务调用。设置至少 32 字符的独立 `AI_ASSET_REVIEW_KEY` 后重启 Creation。请求同时传 `X-Asset-Review-Key` 和内部服务的 `X-AI-Internal`。密钥默认留空，运营审核默认关闭。作者仍可查看分享状态和提交审核。
+上表中的 `/internal/asset-reviews` 系列接口仅从 Creation 服务调用。设置至少 32 字符的独立 `AI_ASSET_REVIEW_KEY` 后重建 Creation 容器。请求同时传 `X-Asset-Review-Key` 和内部服务的 `X-AI-Internal`。密钥默认留空。网页审核使用下方的运营角色与写入开关。
+
+#### 灵感社区直接发布
+
+本地可在 `deploy/ai/.env` 设置 `AI_COMMUNITY_ENABLED=true` 和 `AI_DIRECT_PUBLISH_ENABLED=true`，重新打包 Creation 后执行 `docker compose -f deploy/ai/compose.yaml --profile ai up -d --no-deps creation`。直接发布开关默认关闭，与运营写入权限无关。它对该环境所有作者生效。
+
+作者打开[发布作品](http://127.0.0.1:5173/space?publish=1)，选择本人在灵绘生成的图片，填写标题、选择分类，点击「预览并发布」和「确认发布」。封面生成后作品进入社区「最新」。提示词与同款默认不公开。作者也可以在作品详情只开启分享链接。
+
+服务端通过 `GET /api/assets/{assetId}/sharing` 的 `directPublish` 告知前端当前作品是否可以直接发布。确认时 `PUT /api/assets/{assetId}/post` 发送 `listed=true` 和 `publishNow=true`，在同一个事务中开启原图分享并发布帖子。仅开启开关不会发布已有作品，首次待审的图片需作者重新确认。被封禁、驳回或处于复核中的原图仍受限制。关闭开关后新申请恢复人工审核，已发布作品保持原可见性。
+
+#### 灵感社区投稿与网页审核（人工审核模式）
+
+1. 作者登录后打开[灵感社区](http://127.0.0.1:5173/explore)，点击「发布作品」，选择一张本人在灵绘生成的图片，点击「提交图片审核」。这里仅列出站内作品，暂不支持本地文件上传。
+2. 审核员在[内容审核](http://127.0.0.1:5173/ops/reviews)的「图片」队列处理原图。审核通过后图片仍为私有。
+3. 作者回到作品详情，刷新审核进度，点击「开启链接分享」。此时持有链接的人能查看原图。若要在社区展示，填写标题、分类和可选标签，预览后确认提交。允许查看提示词并做同款需单独勾选。
+4. 审核员在「社区帖子」队列处理投稿。帖子通过且封面就绪后，作品会出现在社区「最新」。作者可在作品详情单独从社区撤下并保留链接，也可撤回全部分享。
+
+如果一直等待审核，先检查 Creation 容器的开关及审核账号。作者能提交申请时，后台仍可能处于只读模式。本地网页审核需要在 `deploy/ai/.env` 设置 `AI_COMMUNITY_ENABLED=true` 和 `AI_OPS_WRITES_ENABLED=true`，然后在仓库根目录执行 `docker compose -f deploy/ai/compose.yaml --profile ai up -d --no-deps creation`。后一个开关也会启用其他运营角色有权执行的写操作。
+
+审核账号须持有有效的 `REVIEWER` 角色。管理员可用 [Set-OpsRole.ps1](../scripts/ai/Set-OpsRole.ps1) 指定操作人 `-ActorId`、审核账号 `-UserId`、`-Role REVIEWER -Action GRANT` 和授权理由 `-Reason`。授权后重新打开账号菜单进入「内容审核」。更改配置或授权不会自动通过待审内容。
 
 匿名接口每次校验分享状态，存储读取成功或失败后都复核链接。若读取期间撤回，原请求返回 `404`。链接仍有效但存储读取失败时返回 `503`。图片接口的 `404` 和 `503` 不带响应体，并与图片成功响应及分享状态响应一样使用 `Cache-Control: no-store`。已经读取的副本仍由接收方保存。作者始终可从原私有接口下载。匿名读取经网关限流，`AI_GATEWAY_SHARED_ASSET_QPS` 默认为每实例每秒 10 次。
 

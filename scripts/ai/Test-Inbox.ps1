@@ -82,7 +82,7 @@ $null = Inbox-Request '/api/messages/stream' 401
             if ((Read-InboxEvent $reader 'snapshot').unreadCount -ne 0) { throw 'Unexpected unread count at connection open' }
         }
 
-        $draft = @{templateId='1001';templateVersion=1;modelId='301';fields=@{subject='白瓷杯'};styles=@('warm','minimal','daylight')}
+        $draft = @{templateId='1001';templateVersion=2;modelId='301';fields=@{subject='白瓷杯'};styles=@('warm','minimal','daylight')}
         $quote = Inbox-Request '/api/batches/preview' 200 $session 'POST' $draft
         $batch = Inbox-Request '/api/batches' 202 ($session+@{'Idempotency-Key'=[guid]::NewGuid().ToString('N')}) 'POST' (
             $draft + @{pricingVersion=$quote.pricingVersion;previewHash=$quote.previewHash})

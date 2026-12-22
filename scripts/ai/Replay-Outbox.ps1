@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 $stack = Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml'
 # Producer, consumer, group, business key.
 $routes = @{
+    'ai-campaign-confirm' = 'campaign','campaign','campaign-confirm','purchaseNo'
     'ai-order-create' = 'campaign','order','order-create','purchaseNo'
     'ai-order-terminate' = 'campaign','order','order-terminate','purchaseNo'
     'ai-order-expire' = 'order','order','order-expire','orderNo'
@@ -92,18 +93,32 @@ if ($Version -lt 0 -or [string]::IsNullOrWhiteSpace($Operator) -or $Operator.Len
 }
 $actor = ConvertTo-ReplayHex $Operator
 $note = ConvertTo-ReplayHex $Reason
+$withinDeadline = '1'
+if ($Topic -eq 'ai-order-create') {
+    $withinDeadline = "NOT EXISTS (SELECT 1 FROM campaign_reservation WHERE purchase_no=$BizId AND create_by<=UTC_TIMESTAMP(3))"
+}
+if ($Topic -eq 'ai-campaign-confirm') {
+    $withinDeadline = @"
+attempts<10 AND EXISTS (SELECT 1 FROM campaign_intent i WHERE i.purchase_no=$BizId
+    AND i.state='QUEUED' AND i.confirm_by>UTC_TIMESTAMP(3)
+    AND CAST(i.reservation_id AS CHAR)=outbox_event.payload->>'$.payload.reservationId'
+    AND CAST(i.campaign_id AS CHAR)=outbox_event.payload->>'$.payload.campaignId'
+    AND CAST(i.epoch AS CHAR)=outbox_event.payload->>'$.payload.epoch')
+"@
+}
 $changed = Invoke-ReplaySql @"
 USE $database;
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 START TRANSACTION;
 SET @locked=NULL;
 SELECT event_id INTO @locked FROM outbox_event WHERE $match AND state='$source'
- AND lease_version=$Version AND owner IS NULL AND lease_until IS NULL FOR UPDATE;
+ AND lease_version=$Version AND owner IS NULL AND lease_until IS NULL
+ AND COALESCE(last_error,'') NOT IN ('DEADLINE_EXPIRED','INVALID_BUSINESS_ID','INVALID_PAYLOAD') FOR UPDATE;
 INSERT INTO outbox_replay(event_id,lease_version,topic,biz_id,previous_state,attempts,last_error,
                           consumer_group,dlq_offset_id,operator_name,reason)
 SELECT event_id,lease_version,topic,biz_id,state,attempts,last_error,NULLIF('$group',''),$offsetSql,
        CONVERT(0x$actor USING utf8mb4),CONVERT(0x$note USING utf8mb4)
-  FROM outbox_event WHERE event_id=@locked AND $unconsumed;
+  FROM outbox_event WHERE event_id=@locked AND $unconsumed AND $withinDeadline;
 SET @accepted=ROW_COUNT();
 UPDATE outbox_event SET state='PENDING',next_send_at=UTC_TIMESTAMP(3) WHERE event_id=@locked AND @accepted=1;
 SELECT ROW_COUNT();

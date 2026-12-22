@@ -45,11 +45,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON $database.* TO 'ai_$db'@'%';
     Get-Content -Raw -Encoding utf8 ../../sql/ai/12-campaign-reservations.sql,../../sql/ai/13-reservation-recovery.sql |
         docker compose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot'
     if ($LASTEXITCODE) { throw 'Campaign reservation upgrade failed.' }
+    Get-Content -Raw -Encoding utf8 ../../sql/ai/local-offers.sql |
+        docker compose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot'
+    if ($LASTEXITCODE) { throw 'Local offer initialization failed.' }
     Get-Content -Raw -Encoding utf8 ../../sql/ai/23-reconciliation-indexes.sql |
         docker compose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot'
     if ($LASTEXITCODE) { throw 'Purchase history and reconciliation index upgrade failed.' }
-    foreach ($topic in @('ai-v0-probe', 'ai-v0-delay', 'ai-v1b-probe', 'ai-order-create', 'ai-order-terminate', 'ai-order-expire',
-                         'ai-payment-close-requested', 'ai-payment-closed', 'ai-order-closed', 'ai-payment-confirmed', 'ai-order-paid', 'ai-credit-granted', 'ai-task-ready')) {
+    foreach ($topic in @('ai-v0-probe', 'ai-v0-delay', 'ai-v1b-probe', 'ai-campaign-confirm', 'ai-order-create', 'ai-order-terminate', 'ai-order-expire',
+                         'ai-payment-close-requested', 'ai-payment-closed', 'ai-order-closed', 'ai-payment-confirmed', 'ai-order-paid', 'ai-credit-granted', 'ai-task-ready', 'ai-catalog-cdc')) {
         if ($topics -contains $topic) { continue }
         $type = if ($topic -in @('ai-v0-delay', 'ai-order-expire')) { 'DELAY' } else { 'NORMAL' }
         $result = docker compose exec -T broker sh mqadmin updateTopic -n namesrv:9876 -b 127.0.0.1:10911 -t $topic -r 2 -w 2 -a "+message.type=$type"

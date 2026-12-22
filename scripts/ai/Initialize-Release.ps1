@@ -76,12 +76,31 @@ docker @configPaths up -d --wait --wait-timeout 240 mysql redis campaign-redis n
 if ($LASTEXITCODE) { throw 'Release infrastructure did not become healthy.' }
 
 $schema = @"
-SELECT COUNT(*) FROM information_schema.columns
+SELECT (SELECT COUNT(*) FROM information_schema.columns
 WHERE (table_schema='ai_creation_db' AND table_name='community_post' AND column_name='author_listed')
-   OR (table_schema='ai_creation_db' AND table_name='reconcile_case' AND column_name='evidence_at');
+   OR (table_schema='ai_creation_db' AND table_name='reconcile_case' AND column_name='evidence_at')
+   OR (table_schema IN ('ai_campaign_db','ai_order_db','ai_pay_db','ai_creation_db')
+       AND table_name='outbox_event' AND column_name='dispatch_class'))
+   + (SELECT COUNT(DISTINCT table_schema,index_name) FROM information_schema.statistics
+       WHERE table_schema IN ('ai_campaign_db','ai_order_db','ai_pay_db','ai_creation_db')
+         AND table_name='outbox_event' AND index_name IN ('ix_class_ready','ix_class_lease'))
+   + (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='ai_campaign_db'
+       AND table_name='purchase_request' AND column_name='admission_mode')
+   + (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ai_campaign_db'
+       AND table_name IN ('campaign_runtime','campaign_intent','campaign_hold_guard','campaign_projection_task','campaign_stock_flow',
+                           'campaign_rebuild','campaign_rebuild_attempt','campaign_admission_control','campaign_queue_count_audit'))
+   + (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='ai_campaign_db'
+       AND ((table_name='purchase_request' AND column_name='queue_campaign_id')
+         OR (table_name='campaign_reservation' AND column_name='order_missing')))
+   + (SELECT COUNT(DISTINCT table_name,index_name) FROM information_schema.statistics WHERE table_schema='ai_campaign_db'
+       AND ((table_name='purchase_request' AND index_name='ix_queue_purchase_campaign')
+         OR (table_name='campaign_hold_guard' AND index_name='ix_hold_guard_campaign')
+         OR (table_name='campaign_admission_control' AND index_name='ix_admission_sample')))
+   + (SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics WHERE table_schema='ai_campaign_db'
+       AND table_name='campaign_projection_task' AND index_name IN ('ix_projection_age','ix_projection_campaign_age'));
 "@
 $latest = $schema | docker @configPaths exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -N -B -uroot'
-if ($LASTEXITCODE -or $latest -ne '2') {
+if ($LASTEXITCODE -or $latest -ne '31') {
     throw 'Existing MySQL volume needs the release schema migrations before services can start.'
 }
 $count = $statement -join "`n" | docker @configPaths exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -N -B --default-character-set=utf8mb4 -uroot' 2>$null
@@ -89,11 +108,14 @@ if ($LASTEXITCODE -or $count -ne '1') { throw 'Database grants or web channel in
 
 $topics = docker @configPaths exec -T broker sh mqadmin topicList -n namesrv:9876
 if ($LASTEXITCODE) { throw 'Unable to list release topics.' }
-foreach ($topic in 'ai-order-create','ai-order-terminate','ai-order-expire','ai-payment-close-requested',
-        'ai-payment-closed','ai-order-closed','ai-payment-confirmed','ai-order-paid','ai-credit-granted','ai-task-ready') {
+foreach ($topic in 'ai-campaign-confirm','ai-order-create','ai-order-terminate','ai-order-expire','ai-payment-close-requested',
+        'ai-payment-closed','ai-order-closed','ai-payment-confirmed','ai-order-paid','ai-credit-granted','ai-task-ready','ai-catalog-cdc') {
     if ($topics -contains $topic) { continue }
     $type = if ($topic -eq 'ai-order-expire') { 'DELAY' } else { 'NORMAL' }
     $result = docker @configPaths exec -T broker sh mqadmin updateTopic -n namesrv:9876 -b 127.0.0.1:10911 -t $topic -r 2 -w 2 -a "+message.type=$type"
     if ($LASTEXITCODE -or !($result -match 'success')) { throw "Could not configure release topic $topic." }
+}
+if ($config.services.campaign.environment.AI_CATALOG_CACHE_ENABLED -eq 'true') {
+    & "$PSScriptRoot/Start-CatalogCdc.ps1" -EnvFile $EnvFile -ProjectName $ProjectName
 }
 Write-Output "Release infrastructure ready for $ProjectName."

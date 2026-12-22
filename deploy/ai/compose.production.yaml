@@ -60,6 +60,8 @@ services:
     image: lingcanvas/campaign:${LC_RELEASE}
     ports: !reset []
     volumes: !reset []
+    environment:
+      AI_CAMPAIGN_QUEUE_TEST_ENABLED: "false"
   order:
     <<: *release-app
     image: lingcanvas/order:${LC_RELEASE}
@@ -136,6 +138,8 @@ secrets:
     file: ${LC_WEB_CHANNEL_KEY_FILE:?Set the channel private key path}
 
 volumes:
+  canal-cursor:
+    name: ${LC_RELEASE_VOLUME_PREFIX}_canal-cursor
   mysql-data:
     name: ${LC_RELEASE_VOLUME_PREFIX:?Set a release volume prefix}_mysql-data
   broker-data:

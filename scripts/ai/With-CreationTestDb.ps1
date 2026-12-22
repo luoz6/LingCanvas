@@ -1,11 +1,12 @@
 #requires -Version 7.2
 # Fault injection must never pause the development provider or occupy its slots.
-param([Parameter(Mandatory)][scriptblock] $Run)
+param([Parameter(Mandatory)][scriptblock] $Run, [switch] $CampaignRedis)
 $ErrorActionPreference = 'Stop'
 $oldPort = $env:AI_CREATION_TEST_PORT
 $oldPassword = $env:AI_CREATION_TEST_PASSWORD
 $previous = $env:MYSQL_PASSWORD
 $oldRoot = $env:MYSQL_ROOT_PASSWORD
+$oldRedisPort = $env:AI_CAMPAIGN_TEST_REDIS_PORT
 try {
     $env:MYSQL_PASSWORD = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
     $env:AI_CREATION_TEST_PASSWORD = $env:MYSQL_PASSWORD
@@ -60,14 +61,36 @@ try {
     if ($LASTEXITCODE) { throw 'Test reconciliation migration failed' }
     $stabilityUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/25-v6-stability.sql"
     $likesUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/26-community-likes.sql"
-    @($stabilityUpgrade,$stabilityUpgrade,$likesUpgrade,$likesUpgrade) |
+    $stylesUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/27-style-templates.sql"
+    @($stabilityUpgrade,$stabilityUpgrade,$likesUpgrade,$likesUpgrade,$stylesUpgrade,$stylesUpgrade) |
         docker exec -i $container sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -utask_test --default-character-set=utf8mb4'
     if ($LASTEXITCODE) { throw 'Test V6 stability migration failed' }
+    $dispatchUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/28-outbox-dispatch-class.sql"
+    @($dispatchUpgrade,$dispatchUpgrade) |
+        docker exec -i $container sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot --default-character-set=utf8mb4'
+    if ($LASTEXITCODE) { throw 'Test Outbox dispatch index upgrade failed' }
+    $queueUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/29-campaign-queue.sql","$PSScriptRoot/../../sql/ai/30-campaign-stock-flow.sql","$PSScriptRoot/../../sql/ai/31-campaign-projection-backlog.sql","$PSScriptRoot/../../sql/ai/32-campaign-rebuild.sql","$PSScriptRoot/../../sql/ai/33-campaign-admission-control.sql","$PSScriptRoot/../../sql/ai/34-campaign-recovery.sql"
+    ($queueUpgrade+$queueUpgrade) |
+        docker exec -i $container sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot --default-character-set=utf8mb4'
+    if ($LASTEXITCODE) { throw 'Test Campaign queue migration failed' }
+    if ($CampaignRedis) {
+        $redisContainer = docker run --rm -d -p 127.0.0.1::6379 redis:7.2
+        if ($LASTEXITCODE -or $redisContainer -notmatch '^[a-f0-9]{64}$') { throw 'Could not start isolated Campaign Redis' }
+        $env:AI_CAMPAIGN_TEST_REDIS_PORT = (docker port $redisContainer 6379).Split(':')[-1]
+        $redisDeadline = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            if ((docker exec $redisContainer redis-cli ping) -eq 'PONG') { break }
+            if ([DateTime]::UtcNow -gt $redisDeadline) { throw 'Test Redis did not become ready' }
+            Start-Sleep -Milliseconds 250
+        } while ($true)
+    }
     & $Run
 } finally {
     $env:MYSQL_ROOT_PASSWORD = $oldRoot
     $env:MYSQL_PASSWORD = $previous
     $env:AI_CREATION_TEST_PORT = $oldPort
     $env:AI_CREATION_TEST_PASSWORD = $oldPassword
+    $env:AI_CAMPAIGN_TEST_REDIS_PORT = $oldRedisPort
+    if ($redisContainer -match '^[a-f0-9]{64}$') { docker stop $redisContainer | Out-Null }
     if ($container -match '^[a-f0-9]{64}$') { docker stop $container | Out-Null }
 }

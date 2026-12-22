@@ -23,6 +23,9 @@ services:
       retries: 15
   campaign-redis:
     image: redis:7.2
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "${AI_CAMPAIGN_REDIS_MEMORY:-128mb}", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - campaign-redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -47,6 +50,22 @@ services:
       interval: 5s
       timeout: 15s
       retries: 30
+  canal:
+    profiles: [cdc]
+    image: canal/canal-server:v1.1.8
+    user: admin
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    entrypoint: ["bash", "/opt/catalog-canal.sh"]
+    environment:
+      AI_CANAL_PASSWORD: ${AI_CANAL_PASSWORD:-}
+    volumes:
+      - ./catalog-canal.sh:/opt/catalog-canal.sh:ro
+      - canal-cursor:/home/admin/canal-server/conf/example
   proxy:
     image: apache/rocketmq:5.2.0
     depends_on:
@@ -173,13 +192,16 @@ services:
     command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
     volumes:
       - ../../lingcanvas-ai/lingcanvas-ai-campaign-service/target/lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
-    depends_on: [mysql, proxy, campaign-redis]
+    depends_on: [mysql, proxy, campaign-redis, redis]
     ports: ["127.0.0.1:16101:16101"]
     environment:
       AI_MYSQL: mysql:3306
       AI_BIND: 0.0.0.0
       AI_MQ_ENDPOINTS: proxy:8081
       AI_SERVICE_PASSWORD: ${AI_CAMPAIGN_PASSWORD}
+      AI_ENV: ${AI_ENV:-local}
+      AI_CATALOG_CACHE_ENABLED: ${AI_CATALOG_CACHE_ENABLED:-false}
+      AI_CATALOG_REDIS_HOST: redis
       AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
       AI_ORDER_URL: http://order:16102
       SPRING_DATA_REDIS_HOST: campaign-redis
@@ -188,6 +210,42 @@ services:
       MANAGEMENT_HEALTH_REDIS_ENABLED: "false"
       AI_CAMPAIGN_RATE: ${AI_CAMPAIGN_RATE:-50}
       AI_CAMPAIGN_BURST: ${AI_CAMPAIGN_BURST:-100}
+      AI_CAMPAIGN_REPLAY_READS: ${AI_CAMPAIGN_REPLAY_READS:-1}
+      AI_CAMPAIGN_REPLAY_WAIT_MS: ${AI_CAMPAIGN_REPLAY_WAIT_MS:-100}
+      AI_CAMPAIGN_REPLAY_SHARED_WAIT_MS: ${AI_CAMPAIGN_REPLAY_SHARED_WAIT_MS:-300}
+      AI_CAMPAIGN_REPLAY_QUERY_TIMEOUT_SECONDS: ${AI_CAMPAIGN_REPLAY_QUERY_TIMEOUT_SECONDS:-1}
+      AI_CAMPAIGN_DB_CONNECT_TIMEOUT_MS: ${AI_CAMPAIGN_DB_CONNECT_TIMEOUT_MS:-1000}
+      AI_CAMPAIGN_DB_SOCKET_TIMEOUT_MS: ${AI_CAMPAIGN_DB_SOCKET_TIMEOUT_MS:-5000}
+      AI_CAMPAIGN_DB_POOL_SIZE: ${AI_CAMPAIGN_DB_POOL_SIZE:-5}
+      AI_CAMPAIGN_DB_WAIT_MS: ${AI_CAMPAIGN_DB_WAIT_MS:-100}
+      AI_CAMPAIGN_QUEUE_TEST_ENABLED: ${AI_CAMPAIGN_QUEUE_TEST_ENABLED:-false}
+      AI_CAMPAIGN_QUEUE_TEST_KEY: ${AI_CAMPAIGN_QUEUE_TEST_KEY:-}
+      AI_CAMPAIGN_OPS_KEY: ${AI_CAMPAIGN_OPS_KEY:-}
+      AI_CAMPAIGN_REBUILD_SCAN_MS: ${AI_CAMPAIGN_REBUILD_SCAN_MS:-500}
+      AI_CAMPAIGN_REBUILD_LEASE_SECONDS: ${AI_CAMPAIGN_REBUILD_LEASE_SECONDS:-30}
+      AI_CAMPAIGN_REBUILD_FREEZE_SECONDS: ${AI_CAMPAIGN_REBUILD_FREEZE_SECONDS:-8}
+      AI_CAMPAIGN_ADMISSION_MAX_QUEUED: ${AI_CAMPAIGN_ADMISSION_MAX_QUEUED:-256}
+      AI_CAMPAIGN_ADMISSION_SCAN_MS: ${AI_CAMPAIGN_ADMISSION_SCAN_MS:-10000}
+      AI_CAMPAIGN_MAX_HOLDS: ${AI_CAMPAIGN_MAX_HOLDS:-10000}
+      AI_CAMPAIGN_CONFIRM_PER_ACTIVITY: ${AI_CAMPAIGN_CONFIRM_PER_ACTIVITY:-1}
+      AI_CAMPAIGN_CONFIRM_WAIT_MS: ${AI_CAMPAIGN_CONFIRM_WAIT_MS:-200}
+      AI_CAMPAIGN_RUNTIME_CACHE_MS: ${AI_CAMPAIGN_RUNTIME_CACHE_MS:-500}
+      AI_CAMPAIGN_QUEUE_BATCH_SIZE: ${AI_CAMPAIGN_QUEUE_BATCH_SIZE:-64}
+      AI_CAMPAIGN_QUEUE_MAX_BATCHES: ${AI_CAMPAIGN_QUEUE_MAX_BATCHES:-8}
+      AI_CAMPAIGN_QUEUE_SCAN_MS: ${AI_CAMPAIGN_QUEUE_SCAN_MS:-500}
+      AI_CAMPAIGN_PROJECTION_WORKERS: ${AI_CAMPAIGN_PROJECTION_WORKERS:-2}
+      AI_CAMPAIGN_PROJECTION_BATCH_SIZE: ${AI_CAMPAIGN_PROJECTION_BATCH_SIZE:-32}
+      AI_CAMPAIGN_PROJECTION_MAX_BATCHES: ${AI_CAMPAIGN_PROJECTION_MAX_BATCHES:-8}
+      AI_CAMPAIGN_PROJECTION_SCAN_MS: ${AI_CAMPAIGN_PROJECTION_SCAN_MS:-500}
+      AI_CAMPAIGN_PROJECTION_BLOCK_AFTER_SECONDS: ${AI_CAMPAIGN_PROJECTION_BLOCK_AFTER_SECONDS:-30}
+      AI_MQ_THREADS_CAMPAIGN_CONFIRM: ${AI_MQ_THREADS_CAMPAIGN_CONFIRM:-3}
+      AI_CAMPAIGN_OUTBOX_SENDERS: ${AI_CAMPAIGN_OUTBOX_SENDERS:-1}
+      AI_CAMPAIGN_OUTBOX_DB_OPERATIONS: ${AI_CAMPAIGN_OUTBOX_DB_OPERATIONS:-1}
+      AI_CAMPAIGN_OUTBOX_SCAN_MS: ${AI_CAMPAIGN_OUTBOX_SCAN_MS:-2000}
+      AI_MQ_THREADS_CAMPAIGN_SOLD: ${AI_MQ_THREADS_CAMPAIGN_SOLD:-1}
+      AI_MQ_THREADS_CAMPAIGN_RELEASE: ${AI_MQ_THREADS_CAMPAIGN_RELEASE:-1}
+      AI_CAMPAIGN_LIST_READS: ${AI_CAMPAIGN_LIST_READS:-1}
+      AI_CAMPAIGN_LIST_CACHE_MS: ${AI_CAMPAIGN_LIST_CACHE_MS:-500}
   order:
     profiles: [ai]
     healthcheck:
@@ -202,6 +260,7 @@ services:
     depends_on: [mysql, proxy]
     ports: ["127.0.0.1:16102:16102"]
     environment:
+      AI_MQ_THREADS_ORDER_CREATE: ${AI_MQ_THREADS_ORDER_CREATE:-0}
       AI_MYSQL: mysql:3306
       AI_BIND: 0.0.0.0
       AI_MQ_ENDPOINTS: proxy:8081
@@ -255,12 +314,14 @@ services:
       AI_BIND: 0.0.0.0
       AI_MQ_ENDPOINTS: proxy:8081
       AI_SERVICE_PASSWORD: ${AI_CREATION_PASSWORD}
+      AI_CATALOG_CACHE_ENABLED: ${AI_CATALOG_CACHE_ENABLED:-false}
       AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
       AI_OBJECT_ENDPOINT: http://object-store:9000
       AI_WAN_RECEIPT_DIR: /wan-receipts
       AI_WAN_REVIEW_KEY: ${AI_WAN_REVIEW_KEY:-}
       AI_ASSET_REVIEW_KEY: ${AI_ASSET_REVIEW_KEY:-}
       AI_COMMUNITY_ENABLED: ${AI_COMMUNITY_ENABLED:-false}
+      AI_DIRECT_PUBLISH_ENABLED: ${AI_DIRECT_PUBLISH_ENABLED:-false}
       AI_COMMUNITY_RANK_ENABLED: ${AI_COMMUNITY_RANK_ENABLED:-true}
       AI_INBOX_STREAM_ENABLED: ${AI_INBOX_STREAM_ENABLED:-false}
       AI_REDIS_HOST: redis
@@ -297,6 +358,10 @@ services:
       AI_OBJECT_ACCESS_KEY: ${AI_OBJECT_ACCESS_KEY}
       AI_OBJECT_SECRET_KEY: ${AI_OBJECT_SECRET_KEY}
 volumes:
+  campaign-redis-data:
+    name: ${LC_VOLUME_PREFIX:-lingcanvas-ai-v0}_campaign-redis-data
+  canal-cursor:
+    name: ${LC_VOLUME_PREFIX:-lingcanvas-ai-v0}_canal-cursor
   mysql-data:
     name: ${LC_VOLUME_PREFIX:-lingcanvas-ai-v0}_mysql-data
   broker-data:

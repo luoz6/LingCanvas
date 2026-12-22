@@ -23,7 +23,7 @@ if ($anonymous.code -ne 'UNAUTHORIZED') { throw 'Expected authentication before 
 & "$PSScriptRoot/Test-Login.ps1" -Gateway $Gateway -WithSession {
     param($session, $userId)
     if ($userId -notmatch '^[1-9][0-9]{0,18}$') { throw 'Invalid fixture user ID' }
-    $draft = @{ templateId = '1001'; templateVersion = 1; modelId = '301'
+    $draft = @{ templateId = '1001'; templateVersion = 2; modelId = '301'
         fields = @{ subject = '白瓷杯' }; styles = @('warm', 'daylight', 'minimal') }
     $quote = Read-Batch '/api/batches/preview' 200 $session 'POST' $draft
     $payload = $draft + @{ pricingVersion = $quote.pricingVersion; previewHash = $quote.previewHash }

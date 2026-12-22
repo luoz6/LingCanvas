@@ -185,7 +185,7 @@ try {
     Check 'Mock payment grants the purchased credits once' ($payment.paymentNo -and $settled.orderStatus -eq 'PAID' -and
         $wallet.available -eq $package.credits -and $wallet.frozen -eq 0)
 
-    $draft = @{ templateId='1001';templateVersion=1;modelId='301';fields=@{subject='白瓷杯'};styles=@('warm','daylight','minimal') }
+    $draft = @{ templateId='1001';templateVersion=2;modelId='301';fields=@{subject='白瓷杯'};styles=@('warm','daylight','minimal') }
     $quote = Json-Release '/api/batches/preview' 200 POST $auth $draft
     $batch = Json-Release '/api/batches' 202 POST ($auth + @{'Idempotency-Key'="batch-$purchaseKey"}) (
         $draft + @{pricingVersion=$quote.pricingVersion;previewHash=$quote.previewHash})

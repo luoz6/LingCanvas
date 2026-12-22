@@ -45,10 +45,11 @@ foreach ($folder in 'jars','web','web-auth','deploy/ai','sql/ai','scripts/ai') {
     New-Item -ItemType Directory -Path (Join-Path $output $folder) | Out-Null
 }
 $deploy = Join-Path $output 'deploy/ai'
-foreach ($name in 'compose.yaml','compose.production.yaml','production.env.example','broker.conf','proxy.json','java.Dockerfile','web.Dockerfile','web-auth.Dockerfile') {
+foreach ($name in 'compose.yaml','compose.production.yaml','production.env.example','broker.conf','proxy.json','java.Dockerfile','web.Dockerfile','web-auth.Dockerfile','catalog-canal.sh') {
     Copy-Item -LiteralPath (Join-Path $repo "deploy/ai/$name") -Destination $deploy
 }
 Copy-Item -LiteralPath "$repo/scripts/ai/Initialize-Release.ps1" -Destination (Join-Path $output 'scripts/ai')
+Copy-Item -LiteralPath "$repo/scripts/ai/Start-CatalogCdc.ps1" -Destination (Join-Path $output 'scripts/ai')
 Copy-Item -LiteralPath "$repo/docs/ai-v7.2-release.md" -Destination (Join-Path $output 'README.md')
 Copy-Item -LiteralPath "$repo/deploy/ai/console-log4j2.xml" -Destination (Join-Path $output 'jars')
 Get-ChildItem -LiteralPath "$repo/sql/ai" -File -Filter '*.sql' |

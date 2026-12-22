@@ -64,7 +64,19 @@ function Test-PurchaseFlow {
         $inputData = @{orderType='NORMAL'; packageId=$packages[$i].packageId; packageVersion=$packages[$i].version}
         $bodyJson = $inputData | ConvertTo-Json -Compress
         $races = 1..4 | ForEach-Object -Parallel {
-            Invoke-RestMethod -Method Post -Uri "$using:base/purchases" -Headers $using:headers -TimeoutSec 15 -ContentType 'application/json' -Body $using:bodyJson
+            for ($attempt = 0; $attempt -lt 4; $attempt++) {
+                $result = Invoke-RestMethod -Method Post -Uri "$using:base/purchases" -Headers $using:headers `
+                    -TimeoutSec 15 -ContentType 'application/json' -Body $using:bodyJson `
+                    -SkipHttpErrorCheck -StatusCodeVariable status -ResponseHeadersVariable responseHeaders
+                if ($status -eq 202) { return $result }
+                if ($status -ne 429 -or $result.code -notin 'CAMPAIGN_BUSY','GATEWAY_BUSY') {
+                    throw "Concurrent purchase returned $status ($($result.code))"
+                }
+                $delay = @($responseHeaders['Retry-After'])[0]
+                if ($delay -notmatch '^[1-9][0-9]?$') { throw 'Rate-limited purchase is missing a valid Retry-After' }
+                Start-Sleep -Seconds ([int]$delay)
+            }
+            throw 'Concurrent purchase was still rate-limited after retrying its original request ID'
         } -ThrottleLimit 4
         if ($races.Count -ne 4 -or ($races.purchaseNo | Sort-Object -Unique).Count -ne 1) { throw 'Concurrent purchase mismatch' }
         $accepted = $races[0]
@@ -573,7 +585,22 @@ INSERT INTO ai_campaign_db.outbox_event(event_id,topic,biz_id,payload)
 SELECT '$late','ai-order-create',biz_id,JSON_SET(payload,'$.eventId','$late')
 FROM ai_campaign_db.outbox_event WHERE topic='ai-order-terminate' AND biz_id='$missingPurchase' ORDER BY created_at LIMIT 1;
 "@
-    Wait-TradeCount "SELECT COUNT(*) FROM ai_order_db.consumed_event WHERE consumer_group='order-create' AND event_id='$late'" 1 'Late create consumed'
+    Wait-TradeCount "SELECT COUNT(*) FROM ai_campaign_db.outbox_event WHERE event_id='$late' AND state='FAILED' AND last_error='DEADLINE_EXPIRED' AND attempts=0" 1 'Expired create blocked before send'
+    try {
+        $null = & "$PSScriptRoot/Replay-Outbox.ps1" -Topic 'ai-order-create' -EventId $late -BizId "$missingPurchase" `
+            -Apply -Version 0 -Operator 'integration-test' -Reason 'Verify expired create stays closed'
+        throw 'Replay accepted an expired create'
+    } catch {
+        if ($_.Exception.Message -notlike 'Replay refused.*') { throw }
+    }
+    $delayedDelivery = [guid]::NewGuid().ToString()
+    # Inject a delivery that already left Campaign before the cutoff and reached Order late.
+    $null = Invoke-TradeSql @"
+INSERT INTO ai_order_db.outbox_event(event_id,topic,biz_id,payload)
+SELECT '$delayedDelivery',topic,biz_id,JSON_SET(payload,'$.eventId','$delayedDelivery')
+FROM ai_campaign_db.outbox_event WHERE event_id='$late';
+"@
+    Wait-TradeCount "SELECT COUNT(*) FROM ai_order_db.consumed_event WHERE consumer_group='order-create' AND event_id='$delayedDelivery'" 1 'Delayed create consumed'
     $again = Invoke-Trade "purchases/$missingKey" $buyer
     if ($again.orderStatus -ne 'CLOSED' -or $again.orderNo -cne $missing.orderNo) {
         throw 'Late create reopened a terminated order'
