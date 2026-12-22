@@ -2,8 +2,9 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 export const router = createRouter({
   history: createWebHistory(),
-  scrollBehavior(to) {
+  scrollBehavior(to, from) {
     if (to.hash === '#pending-purchases') return { el: to.hash }
+    if (to.name === 'credits' && from.name === 'credits' && to.query.tab) return false
     return { top: 0 }
   },
   routes: [
@@ -109,7 +110,7 @@ export const router = createRouter({
       path: '/library',
       name: 'library',
       component: () => import('@/views/LibraryView.vue'),
-      meta: { title: '任务与作品', screenId: '06' }
+      meta: { title: '任务中心', screenId: '06' }
     },
     {
       path: '/works/:assetId',

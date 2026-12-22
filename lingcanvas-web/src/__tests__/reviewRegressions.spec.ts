@@ -247,7 +247,7 @@ it('restores an owned template after granted purchase and waits for a fresh prev
   purchase.unmount()
 
   const progress = mount(PurchaseProgressView, { global })
-  await flushPromises()
+  await waitForPurchaseDetails(progress)
   const destination = progress.findAll('a').find(link => link.text() === '返回模板继续创作')
   expect(destination?.attributes('href')).toBe('/create?templateId=1001')
   await router.push('/purchases/REQ-TEMPLATE?templateId=https://example.com')
@@ -268,6 +268,10 @@ function deferredResponse() {
   let resolve!: (response: Response) => void
   const promise = new Promise<Response>((done) => { resolve = done })
   return { promise, resolve }
+}
+
+async function waitForPurchaseDetails(wrapper: ReturnType<typeof mount>) {
+  await vi.waitFor(() => expect(wrapper.find('.detail-list').exists()).toBe(true), { timeout: 1600 })
 }
 
 describe('LingCanvas frontend regressions', () => {
@@ -627,6 +631,7 @@ describe('LingCanvas frontend regressions', () => {
         }
         return jsonResponse({ requestId: headers['Idempotency-Key'], purchaseNo: 'P-1001' }, 202)
       }
+      if (url.startsWith('/api/purchases/')) return jsonResponse({ code: 'PURCHASE_NOT_FOUND' }, 404)
       return jsonResponse({})
     })
 
@@ -696,7 +701,7 @@ describe('LingCanvas frontend regressions', () => {
     const wrapper = mount(PurchaseProgressView, {
       global: { plugins: [pinia, router], stubs: { Teleport: true } }
     })
-    await flushPromises()
+    await waitForPurchaseDetails(wrapper)
 
     const payBtn = wrapper.find('.action-bar .btn-primary')
     expect(payBtn.text()).toContain('模拟支付')
@@ -843,12 +848,85 @@ describe('LingCanvas frontend regressions', () => {
     const wrapper = mount(PurchaseProgressView, {
       global: { plugins: [pinia, router], stubs: { Teleport: true } }
     })
-    await flushPromises()
+    await waitForPurchaseDetails(wrapper)
 
     expect(wrapper.find('.status-title').text()).toBe('暂时无法读取购买进度')
     expect(wrapper.find('.status-title').text()).not.toContain('正在创建订单')
     expect(wrapper.find('.notice-banner.danger').exists()).toBe(true)
     expect(wrapper.find('.action-bar .btn-primary').text()).toContain('刷新进度')
+    wrapper.unmount()
+  })
+
+  it('backs off on Retry-After, pauses hidden polling and stops at a rejected queue result', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    let hidden = false
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+    let calls = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input) !== '/api/purchases/REQ-QUEUE') return jsonResponse([])
+      calls++
+      if (calls === 2) return jsonResponse({ code: 'GATEWAY_BUSY' }, 429, { 'Retry-After': '4' })
+      return jsonResponse({
+        requestId: 'REQ-QUEUE', purchaseNo: 'PUR-QUEUE', orderNo: null, expireAt: null, amountFen: 990, credits: 100,
+        fulfillmentStatus: 'NONE', orderStatus: calls === 1 ? 'QUEUED' : 'REJECTED',
+        rejectionCode: calls === 1 ? null : 'QUEUE_EXPIRED'
+      })
+    })
+    const pinia = createPinia()
+    seedLoggedInSession(pinia)
+    const router = createTestRouter('/purchases/REQ-QUEUE')
+    await router.isReady()
+    const wrapper = mount(PurchaseProgressView, { global: { plugins: [pinia, router] } })
+    try {
+      await vi.advanceTimersByTimeAsync(549)
+      expect(calls).toBe(0)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(calls).toBe(1)
+      expect(wrapper.text()).toContain('正在排队，名额待确认')
+      expect(wrapper.text()).not.toContain('模拟支付')
+      await vi.advanceTimersByTimeAsync(750)
+      expect(calls).toBe(2)
+      await wrapper.get('.action-bar button').trigger('click')
+      expect(calls).toBe(2)
+      hidden = true
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(3000)
+      hidden = false
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(999)
+      expect(calls).toBe(2)
+      await vi.advanceTimersByTimeAsync(501)
+      expect(calls).toBe(3)
+      expect(wrapper.text()).toContain('排队等待已超时')
+      expect(wrapper.text()).toContain('查看活动与最新报价')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(calls).toBe(3)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('renders paused inventory without a purchase entry', async () => {
+    const now = Date.now()
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).startsWith('/api/campaigns')) return jsonResponse([{
+        campaignId: '901', packageId: '201', packageVersion: 1, priceFen: 500, credits: 100, available: 8,
+        startAt: new Date(now - 1000).toISOString(), endAt: new Date(now + 60_000).toISOString(), admissionAvailable: false
+      }])
+      if (String(input) === '/api/packages') return jsonResponse([{ packageId: '201', version: 1, priceFen: 990, credits: 100 }])
+      return jsonResponse([])
+    })
+    const pinia = createPinia()
+    seedLoggedInSession(pinia)
+    const router = createTestRouter('/credits?tab=campaigns')
+    await router.isReady()
+    const wrapper = mount(CreditsView, { global: { plugins: [pinia, router], stubs: { Teleport: true } } })
+    await flushPromises()
+    const card = wrapper.get('.campaign-card')
+    expect(card.text()).toContain('暂停受理')
+    expect(card.text()).toContain('8 份')
+    expect(card.get('button').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 
@@ -919,6 +997,52 @@ describe('LingCanvas frontend regressions', () => {
     expect(creationStore.pendingSubmission).toBeNull()
     creationStore.stopPolling()
     wrapper2.unmount()
+  })
+
+  it('retains the purchase key and honors Retry-After after a purchase is rate limited', async () => {
+    const keys: string[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/api/packages')) return jsonResponse([{ packageId: '201', version: 1, priceFen: 990, credits: 100 }])
+      if (url.includes('/api/campaigns')) return jsonResponse([])
+      if (url.includes('/api/credits')) return jsonResponse({ available: 0, frozen: 0, granted: 0, consumed: 0 })
+      if (url.endsWith('/api/purchases') && init?.method === 'POST') {
+        const key = (init.headers as Record<string, string>)['Idempotency-Key']
+        keys.push(key)
+        return keys.length === 1
+          ? jsonResponse({ code: 'CAMPAIGN_BUSY' }, 429, { 'Retry-After': '10' })
+          : jsonResponse({ requestId: key, purchaseNo: '231' }, 202)
+      }
+      return jsonResponse({})
+    })
+
+    const pinia = createPinia()
+    seedLoggedInSession(pinia)
+    const router = createTestRouter('/credits')
+    await router.isReady()
+    const wrapper = mount(CreditsView, { global: { plugins: [pinia, router], stubs: { Teleport: true } } })
+    const time = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+    try {
+      await flushPromises()
+      await wrapper.get('.package-card button').trigger('click')
+      await wrapper.get('.confirm-foot .btn-primary').trigger('click')
+      await flushPromises()
+      const pending = useCreditsStore().pendingPurchaseList[0]
+      expect(pending.idempotencyKey).toBe(keys[0])
+      expect(pending.retryAt).toBe(Date.now() + 10_000)
+
+      await wrapper.get('.confirm-foot .btn-primary').trigger('click')
+      await flushPromises()
+      expect(keys).toHaveLength(1)
+      time.mockReturnValue(pending.retryAt!)
+      await wrapper.get('.confirm-foot .btn-primary').trigger('click')
+      await flushPromises()
+      expect(keys).toEqual([pending.idempotencyKey, pending.idempotencyKey])
+      expect(useCreditsStore().pendingPurchaseList).toHaveLength(0)
+    } finally {
+      time.mockRestore()
+      wrapper.unmount()
+    }
   })
 
   it('R2-P1-A (Purchase): blocks duplicate key when leaving and returning while POST /api/purchases is still in flight', async () => {
@@ -1012,6 +1136,7 @@ describe('LingCanvas frontend regressions', () => {
         }
         return jsonResponse({ requestId: key, purchaseNo: 'P-A-REPLAY' }, 202)
       }
+      if (url.startsWith('/api/purchases/')) return jsonResponse({ code: 'PURCHASE_NOT_FOUND' }, 404)
       return jsonResponse({})
     })
 
@@ -1095,7 +1220,7 @@ describe('LingCanvas frontend regressions', () => {
     const wrapper1 = mount(PurchaseProgressView, {
       global: { plugins: [pinia, router], stubs: { Teleport: true } }
     })
-    await flushPromises()
+    await waitForPurchaseDetails(wrapper1)
     await wrapper1.find('.action-bar .btn-primary').trigger('click')
     await flushPromises()
     expect(wrapper1.find('.status-title').text()).toBe('支付成功，算力到账中')
@@ -1105,7 +1230,7 @@ describe('LingCanvas frontend regressions', () => {
     const wrapper2 = mount(PurchaseProgressView, {
       global: { plugins: [pinia, router], stubs: { Teleport: true } }
     })
-    await flushPromises()
+    await waitForPurchaseDetails(wrapper2)
 
     expect(wrapper2.find('.status-title').text()).toBe('支付成功，算力到账中')
     expect(wrapper2.text()).not.toContain('模拟支付')
@@ -1289,13 +1414,13 @@ describe('LingCanvas frontend regressions', () => {
         global: { plugins: [pinia, router], stubs: { Teleport: true } }
       })
       const first = mountProgress()
-      await flushPromises()
+      await waitForPurchaseDetails(first)
       await first.get('.action-bar .btn-primary').trigger('click')
       first.unmount()
 
       const second = mountProgress()
       try {
-        await flushPromises()
+        await waitForPurchaseDetails(second)
         expect(payments).toBe(1)
         expect(second.text()).not.toContain('模拟支付 ¥9.90')
         expect(second.text()).not.toContain('取消订单')

@@ -15,10 +15,13 @@ const saved = useReferenceFavorites()
 const router = useRouter()
 const creation = useCreationStore()
 const category = ref<Category>('全部')
+const search = ref('')
 const visible = computed(() => {
   if (props.savedOnly) return saved.items
   if (props.likedOnly) return references.filter(item => likes.has(item.id))
-  const filtered = references.filter(item => category.value === '全部' || item.category === category.value)
+  const keyword = search.value.trim().toLowerCase()
+  const filtered = references.filter(item => (category.value === '全部' || item.category === category.value) &&
+    [item.title, item.category, item.prompt].some(value => value.toLowerCase().includes(keyword)))
   // References are appended in catalog order. Stable sort retains newest first on ties.
   return props.ranked ? filtered.reverse().sort((a,b) => likes.count(b.id) - likes.count(a.id)) : filtered
 })
@@ -36,7 +39,7 @@ async function open(item: Reference) {
 function usePrompt() {
   const item = selected.value
   if (!item) return
-  const draft = creation.promptDraft.trim()
+  const draft = creation.draftFor(referenceApp(item)).trim()
   if (draft && draft !== item.prompt && !replacing.value) {
     replacing.value = true
     return
@@ -60,7 +63,11 @@ function usePrompt() {
       <button v-for="name in categories" :key="name" type="button"
               :aria-pressed="category === name" @click="category = name">{{ name }}</button>
     </div>
-    <div v-if="likes.error" class="notice-banner warning sync" role="status">
+    <input v-if="!compact && !savedOnly && !likedOnly" v-model="search" class="gallery-search" aria-label="搜索图库" type="search" placeholder="搜索画面、标题或分类" />
+    <p v-if="search.trim() && !visible.length" class="placeholder">
+      当前分类暂无匹配图片。<button class="btn btn-ghost" @click="search = ''; category = '全部'">清除筛选</button>
+    </p>
+    <div v-if="likes.error && !compact && !savedOnly" class="sync" role="status">
       {{ likes.error }} <button type="button" class="btn btn-sm btn-secondary" @click="likes.refresh">重试</button>
     </div>
     <p v-if="likedOnly && !visible.length && !likes.error" class="placeholder">
@@ -126,7 +133,12 @@ function usePrompt() {
 .wall { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 18px; }
 .placeholder { background: white; border: 1px dashed var(--border-strong); padding: 36px 16px; text-align: center;
   margin: 0; color: var(--text-secondary); border-radius: 16px; }
-.sync { grid-column: 1 / -1; }
+.sync { grid-column: 1 / -1; color:var(--text-secondary); font-size:13px; }
+.gallery-search { border:1px solid var(--border-subtle); background:white; padding:0 16px; height:42px; border-radius:12px; min-width:0; width:min(100%,340px); }
+@media(min-width:970px) {
+  .inspiration:has(.gallery-search) .categories,.gallery-search { grid-column:1; grid-row:1; }
+  .gallery-search { justify-self:end; }
+}
 .tile > .like { position: absolute; bottom: 8px; right: 8px; }
 .rank { position: absolute; top: 10px; left: 10px; pointer-events: none; color: white; font: italic 750 20px/1.4 var(--font-sans);
   text-shadow: 0 1px 5px #121327; }

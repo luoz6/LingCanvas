@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { PhBell, PhCaretDown, PhCoins, PhSignOut, PhSparkle, PhUserCircle } from '@phosphor-icons/vue'
+import { PhLightning, PhBell, PhCaretDown, PhCoins, PhSignOut, PhSparkle, PhUserCircle } from '@phosphor-icons/vue'
 import { useAuthStore } from '@/stores/auth'
+import { useCatalogStore } from '@/stores/catalog'
 import { useCreditsStore } from '@/stores/credits'
 import { useUiStore } from '@/stores/ui'
 import { useInboxStore } from '@/stores/inbox'
 import { fetchOpsIdentity } from '@/api/ops'
 
 const authStore = useAuthStore()
+const catalog = useCatalogStore()
 const creditsStore = useCreditsStore()
 const uiStore = useUiStore()
 const inbox = useInboxStore()
@@ -47,7 +49,7 @@ const navItems = [
   { name: 'plaza', to: '/', label: '应用广场' },
   { name: 'explore', to: '/explore', label: '灵感社区' },
   { name: 'create', to: '/create', label: '创作' },
-  { name: 'library', to: '/library', label: '任务与作品' },
+  { name: 'library', to: '/library', label: '任务中心' },
   { name: 'space', to: '/space', label: '个人空间' }
 ]
 
@@ -57,7 +59,8 @@ const showBalanceSkeleton = computed(
 
 function isNavActive(name: string): boolean {
   if (name === 'explore' && route.name === 'explore-post') return true
-  if (name === 'library' && route.name === 'work-detail') return true
+  if (name === 'create' && route.name === 'templates') return true
+  if (name === 'library' && ['work-detail','batch-detail'].includes(String(route.name))) return true
   return route.name === name
 }
 
@@ -126,18 +129,22 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 
         <template v-else>
           <template v-if="!authStore.isLoggedIn">
-            <RouterLink to="/credits" class="nav-link desktop-only">算力套餐</RouterLink>
+            <RouterLink to="/credits" class="credits-pill" :class="{ sale: catalog.featuredCampaign }">
+              <PhLightning :size="18" weight="fill" />购买算力
+              <span v-if="catalog.featuredCampaign" class="deal-tag">限时</span>
+            </RouterLink>
             <button type="button" class="btn btn-primary btn-sm" @click="handleLoginClick">
               登录
             </button>
           </template>
 
           <template v-else>
-            <RouterLink to="/credits" class="credits-pill" aria-label="进入算力中心">
+            <RouterLink to="/credits" class="credits-pill" :class="{ sale: catalog.featuredCampaign }" aria-label="购买算力，进入算力中心">
               <PhCoins :size="16" weight="duotone" class="credits-icon" />
+              <span class="buy-label">购买算力</span>
               <span v-if="showBalanceSkeleton" class="skeleton balance-skeleton" />
               <template v-else>
-                <span class="tabular-nums">可用 {{ creditsStore.balance!.available }} 点</span>
+                <span class="tabular-nums balance-text">{{ creditsStore.balance!.available }} 点</span>
                 <span v-if="creditsStore.balance!.frozen > 0" class="frozen-chip tabular-nums">
                   冻结 {{ creditsStore.balance!.frozen }}
                 </span>
@@ -155,7 +162,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
             <div ref="menuRef" class="account-wrap">
               <button
                 type="button"
-                class="account-trigger"
+                class="account-trigger" aria-label="账户菜单"
                 :aria-expanded="accountMenuOpen"
                 @click="accountMenuOpen = !accountMenuOpen"
               >
@@ -183,7 +190,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
                   class="dropdown-item"
                   @click="() => { accountMenuOpen = false; router.push('/library') }"
                 >
-                  <span>任务与作品</span>
+                  <span>任务中心</span>
                 </button>
                 <button v-if="canViewOps" type="button" class="dropdown-item"
                   @click="() => { accountMenuOpen = false; router.push('/ops') }">
@@ -451,5 +458,24 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
     padding: 0 10px;
     font-size: 12px;
   }
+}
+.credits-pill { color: #4e39bd; background: #efedff; font-weight: 650; border-color: #ded8ff; }
+.credits-pill.sale { background: #fff2d7; border-color: #ffdda1; color: #8a4100; }
+.sale .credits-icon { color: #aa5000; }
+.credits-pill:hover { border-color: currentColor; }
+.deal-tag { font-size: 11px; color: white; background: #b44411; padding: 1px 5px; border-radius: 5px; }
+.balance-text { padding-left: 8px; border-left: 1px solid currentColor; }
+@media(max-width: 1100px) {
+  .account-phone,.account-trigger .desktop-only,.frozen-chip,.brand-en { display:none; }
+  .topbar-left,.topbar-right { gap: 6px; }
+  .account-trigger { padding: 0 5px; }
+}
+@media(min-width:769px) and (max-width:930px), (max-width:530px) {
+  .balance-text,.balance-skeleton { display:none; }
+}
+@media(max-width:390px) {
+  .credits-pill { padding: 0 7px; gap: 4px; }
+  .topbar-inner { gap: 4px; padding-inline: 10px; }
+  .brand-link { gap: 5px; }
 }
 </style>

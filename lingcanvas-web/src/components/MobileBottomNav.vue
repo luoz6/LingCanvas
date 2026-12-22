@@ -10,13 +10,14 @@ const tabs = [
   { name: 'plaza', to: '/', label: '广场', icon: PhSquaresFour },
   { name: 'explore', to: '/explore', label: '灵感', icon: PhCompass },
   { name: 'create', to: '/create', label: '创作', icon: PhPaintBrushBroad },
-  { name: 'library', to: '/library', label: '作品', icon: PhImagesSquare },
+  { name: 'library', to: '/library', label: '任务', icon: PhImagesSquare },
   { name: 'space', to: '/space', label: '我的', icon: PhUserCircle }
 ]
 
 function isActive(name: string): boolean {
   if (name === 'explore' && route.name === 'explore-post') return true
-  if (name === 'library' && route.name === 'work-detail') return true
+  if (name === 'create' && route.name === 'templates') return true
+  if (name === 'library' && ['work-detail','batch-detail'].includes(String(route.name))) return true
   return route.name === name
 }
 </script>

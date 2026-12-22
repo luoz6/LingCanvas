@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { loginViaBff, registerViaBff, type PhoneCredentials } from '@/api/auth'
 import { ApiError, configureHttpAuth } from '@/api/http'
 import type { AuthSession } from '@/types/api'
@@ -86,9 +86,50 @@ export const useAuthStore = defineStore('auth', () => {
     uiStore.openLoginModal('登录已过期，重新登录后可继续。你的画面描述已保留。')
   }
 
+  // Reloads interrupt the HTTP response. Restore original request keys for manual
+  // reconciliation, never replay a creation or purchase automatically.
+  const recoveryKey = 'lingcanvas.pending.v1'
+  function restorePending() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(recoveryKey) || 'null')
+      if (!session.value || saved?.owner !== session.value.userId) return
+      const task = saved.task
+      if (typeof task?.idempotencyKey === 'string' && typeof task.prompt === 'string' &&
+          Number.isSafeInteger(task.pricingVersion) && Number.isSafeInteger(task.costCredits)) {
+        creationStore.pendingSubmission = { ...task, state: 'UNCERTAIN' }
+      }
+      if (Array.isArray(saved.orders)) {
+        for (const order of saved.orders) {
+          if (typeof order?.idempotencyKey === 'string' && typeof order.createdAt === 'string' &&
+              ['NORMAL','SECKILL'].includes(order.orderType) && Number.isSafeInteger(order.priceFen)) {
+            creditsStore.upsertPendingPurchase({
+              ...order,
+              state: order.state === 'CONFLICT' ? 'CONFLICT' : 'UNCERTAIN',
+              verifyBeforeRetry: order.state === 'IN_FLIGHT' || order.verifyBeforeRetry !== false
+            })
+          }
+        }
+      }
+    } catch { /* Ignore damaged or blocked storage. */ }
+  }
+
+  function savePending() {
+    const task = creationStore.pendingSubmission
+    const orders = creditsStore.pendingPurchaseList
+    try {
+      if (session.value && (task || orders.length)) {
+        sessionStorage.setItem(recoveryKey, JSON.stringify({ owner: session.value.userId, task, orders }))
+      } else sessionStorage.removeItem(recoveryKey)
+    } catch { /* Cross-route recovery still works in memory. */ }
+  }
+
   function init(): void {
     if (initialized) return
     initialized = true
+    creationStore.bindDraft(session.value?.userId ?? '')
+    restorePending()
+    watch([session, () => creationStore.pendingSubmission, () => creditsStore.pendingPurchases],
+      savePending, { immediate: true, flush: 'sync' })
     configureHttpAuth({
       getCredentials: () =>
         session.value ? { code: session.value.code, token: session.value.token } : null,
@@ -111,6 +152,7 @@ export const useAuthStore = defineStore('auth', () => {
     }
 
     if (snapshot && creationStore.pendingSubmission === null) creationStore.pendingSubmission = { ...snapshot, state: 'UNCERTAIN' }
+    creationStore.bindDraft(nextSession.userId)
     session.value = nextSession
     saveStoredSession(nextSession)
     hydrateAuthenticatedUser(nextSession)
@@ -176,6 +218,7 @@ export const useAuthStore = defineStore('auth', () => {
     saveStoredSession(null)
     // Spec: logging out clears draft, cached private images, balance, and page state
     clearUserStores(true)
+    creationStore.bindDraft('')
     uiStore.pushToast('已退出登录', 'neutral')
   }
 

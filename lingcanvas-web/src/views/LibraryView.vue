@@ -28,7 +28,7 @@ const uiStore = useUiStore()
 const router = useRouter()
 const route = useRoute()
 
-const props = defineProps<{ worksOnly?: boolean }>()
+const props = defineProps<{ worksOnly?: boolean; picking?: boolean }>()
 type LibraryTab = 'tasks' | 'works' | 'batches'
 const activeTab = computed<LibraryTab>(() =>
   props.worksOnly ? 'works' : route.query.tab === 'works' || route.query.tab === 'batches' ? route.query.tab : 'tasks'
@@ -169,9 +169,9 @@ function openWorkDetail(task: ApiTaskView): void {
   <component :is="worksOnly ? 'section' : 'main'" :class="{ 'page-container': !worksOnly }">
     <div v-if="!worksOnly" class="page-header library-header">
       <div>
-        <h1 class="page-title">任务与作品</h1>
+        <h1 class="page-title">任务中心</h1>
         <p class="page-subtitle">
-          查看最近的任务、批次进度和全部已出图作品。
+          跟踪单图与批量任务，查看结算和交付结果。
         </p>
       </div>
       <div class="header-actions">
@@ -194,7 +194,7 @@ function openWorkDetail(task: ApiTaskView): void {
 
     <div v-if="!authStore.isLoggedIn" class="empty-panel panel">
       <PhImageSquare :size="40" weight="duotone" class="empty-icon" />
-      <h2>登录后查看你的{{ worksOnly ? '作品' : '任务与作品' }}</h2>
+      <h2>{{ picking ? '登录后选择作品' : worksOnly ? '登录后查看你的作品' : '登录后查看你的任务与作品' }}</h2>
       <p>{{ worksOnly ? '生成的图片会自动保存在这里，默认仅自己可见。' : '你的私有作品和最近 50 条创作任务仅对你本人可见。' }}</p>
       <button
         type="button"
@@ -346,7 +346,8 @@ function openWorkDetail(task: ApiTaskView): void {
       <section v-else-if="activeTab === 'works'" aria-label="已出图作品">
         <div v-if="assets.length === 0 && !pageLoading && !pageError" class="empty-panel panel">
           <PhImageSquare :size="38" weight="duotone" class="empty-icon" />
-          <h2>暂无已出图作品</h2>
+          <h2>{{ picking ? '还没有可以发布的作品' : '暂无已出图作品' }}</h2>
+          <p v-if="picking">先在创作工作台生成一张图片，再回到这里发布。</p>
           <RouterLink to="/create" class="btn btn-primary">开始第一张创作</RouterLink>
         </div>
 
@@ -355,7 +356,7 @@ function openWorkDetail(task: ApiTaskView): void {
             v-for="asset in assets"
             :key="asset.assetId"
             class="work-card panel"
-            :to="{ name: 'work-detail', params: { assetId: asset.assetId }, query: { fromTask: asset.taskId } }"
+            :to="{ name: 'work-detail', params: { assetId: asset.assetId }, query: { fromTask: asset.taskId, publish: picking ? '1' : undefined } }"
           >
             <div class="work-square">
               <PrivateImage

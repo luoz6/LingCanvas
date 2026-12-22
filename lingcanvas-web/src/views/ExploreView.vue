@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { communityTags, fetchCommunityPosts, type CommunityCard } from '@/api/community'
 import { ApiError } from '@/api/http'
 import InspirationGallery from '@/components/InspirationGallery.vue'
-import { PhMagicWand, PhFire, PhClock, PhImages, PhUserCircle } from '@phosphor-icons/vue'
+import { PhMagicWand, PhFire, PhClock, PhImages, PhPlus } from '@phosphor-icons/vue'
 import CommunityGrid from '@/components/CommunityGrid.vue'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 
@@ -92,8 +92,8 @@ onScopeDispose(() => request?.abort())
         <p class="page-subtitle">发现喜欢的作品，收藏下一次创作的灵感。</p>
       </div>
       <div class="actions">
-        <RouterLink class="btn btn-secondary" to="/space"><PhUserCircle :size="18" />个人空间</RouterLink>
-        <RouterLink class="btn btn-primary" to="/create"><PhMagicWand :size="18" />开始创作</RouterLink>
+        <RouterLink class="btn btn-secondary" to="/create"><PhMagicWand :size="18" />开始创作</RouterLink>
+        <RouterLink class="btn btn-primary" to="/space?publish=1"><PhPlus :size="18" weight="bold" />发布作品</RouterLink>
       </div>
     </header>
     <div class="toolbar">
@@ -127,10 +127,12 @@ onScopeDispose(() => request?.abort())
         <template v-if="route.query.category || route.query.tag">
           没有符合筛选条件的作品。<RouterLink :to="hot ? '/explore?sort=hot' : '/explore'">清除筛选</RouterLink>
         </template>
-        <template v-else>这里还没有公开作品，欢迎发布第一幅作品。</template>
+        <template v-else>这里还没有公开作品。<RouterLink to="/space?publish=1">从我的作品中选择一张发布</RouterLink></template>
       </div>
       <CommunityGrid v-if="items.length" :items="items" @change="updateCount" />
-      <p v-if="error" class="notice-banner warning" role="alert">{{ error }}</p>
+      <p v-if="error" class="browse-status" role="status">{{ error }}
+        <RouterLink v-if="!items.length" to="/explore?tab=inspiration">浏览本地图库</RouterLink>
+      </p>
       <div v-if="next || error" class="gallery-actions">
         <button type="button" class="btn btn-secondary" :disabled="loading" @click="load(!!next)">
           {{ loading ? '加载中…' : error ? '重新加载' : '加载更多' }}
