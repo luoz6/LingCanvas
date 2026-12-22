@@ -1,6 +1,10 @@
 package com.lingcanvas.ai.outbox;
 
 import com.lingcanvas.ai.mq.RocketTransport;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -27,19 +31,35 @@ class OutboxRelayTest {
     private final JdbcTemplate db = new JdbcTemplate(source);
     private final TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(source));
     private final RocketTransport transport = mock(RocketTransport.class);
-    private final OutboxRelay a = new OutboxRelay(db,tx,transport);
-    private final OutboxRelay b = new OutboxRelay(db,tx,transport);
+    private final OutboxRelay a = relay(1,keys -> java.util.Map.of());
+    private final OutboxRelay b = relay(1,keys -> java.util.Map.of());
+
+    private OutboxRelay relay(int senders, OutboxDeadlines deadlines) {
+        return new OutboxRelay(db,tx,transport,deadlines,new SimpleMeterRegistry(),senders,1);
+    }
+
+    private static java.util.List<OutboxRelay.Event> claim(OutboxRelay relay) {
+        return relay.claim(8,false,true).events();
+    }
 
     @AfterEach
     void close() throws Exception {
         a.close();
         b.close();
-        db.update("DELETE FROM outbox_event WHERE topic='relay-test'");
+        db.update("DELETE FROM outbox_event WHERE biz_id='42' AND topic IN ('relay-test','ai-order-create','ai-campaign-confirm','relay-priority')");
     }
 
     private String insert() {
+        return insert("relay-test");
+    }
+
+    private String insert(String topic) {
         String id=UUID.randomUUID().toString();
-        db.update("INSERT INTO outbox_event(event_id,topic,biz_id,payload) VALUES (?,'relay-test','42',JSON_OBJECT('eventId',?))",id,id);
+        db.update("""
+                INSERT INTO outbox_event(event_id,topic,biz_id,payload)
+                VALUES (?,?,'42',JSON_OBJECT('eventId',?,'bizId','42','traceId',?,
+                    'schemaVersion',1,'payload',JSON_OBJECT('purchaseNo','42')))
+                """,id,topic,id,id);
         return id;
     }
 
@@ -60,8 +80,8 @@ class OutboxRelayTest {
                            owner='gone',lease_version=1 WHERE event_id=?
                     """,id);
         }
-        var first=CompletableFuture.supplyAsync(a::claim);
-        var second=b.claim();
+        var first=CompletableFuture.supplyAsync(() -> claim(a));
+        var second=claim(b);
         var batch=first.get(5,TimeUnit.SECONDS);
         assertEquals(8,batch.size());
         assertEquals(8,second.size());
@@ -76,11 +96,11 @@ class OutboxRelayTest {
     @ValueSource(booleans={true,false})
     void lateSuccessOrFailureCannotOverwriteNewOwner(boolean fail) throws Exception {
         String id=insert();
-        var old=a.claim().get(0);
-        assertTrue(b.claim().isEmpty());
+        var old=claim(a).get(0);
+        assertTrue(claim(b).isEmpty());
         doAnswer(call -> {
             expire(id);
-            var replacement=b.claim().get(0);
+            var replacement=claim(b).get(0);
             assertEquals(old.json(),replacement.json());
             assertEquals("SENDING/2/1",state(id));
             b.send(replacement);
@@ -95,26 +115,26 @@ class OutboxRelayTest {
     @Test
     void expiredBatchEntryCannotBeSentOrCountedAndExpiredAckCannotCommit() throws Exception {
         var id=insert();
-        var old=a.claim().get(0);
+        var old=claim(a).get(0);
         expire(id);
         a.send(old);
         verifyNoInteractions(transport);
         assertEquals("SENDING/1/0",state(id));
         doAnswer(call -> { expire(id); return null; }).when(transport).publish(any(),any(),any(),any());
-        b.send(b.claim().get(0));
+        b.send(claim(b).get(0));
         assertEquals("SENDING/2/1",state(id));
     }
 
     @Test
     void crashAfterPublishIsRecoveredWithSameId() throws Exception {
         String id=insert();
-        var event=a.claim().get(0);
+        var event=claim(a).get(0);
         // An Error simulates losing the process before it can record an acknowledgement.
         doThrow(new AssertionError("crash")).doNothing().when(transport).publish(any(),any(),any(),any());
         assertThrows(AssertionError.class,()->a.send(event));
-        assertTrue(b.claim().isEmpty());
+        assertTrue(claim(b).isEmpty());
         expire(id);
-        var retry=b.claim().get(0);
+        var retry=claim(b).get(0);
         assertEquals(event.id(),retry.id());
         assertEquals(event.json(),retry.json());
         b.send(retry);
@@ -130,10 +150,10 @@ class OutboxRelayTest {
         }).when(transport).publish(any(),any(),any(),any());
         for (int i=0;i<10;i++) {
             var relay=i%2==0?a:b;
-            relay.send(relay.claim().get(0));
+            relay.send(claim(relay).get(0));
         }
-        assertTrue(a.claim().isEmpty());
-        assertTrue(b.claim().isEmpty());
+        assertTrue(claim(a).isEmpty());
+        assertTrue(claim(b).isEmpty());
         assertEquals("FAILED/10/10",state(id));
         assertEquals(1,db.queryForObject("""
                 SELECT COUNT(*) FROM outbox_event WHERE event_id=? AND owner IS NULL AND lease_until IS NULL
@@ -142,7 +162,7 @@ class OutboxRelayTest {
         verify(transport,times(10)).publish(any(),any(),any(),any());
         db.update("UPDATE outbox_event SET state='PENDING',next_send_at=UTC_TIMESTAMP(3) WHERE event_id=?",id);
         doNothing().when(transport).publish(any(),any(),any(),any());
-        b.send(b.claim().get(0));
+        b.send(claim(b).get(0));
         assertEquals("SENT/11/11",state(id));
     }
 
@@ -150,7 +170,7 @@ class OutboxRelayTest {
     @ValueSource(strings={"before","success","failure"})
     void lockWaitCrossingDeadlineCannotExtendLeaseOrRecordOutcome(String phase) throws Exception {
         var id=insert();
-        var event=a.claim().get(0);
+        var event=claim(a).get(0);
         boolean before="before".equals(phase);
         var reached=new CountDownLatch(1);
         var resume=new CountDownLatch(1);
@@ -180,11 +200,11 @@ class OutboxRelayTest {
         send.get(5,TimeUnit.SECONDS);
         assertEquals(before?"SENDING/1/0":"SENDING/1/1",state(id));
         verify(transport,times(before?0:1)).publish(any(),any(),any(),any());
-        assertEquals(2,b.claim().get(0).version());
+        assertEquals(2,claim(b).get(0).version());
     }
 
     @Test
-    void shutdownReleasesOnlyUnstartedEventsWhilePublishIsStillRunning() throws Exception {
+    void shutdownLeavesWaitingEventsUnclaimedWhilePublishIsStillRunning() throws Exception {
         for (int i=0;i<8;i++) insert();
         var entered=new CountDownLatch(1);
         var release=new CountDownLatch(1);
@@ -201,12 +221,12 @@ class OutboxRelayTest {
         try {
             long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(6);
             while (db.queryForObject("SELECT COUNT(*) FROM outbox_event WHERE state='PENDING'",Integer.class)!=7) {
-                assertTrue(System.nanoTime()<until,"Unstarted leases were not released");
+                assertTrue(System.nanoTime()<until,"Waiting events should remain PENDING");
                 Thread.sleep(50);
             }
-            var reclaimed=b.claim();
+            var reclaimed=claim(b);
             assertEquals(7,reclaimed.size());
-            assertTrue(reclaimed.stream().allMatch(e->e.attempt()==1 && e.version()==2));
+            assertTrue(reclaimed.stream().allMatch(e->e.attempt()==1 && e.version()==1));
             assertFalse(closing.isDone());
         } finally {
             release.countDown();
@@ -220,12 +240,139 @@ class OutboxRelayTest {
     void failedPublishBacksOffAndStopsAtTen() throws Exception {
         var id=insert();
         doThrow(new IllegalStateException("test failure")).when(transport).publish(any(),any(),any(),any());
-        a.send(a.claim().get(0));
+        a.send(claim(a).get(0));
         assertEquals("PENDING/1/1",state(id));
-        assertTrue(b.claim().isEmpty());
+        assertTrue(claim(b).isEmpty());
         db.update("UPDATE outbox_event SET attempts=9,next_send_at=UTC_TIMESTAMP(3) WHERE event_id=?",id);
-        b.send(b.claim().get(0));
+        b.send(claim(b).get(0));
         assertEquals("FAILED/2/10",state(id));
-        assertTrue(a.claim().isEmpty());
+        assertTrue(claim(a).isEmpty());
+    }
+
+    @Test
+    void busyCreateSlotsLeaveAWorkerForOtherTopics() throws Exception {
+        for (int i=0;i<5;i++) insert("ai-order-create");
+        var sending = new CountDownLatch(3);
+        var resume = new CountDownLatch(1);
+        var priority = new CountDownLatch(1);
+        doAnswer(call -> {
+            sending.countDown();
+            assertTrue(resume.await(10,TimeUnit.SECONDS));
+            return null;
+        }).when(transport).publishWithin(eq("ai-order-create"),any(),any(),any(),any());
+        doAnswer(call -> { priority.countDown(); return null; })
+                .when(transport).publish(eq("relay-priority"),any(),any(),any());
+        try (var relay = relay(4,keys -> java.util.Map.of())) {
+            try {
+                relay.wake();
+                assertTrue(sending.await(5,TimeUnit.SECONDS));
+                assertEquals(2, db.queryForObject("SELECT COUNT(*) FROM outbox_event WHERE state='PENDING'",Integer.class));
+                insert("relay-priority");
+                relay.wake();
+                assertTrue(priority.await(5,TimeUnit.SECONDS));
+            } finally {
+                resume.countDown();
+            }
+        }
+    }
+
+    @Test
+    void claimUsesTopicLeaseAndAuthoritativeDeadlineAcrossRecovery() throws Exception {
+        var old = insert("ai-order-create");
+        var confirmation = insert("ai-campaign-confirm");
+        var now = db.queryForObject("SELECT UTC_TIMESTAMP(3)",LocalDateTime.class);
+        OutboxDeadlines deadlines = keys -> java.util.Map.of(
+                new OutboxDeadlines.Key("ai-order-create","42"),new OutboxDeadlines.Resolution(now.minusSeconds(1),false),
+                new OutboxDeadlines.Key("ai-campaign-confirm","42"),new OutboxDeadlines.Resolution(now.plusSeconds(30),false));
+        try (var first = relay(1,deadlines); var second = relay(1,deadlines)) {
+            var event = claim(first).get(0);
+            assertEquals(confirmation,event.id());
+            assertEquals("FAILED/0/0",state(old));
+            assertEquals("DEADLINE_EXPIRED",db.queryForObject("SELECT last_error FROM outbox_event WHERE event_id=?",String.class,old));
+            long lease = db.queryForObject("SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(3),lease_until) FROM outbox_event WHERE event_id=?",
+                    Long.class,confirmation);
+            assertTrue(lease >= 6 && lease <= 8);
+            expire(confirmation);
+            var replacement = claim(second).get(0);
+            assertEquals(event.id(),replacement.id());
+            first.send(event);
+            verifyNoInteractions(transport);
+            second.send(replacement);
+            verify(transport).publishWithin(eq("ai-campaign-confirm"),any(),any(),any(),eq(Duration.ofSeconds(3)));
+            assertEquals("SENT/2/1",state(confirmation));
+        }
+    }
+
+    @Test
+    void classifiedIndexesSkipOneHundredThousandPurchaseRowsForBothClaims() {
+        db.update("""
+                INSERT INTO outbox_event(event_id,topic,biz_id,payload)
+                WITH RECURSIVE digits(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM digits WHERE n<9)
+                SELECT UUID(),'ai-order-create','42',JSON_OBJECT()
+                  FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d CROSS JOIN digits e
+                """);
+        String priority = insert("relay-priority");
+        var plan = db.queryForObject("""
+                EXPLAIN ANALYZE SELECT event_id,payload FROM outbox_event FORCE INDEX(ix_class_ready)
+                 WHERE dispatch_class='CORE' AND state='PENDING' AND next_send_at<=UTC_TIMESTAMP(3)
+                 ORDER BY next_send_at,event_id LIMIT 1
+                """,String.class);
+        assertTrue(plan.contains("ix_class_ready"),plan);
+        assertTrue(plan.contains("rows=1 loops=1"),plan);
+        assertEquals(priority,a.claim(1,true,false).events().get(0).id());
+        expire(priority);
+        assertEquals(priority,b.claim(1,true,true).events().get(0).id());
+    }
+
+    @Test
+    void invalidKeyAndEnvelopeDoNotBlockTheNextPurchaseOrReachTheDeadlineLookup() throws Exception {
+        String malformedKey = insert("ai-order-create");
+        db.update("UPDATE outbox_event SET biz_id='9223372036854775808',next_send_at=UTC_TIMESTAMP(3)-INTERVAL 3 SECOND WHERE event_id=?",
+                malformedKey);
+        String malformedEnvelope = insert("ai-order-create");
+        db.update("UPDATE outbox_event SET payload=JSON_OBJECT(),next_send_at=UTC_TIMESTAMP(3)-INTERVAL 2 SECOND WHERE event_id=?",
+                malformedEnvelope);
+        String valid = insert("ai-order-create");
+        db.update("UPDATE outbox_event SET next_send_at=UTC_TIMESTAMP(3)-INTERVAL 1 SECOND WHERE event_id=?",valid);
+        var cutoff = db.queryForObject("SELECT UTC_TIMESTAMP(3)+INTERVAL 1 MINUTE",LocalDateTime.class);
+        try (var relay = relay(1,keys -> {
+            assertEquals(java.util.List.of(new OutboxDeadlines.Key("ai-order-create","42")),keys);
+            return java.util.Map.of(keys.get(0),new OutboxDeadlines.Resolution(cutoff,false));
+        })) {
+            var row = claim(relay).get(0);
+            assertEquals(valid,row.id());
+            relay.send(row);
+        } finally {
+            try {
+                assertEquals("INVALID_BUSINESS_ID",db.queryForObject(
+                        "SELECT last_error FROM outbox_event WHERE event_id=?",String.class,malformedKey));
+            } finally {
+                db.update("DELETE FROM outbox_event WHERE event_id=?",malformedKey);
+            }
+        }
+        assertEquals("INVALID_PAYLOAD",db.queryForObject(
+                "SELECT last_error FROM outbox_event WHERE event_id=?",String.class,malformedEnvelope));
+        assertEquals("SENT/1/1",state(valid));
+    }
+
+    @Test
+    void databaseClockCanBeFifteenSecondsBehindTheApplication() throws Exception {
+        String purchase = insert("ai-order-create");
+        long shiftedEpoch = Instant.now().minusSeconds(15).getEpochSecond();
+        var shiftedSource = new DriverManagerDataSource(source.getUrl()+"&sessionVariables=timestamp="+shiftedEpoch,
+                source.getUsername(),source.getPassword());
+        var shiftedDb = new JdbcTemplate(shiftedSource);
+        var shiftedTx = new TransactionTemplate(new DataSourceTransactionManager(shiftedSource));
+        var cutoff = shiftedDb.queryForObject("SELECT UTC_TIMESTAMP(3)+INTERVAL 10 SECOND",LocalDateTime.class);
+        assertTrue(cutoff.toInstant(java.time.ZoneOffset.UTC).isBefore(Instant.now()));
+        shiftedDb.update("UPDATE outbox_event SET next_send_at=UTC_TIMESTAMP(3) WHERE event_id=?",purchase);
+        try (var relay = new OutboxRelay(shiftedDb,shiftedTx,transport,keys -> java.util.Map.of(
+                keys.get(0),new OutboxDeadlines.Resolution(cutoff,false)),new SimpleMeterRegistry(),1,1)) {
+            var event = claim(relay).get(0);
+            assertEquals(purchase,event.id());
+            relay.send(event);
+        }
+        verify(transport).publishWithin(eq("ai-order-create"),any(),any(),any(),eq(Duration.ofSeconds(5)));
+        assertEquals("SENT/1/1",state(purchase));
     }
 }
