@@ -7,12 +7,16 @@ export interface CreationTemplate {
   title: string
   cover: string
   fields: { key: string; label: string; required: boolean; maxLength: number }[]
-  styles: { key: string; label: string; description: string }[]
+  styles: { key: string; label: string; description: string; image?: string }[]
+  category?: string
+  ideas?: Record<string, string>[]
+  recommended?: string[]
   example: { description: string; fields: Record<string, string>; source: string }
   modelIds: string[]
 }
 
 export interface TemplateModel {
+  unitCredits?: number
   modelId: string
   mode: 'DEMO' | 'WAN_TRIAL'
   maxBatchSize: number
@@ -66,7 +70,7 @@ export interface BatchDetail {
   frozenCredits: number
   consumedCredits: number
   releasedCredits: number
-  items: { index: number; taskId: string; style: string; status: string; costCredits: number; assetId?: string; reason?: string }[]
+  items: { index: number; taskId: string; style: string; styleLabel?: string; status: string; costCredits: number; assetId?: string; reason?: string }[]
 }
 
 export type BatchSummary = Omit<BatchDetail, 'items'>

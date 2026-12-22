@@ -97,24 +97,76 @@ export const useCreationStore = defineStore('creation', () => {
   let pollEpoch = 0
   let visibilityBound = false
 
-  const currentApp = computed(() => {
-    return (
-      catalogStore.applications.find((a) => a.appId === selectedAppId.value) ??
-      catalogStore.applications[0] ?? {
-        appId: '101',
-        title: '灵感插画',
-        description: '从一句描述开始创作插画',
-        cover: null,
-        modelIds: ['301'],
-        coverUrl: '/samples/illustration-sample.jpg',
-        examplePrompt:
-          '山间的晨光穿过薄雾，近处有一座红色小屋，远处有松林与淡青色山脊，水彩插画质感。',
-        placeholderPrompt:
-          '描述画面主体、环境光线与插画质感，例如：山间的晨光穿过薄雾，近处有一座红色小屋。',
-        guidanceHint: '建议包含主体、环境与画风三个要素。'
-      }
-    )
-  })
+  const currentApp = computed(() =>
+    catalogStore.tools.find(app => app.appId === selectedAppId.value) ?? catalogStore.tools[0]
+  )
+
+  type Draft = { prompt: string; referenceId?: string }
+  const drafts = new Map<string, Draft>()
+  const promptHistory = ref<string[]>([])
+  const draftKey = 'lingcanvas.workbench.v1'
+  let owner: string | undefined
+  let restoring = false
+  const storageError = ref(false)
+
+  function saveDraft() {
+    if (restoring || owner === undefined) return
+    if (promptDraft.value) drafts.set(selectedAppId.value, { prompt: promptDraft.value, referenceId: referenceId.value })
+    else drafts.delete(selectedAppId.value)
+    try {
+      if (!drafts.size && !promptHistory.value.length) sessionStorage.removeItem(draftKey)
+      else sessionStorage.setItem(draftKey, JSON.stringify({
+        owner, app: selectedAppId.value, drafts: [...drafts], history: promptHistory.value
+      }))
+      storageError.value = false
+    } catch { storageError.value = true }
+  }
+
+  function bindDraft(user: string) {
+    if (owner === undefined) {
+      restoring = true
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(draftKey) || 'null')
+        if (saved?.owner === user && Array.isArray(saved.drafts)) {
+          for (const [id, value] of saved.drafts) {
+            if (typeof id === 'string' && typeof value?.prompt === 'string') drafts.set(id, value)
+          }
+          if (Array.isArray(saved.history)) promptHistory.value = saved.history.filter((v: unknown) => typeof v === 'string').slice(0, 6)
+          if (drafts.has(saved.app)) {
+            selectedAppId.value = saved.app
+            promptDraft.value = drafts.get(saved.app)!.prompt
+            referenceId.value = drafts.get(saved.app)!.referenceId
+          }
+        }
+      } catch { /* Unavailable storage must not block editing. */ }
+      restoring = false
+    } else if (owner && owner !== user) clearDrafts()
+    owner = user
+    saveDraft()
+  }
+
+  function clearDrafts() {
+    drafts.clear()
+    promptHistory.value = []
+    promptDraft.value = ''
+    referenceId.value = undefined
+    saveDraft()
+  }
+
+  function draftFor(id: string) {
+    return id === selectedAppId.value ? promptDraft.value : drafts.get(id)?.prompt ?? ''
+  }
+
+  watch(selectedAppId, id => {
+    if (restoring) return
+    restoring = true
+    promptDraft.value = drafts.get(id)?.prompt ?? ''
+    referenceId.value = drafts.get(id)?.referenceId
+    activeTaskId.value = null
+    restoring = false
+    saveDraft()
+  }, { flush: 'sync' })
+  watch([promptDraft, referenceId, promptHistory], saveDraft, { flush: 'sync' })
 
   const availableModels = computed<ModelQuoteViewModel[]>(() => {
     const appModelIds =
@@ -357,6 +409,7 @@ export const useCreationStore = defineStore('creation', () => {
       if (pendingSubmission.value?.idempotencyKey === snapshot.idempotencyKey) {
         pendingSubmission.value = null
       }
+      promptHistory.value = [snapshot.prompt, ...promptHistory.value.filter(p => p !== snapshot.prompt)].slice(0, 6)
       tasksRequestSeq += 1
 
       const optimistic: ApiTaskView = {
@@ -543,14 +596,14 @@ export const useCreationStore = defineStore('creation', () => {
     activeTaskDetail.value = null
     bgCompletedTaskId.value = null
     if (clearDraft) {
-      referenceId.value = undefined
-      promptDraft.value = ''
+      clearDrafts()
       selectedModelId.value = '301'
     }
   }
 
   return {
     communityDraft,
+    bindDraft, draftFor, promptHistory, storageError,
     selectedAppId,
     selectedModelId,
     referenceId,

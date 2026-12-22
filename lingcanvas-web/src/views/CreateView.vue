@@ -15,6 +15,7 @@ import {
   PhXCircle
 } from '@phosphor-icons/vue'
 import { references, referenceImage, referenceApp } from '@/inspiration'
+import TaskProgress from '@/components/TaskProgress.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import PrivateImage from '@/components/PrivateImage.vue'
 import RoutingPolicyField from '@/components/RoutingPolicyField.vue'
@@ -96,9 +97,27 @@ watch([() => authStore.session, () => creationStore.selectedModelId], () => {
 watch(chosenPolicy, () => { currentRequestKey.value = createIdempotencyKey('TASK') })
 onScopeDispose(() => capabilityRequest?.abort())
 
+function changeTool(event: Event) {
+  creationStore.selectedAppId = (event.target as HTMLSelectElement).value
+  void router.replace({ query: { ...route.query, app: creationStore.selectedAppId, task: undefined } })
+}
+
+const historyOpen = ref(false)
+const replacement = ref<string | null>(null)
+watch(() => authStore.session, () => { replacement.value = null; historyOpen.value = false })
+function requestReplacement(prompt: string) {
+  if (creationStore.promptDraft.trim() && creationStore.promptDraft !== prompt) replacement.value = prompt
+  else usePrevious(prompt)
+}
+function usePrevious(prompt: string) {
+  replacement.value = null
+  creationStore.promptDraft = prompt
+  creationStore.referenceId = undefined
+  historyOpen.value = false
+}
 function syncRouteParams(): void {
   const qApp = route.query.app as string | undefined
-  if (qApp && catalogStore.applications.some((a) => a.appId === qApp)) {
+  if (qApp && catalogStore.tools.some((a) => a.appId === qApp)) {
     creationStore.selectedAppId = qApp
   }
   const qTask = route.query.task
@@ -582,6 +601,9 @@ function statusMeta(status: ApiTaskView['status']): {
 
 <template>
   <main class="page-container workbench-page">
+    <ConfirmModal :open="replacement !== null" :title="replacement ? '替换当前描述？' : '清空当前描述？'"
+      message="当前草稿将被覆盖，已提交的任务不受影响。" :confirm-label="replacement ? '替换' : '清空'"
+      @cancel="replacement = null" @confirm="usePrevious(replacement ?? '')" />
     <!-- Background task completed bar without replacing user's current preview -->
     <div v-if="creationStore.bgCompletedTaskId" class="bg-complete-bar notice-banner success">
       <div class="bg-complete-left">
@@ -672,15 +694,15 @@ function statusMeta(status: ApiTaskView['status']): {
           </div>
         </div>
 
+        <nav class="mode-picker" aria-label="创作模式">
+          <strong>单图创作</strong><RouterLink to="/templates">多风格批量创作</RouterLink>
+        </nav>
         <div class="editor-top">
           <div class="field-group">
             <label for="app-select" class="field-label">创作工具</label>
-            <select id="app-select" v-model="creationStore.selectedAppId" class="field-select">
-              <option v-for="app in catalogStore.applications" :key="app.appId" :value="app.appId">
+            <select id="app-select" :value="creationStore.selectedAppId" @change="changeTool" class="field-select">
+              <option v-for="app in catalogStore.tools" :key="app.appId" :value="app.appId">
                 {{ app.title }}
-              </option>
-              <option v-if="catalogStore.applications.length === 0" value="101">
-                灵感插画
               </option>
             </select>
           </div>
@@ -707,21 +729,31 @@ function statusMeta(status: ApiTaskView['status']): {
               <span>插入示例</span>
             </button>
           </div>
+          <div v-if="creationStore.promptHistory.length" class="history">
+            <button type="button" class="text-action-btn" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">最近使用的描述</button>
+            <template v-if="historyOpen">
+              <button v-for="prompt in creationStore.promptHistory" :key="prompt" type="button" @click="requestReplacement(prompt)">{{ prompt }}</button>
+              <button type="button" @click="creationStore.promptHistory = []; historyOpen = false">清除历史</button>
+            </template>
+          </div>
           <textarea
             id="prompt-textarea"
             v-model="creationStore.promptDraft"
-            rows="6"
+            rows="5"
             class="field-textarea prompt-textarea"
             :placeholder="creationStore.currentApp.placeholderPrompt"
           />
           <div class="prompt-foot">
             <RouterLink class="browse-inspiration" to="/explore?tab=inspiration">从图库选择画面描述</RouterLink>
+            <button v-if="creationStore.promptDraft" type="button" class="text-action-btn" @click="requestReplacement('')">清空</button>
             <span class="char-count tabular-nums" :class="{ over: isPromptOverLimit }">
               {{ promptLength }} / {{ specSummaryQuote.maxPromptLength }}
             </span>
           </div>
         </div>
 
+        <small v-if="creationStore.storageError" role="status">浏览器无法保存草稿，刷新前请备份描述。</small>
+        <small v-else-if="catalogStore.appsError" role="status">当前可编辑草稿，服务恢复后可获取报价。</small>
         <!-- Read-only model & fixed output specs -->
         <div class="spec-summary">
           <div class="spec-row">
@@ -876,6 +908,7 @@ function statusMeta(status: ApiTaskView['status']): {
           </div>
         </div>
 
+        <TaskProgress v-if="activeTask" :task="activeTask" />
         <div class="stage-frame">
           <!-- Idle: clearly labeled Example artwork -->
           <div v-if="!activeTask" class="stage-square" :class="{ 'with-reference': reference }">
@@ -1025,7 +1058,7 @@ function statusMeta(status: ApiTaskView['status']): {
           </template>
           <template v-else>
             <div class="preview-footer-info">
-              <span>在左侧写下画面描述并点击生成，结果将展示在此区域。</span>
+              <span>写下画面描述并确认生成后，可在这里查看进度和作品。</span>
             </div>
           </template>
         </div>
@@ -1204,7 +1237,7 @@ function statusMeta(status: ApiTaskView['status']): {
 }
 
 .prompt-textarea {
-  min-height: 156px;
+  min-height: 135px;
 }
 
 .prompt-foot {
@@ -1615,5 +1648,20 @@ function statusMeta(status: ApiTaskView['status']): {
   .preview-footer-actions .btn {
     flex: 1;
   }
+}
+.mode-picker { display:grid; grid-template-columns:1fr 1.25fr; padding:4px; background:#f0eff8; border-radius:12px; text-align:center; font-size:14px; }
+.mode-picker>* { padding:9px 0; }
+.mode-picker strong { color:var(--brand-primary); background:white; border-radius:9px; box-shadow:0 1px 4px #21184713; }
+.mode-picker a:hover { color:var(--brand-primary); }
+.history { display:grid; gap:6px; min-width:0; }
+.history button:not(.text-action-btn) { font:inherit; font-size:13px; border:0; color:var(--text-secondary); background:var(--bg-canvas); border-radius:8px; padding:8px; text-align:left; overflow-wrap:anywhere; }
+.spec-meta { flex-wrap:wrap; }
+.spec-meta span { white-space:nowrap; }
+.editor-column { gap:15px; }
+
+@media(max-width:390px) {
+  .spec-meta { gap:4px; font-size:12px; }
+  .spec-meta span[aria-hidden] { display:none; }
+  .prompt-foot { gap:4px; flex-wrap:wrap; }
 }
 </style>

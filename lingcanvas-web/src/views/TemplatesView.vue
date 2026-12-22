@@ -4,8 +4,8 @@ import TemplateGallery from '@/components/TemplateGallery.vue'
 
 <template>
   <main class="page-container">
-    <h1 class="page-title">创作模板</h1>
-    <p class="page-subtitle">填写一组描述，选择需要的风格，再查看每张图片和整批的报价。</p>
+    <h1 class="page-title">多风格创作</h1>
+    <p class="page-subtitle">选一个主题，比较不同画风。每种风格生成一张，按成功张数结算。</p>
     <TemplateGallery />
   </main>
 </template>

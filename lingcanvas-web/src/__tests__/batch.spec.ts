@@ -9,6 +9,8 @@ import BatchDetailView from '@/views/BatchDetailView.vue'
 import LibraryView from '@/views/LibraryView.vue'
 import RecipeEditor from '@/components/RecipeEditor.vue'
 import TemplateWorkbench from '@/views/TemplateWorkbench.vue'
+import TemplateGallery from '@/components/TemplateGallery.vue'
+import { centeredCrop } from '@/utils/crop'
 
 const template = {
   templateId: '1001',
@@ -65,7 +67,74 @@ async function workbench(user?: string) {
 
 afterEach(() => {
   sessionStorage.clear()
+  localStorage.clear()
   vi.restoreAllMocks()
+})
+
+it('finds an otherwise hidden style and shows its name first in the gallery', async () => {
+  const extra = [{ key: 'one', label: '复古' }, { key: 'two', label: '青花瓷' }]
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => response({
+    items: [template, { ...template, templateId: '1007', title: '国风艺术', styles: [...template.styles, ...extra] }]
+  }))
+  const wrapper = mount(TemplateGallery, { global: { stubs: { RouterLink: { template: '<div><slot /></div>' } } } })
+  await flushPromises()
+  expect(wrapper.get('.footnote').text()).toContain('2 个模板 · 6 种风格')
+  await wrapper.get('input').setValue('青花瓷')
+  expect(wrapper.findAll('.template-card')).toHaveLength(1)
+  expect(wrapper.get('h3').text()).toContain('国风艺术')
+  expect(wrapper.get('.template-copy p').text()).toMatch(/^青花瓷/)
+  wrapper.unmount()
+})
+
+it('limits recommendations to the model, estimates credits and restores a local favorite', async () => {
+  const styles = [...template.styles, { key: 'studio', label: '棚拍' }].map(s => ({ ...s, image: '/' + s.key }))
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).includes('/models?')
+    ? response({ items: [{ ...demo, maxBatchSize: 2, unitCredits: 15 }] })
+    : response({ items: [{ ...template, styles, recommended: ['warm', 'daylight', 'studio'] }], demoUnitCredits: 10 }))
+  const { wrapper } = await workbench('demo')
+  const click = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!.trigger('click')
+  await click('推荐组合')
+  expect(wrapper.get('.estimate strong').text()).toBe('30 点')
+  expect(wrapper.findAll('figcaption').map(c => c.text())).toEqual(['暖调木桌', '自然侧光'])
+  expect(wrapper.get('[value="studio"]').attributes('disabled')).toBeDefined()
+  await click('收藏风格组合到本机')
+  await click('清空')
+  expect(wrapper.find('.estimate').exists()).toBe(false)
+  await click('暖调木桌 + 自然侧光')
+  expect(wrapper.get('.selection-limit').text()).toContain('2 / 2')
+  wrapper.unmount()
+})
+
+it('restores a named template after reload, confirms replacement and isolates accounts', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async url => String(url).includes('/models?')
+    ? response({ items: [demo] }) : response({ items: [template] }))
+  const first = await workbench('owner')
+  await first.wrapper.get('textarea').setValue('春日香水')
+  await first.wrapper.get('[value="warm"]').setValue(true)
+  await first.wrapper.get('.presets [aria-expanded]').trigger('click')
+  await first.wrapper.get('.editor input').setValue('我的样片')
+  await first.wrapper.get('.editor button').trigger('click')
+  first.wrapper.unmount()
+  const { wrapper, auth } = await workbench('owner')
+  await wrapper.get('textarea').setValue('其他草稿')
+  await wrapper.get('.preset button').trigger('click')
+  expect(wrapper.get('textarea').element.value).toBe('其他草稿')
+  await wrapper.get('.confirm-foot .btn-primary').trigger('click')
+  expect(wrapper.get('textarea').element.value).toBe('春日香水')
+  expect(wrapper.get<HTMLInputElement>('[value="warm"]').element.checked).toBe(true)
+  auth.session = session('other')
+  await flushPromises()
+  expect(wrapper.find('.preset').exists()).toBe(false)
+  expect(wrapper.get('textarea').element.value).toBe('')
+  wrapper.unmount()
+})
+
+it('centers five export ratios without stretching the source', () => {
+  expect(centeredCrop(768, 768, '16:9')).toEqual({ left: 0, top: 168, w: 768, h: 432 })
+  expect(centeredCrop(768, 768, '9:16')).toEqual({ left: 168, top: 0, w: 432, h: 768 })
+  expect(centeredCrop(768, 768, '4:3')).toEqual({ left: 0, top: 96, w: 768, h: 576 })
+  expect(centeredCrop(768, 768, '3:4')).toEqual({ left: 96, top: 0, w: 576, h: 768 })
+  expect(centeredCrop(900, 768, '1:1')).toEqual({ left: 66, top: 0, w: 768, h: 768 })
 })
 
 async function deliveryPage(path: string) {
@@ -111,7 +180,7 @@ it('allows two selected images and abandons an authenticated ZIP when the owner 
   const page = await deliveryPage('/batches/6801')
   const wrapper = mount(BatchDetailView, { global: page.global })
   await flushPromises()
-  const compare = wrapper.findAll('button[aria-pressed]')
+  const compare = wrapper.findAll('.batch-items button[aria-pressed]')
   await compare[0].trigger('click')
   await compare[1].trigger('click')
   expect(compare[2].attributes('disabled')).toBeDefined()

@@ -2,7 +2,7 @@ import { requestBlob, requestJson } from './http'
 import type { BatchAccepted, BatchDetail, BatchPreview, BatchPreviewInput, BatchSubmission, BatchSummary, CreationPage, CreationTemplate, TemplateModel } from '@/types/templates'
 
 export function listTemplates(signal: AbortSignal) {
-  return requestJson<{ items: CreationTemplate[] }>('/api/templates', { signal })
+  return requestJson<{ items: CreationTemplate[]; demoUnitCredits?: number | null; demoBatchLimit?: number }>('/api/templates', { signal })
 }
 
 export function listTemplateModels(templateId: string, version: number, signal: AbortSignal) {
