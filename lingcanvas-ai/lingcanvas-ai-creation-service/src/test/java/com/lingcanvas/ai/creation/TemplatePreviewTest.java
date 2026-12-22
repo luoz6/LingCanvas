@@ -35,11 +35,34 @@ class TemplatePreviewTest {
     @Test
     void catalogContainsOnlyThePublicModelAndFiltersByApplication() {
         var templates = catalog.list(null);
-        assertEquals(List.of("1001", "1002"), templates.stream().map(TemplateCatalog.Template::templateId).toList());
+        assertEquals(List.of("1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008"), templates.stream().map(TemplateCatalog.Template::templateId).toList());
         assertTrue(templates.stream().allMatch(template -> template.modelIds().equals(List.of("301"))));
         assertEquals("1001", catalog.list("102").get(0).templateId());
         assertTrue(catalog.list("999").isEmpty());
-        assertThrows(ApiException.class, () -> previews.models(OWNER, "1001", 2));
+        assertThrows(ApiException.class, () -> previews.models(OWNER, "1001", 999));
+    }
+
+    @Test
+    void eachStyleHasAReferenceAndRendersAnIndependentQuote() {
+        var keys = new java.util.HashSet<String>();
+        for (var template : catalog.list(null)) {
+            assertEquals(8, template.styles().size());
+            var fields = new java.util.HashMap<>(template.example().fields());
+            fields.put("avoid", "水印");
+            var model = previews.models(OWNER, template.templateId(), template.version()).get(0);
+            assertEquals(6, model.maxBatchSize());
+            for (var style : template.styles()) {
+                assertTrue(keys.add(style.key()));
+                assertEquals("/samples/styles/" + style.key() + ".webp", style.image());
+                var quote = previews.preview(OWNER, new TemplateController.PreviewInput(
+                        template.templateId(), template.version(), "301", fields, List.of(style.key()), null));
+                assertEquals(model.unitCredits(), quote.totalCredits());
+                assertTrue(quote.items().get(0).prompt().contains("避免出现：水印"));
+                assertTrue(quote.items().get(0).prompt().contains(style.description()));
+            }
+            assertTrue(template.styles().stream().map(TemplateCatalog.Style::key).toList().containsAll(template.recommended()));
+        }
+        assertEquals(64, keys.size());
     }
 
     @Test
@@ -47,17 +70,17 @@ class TemplatePreviewTest {
         tx.executeWithoutResult(transaction -> {
             transaction.setRollbackOnly();
             db.update("UPDATE wan_trial SET accepted=0,estimated_fen=0 WHERE provider_id=402");
-            assertEquals(List.of("301"), previews.models(OWNER + 1, "1001", 1).stream()
+            assertEquals(List.of("301"), previews.models(OWNER + 1, "1001", 2).stream()
                     .map(TemplatePreviews.Model::modelId).toList());
-            assertEquals(2, previews.models(OWNER, "1001", 1).get(1).maxBatchSize());
+            assertEquals(2, previews.models(OWNER, "1001", 2).get(1).maxBatchSize());
             assertEquals("MODEL_UNAVAILABLE", assertThrows(ResponseStatusException.class, () ->
                     previews.preview(OWNER + 1, input("302", Map.of("subject", "杯"), List.of("warm"), null))).getReason());
             db.update("UPDATE wan_trial SET estimated_fen=14 WHERE provider_id=402");
-            assertEquals(1, previews.models(OWNER, "1001", 1).get(1).maxBatchSize());
+            assertEquals(1, previews.models(OWNER, "1001", 2).get(1).maxBatchSize());
             assertEquals("TRIAL_LIMIT", assertThrows(ResponseStatusException.class, () ->
                     previews.preview(OWNER, input("302", Map.of("subject", "杯"), STYLES.subList(0, 2), null))).getReason());
             db.update("UPDATE ai_provider SET status='DISABLED' WHERE provider_id=402");
-            assertEquals(1, previews.models(OWNER, "1001", 1).size());
+            assertEquals(1, previews.models(OWNER, "1001", 2).size());
         });
     }
 
@@ -107,6 +130,6 @@ class TemplatePreviewTest {
 
     private static TemplateController.PreviewInput input(String model, Map<String, String> fields,
                                                            List<String> styles, String source) {
-        return new TemplateController.PreviewInput("1001", 1L, model, fields, styles, source);
+        return new TemplateController.PreviewInput("1001", 2L, model, fields, styles, source);
     }
 }

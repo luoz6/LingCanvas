@@ -1,6 +1,8 @@
 package com.lingcanvas.ai.creation;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import com.lingcanvas.ai.catalog.CatalogCache;
 import com.lingcanvas.ai.creation.CreationTaskController.StrictText;
 import com.lingcanvas.ai.creation.api.CreationApi;
 import com.lingcanvas.ai.trade.Trade;
@@ -18,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 @CreationApi
 class TemplateController {
     record Items<T>(List<T> items) {}
+    record Catalog(List<TemplateCatalog.Template> items, Long demoUnitCredits, int demoBatchLimit) {}
     record PreviewInput(@JsonDeserialize(using = StrictText.class) String templateId, Long templateVersion,
                         @JsonDeserialize(using = StrictText.class) String modelId,
                         @JsonDeserialize(contentUsing = StrictText.class) Map<String, String> fields,
@@ -33,15 +36,25 @@ class TemplateController {
 
     private final TemplateCatalog catalog;
     private final TemplatePreviews previews;
+    private final CreationQuotes quotes;
 
-    TemplateController(TemplateCatalog catalog, TemplatePreviews previews) {
+    private final CatalogCache cache;
+
+    TemplateController(TemplateCatalog catalog, TemplatePreviews previews, CreationQuotes quotes, CatalogCache cache) {
+        this.cache = cache;
         this.catalog = catalog;
         this.previews = previews;
+        this.quotes = quotes;
     }
 
     @GetMapping("/api/templates")
-    Items<TemplateCatalog.Template> list(@RequestParam(name = "appId", required = false) String appId) {
-        return new Items<>(catalog.list(appId));
+    Catalog list(@RequestParam(name = "appId", required = false) String appId) {
+        Long demoPrice = quotes.find(0, "301", false).map(CreationQuotes.Quote::costCredits).orElse(null);
+        if (appId != null) Trade.id(appId);
+        List<TemplateCatalog.Template> items = cache.list(CatalogCache.Kind.TEMPLATES,
+                new TypeReference<>() {}, () -> catalog.list(null));
+        if (appId != null) items = items.stream().filter(t -> t.appId().equals(appId)).toList();
+        return new Catalog(items, demoPrice, CreationQuotes.DEMO_BATCH_LIMIT);
     }
 
     @GetMapping("/api/templates/{templateId}/models")

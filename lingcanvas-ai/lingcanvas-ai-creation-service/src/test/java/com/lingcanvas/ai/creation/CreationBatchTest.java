@@ -114,18 +114,18 @@ class CreationBatchTest {
         var activePreviews=new TemplatePreviews(new TemplateCatalog(db,json),activeQuotes,db,json);
         var activeAdmission=new CreationAdmission(db,tx,events,credits,wan,json,64,3,5,true,false,scope);
         var activeBatches=new CreationBatches(db,activeAdmission,activePreviews);
-        var model=activePreviews.models(USER,"1001",1).get(0);
+        var model=activePreviews.models(USER,"1001",2).get(0);
         var fields=Map.of("subject","白瓷杯");
         var styles=List.of("warm","daylight");
         var version=model.capabilityVersion();
-        var requested=new TemplateController.PreviewInput("1001",1L,"301",fields,styles,null,"ECONOMY",version);
+        var requested=new TemplateController.PreviewInput("1001",2L,"301",fields,styles,null,"ECONOMY",version);
         var estimate=activePreviews.preview(USER,requested);
-        var mismatch=new BatchController.Input("1001",1L,"301",fields,styles,null,estimate.pricingVersion(),
+        var mismatch=new BatchController.Input("1001",2L,"301",fields,styles,null,estimate.pricingVersion(),
                 estimate.previewHash(),"FAST",version);
         assertEquals("PREVIEW_CHANGED",assertThrows(ApiException.class,
                 () -> activeBatches.submit(USER,"safe-batch-route",mismatch)).code());
         balance(100,0,0);
-        var confirmed=new BatchController.Input("1001",1L,"301",fields,styles,null,estimate.pricingVersion(),
+        var confirmed=new BatchController.Input("1001",2L,"301",fields,styles,null,estimate.pricingVersion(),
                 estimate.previewHash(),"ECONOMY",version);
         var accepted=activeBatches.submit(USER,"safe-batch-route",confirmed);
         assertEquals(2,count("SELECT COUNT(*) FROM creation_task WHERE user_id=? AND routing_policy='ECONOMY' AND capability_version=?",USER,version));
@@ -652,9 +652,9 @@ class CreationBatchTest {
 
     private BatchController.Input preview(String model, String... styles) {
         var fields = Map.of("subject", "白瓷杯");
-        var input = new TemplateController.PreviewInput("1001", 1L, model, fields, List.of(styles), null);
+        var input = new TemplateController.PreviewInput("1001", 2L, model, fields, List.of(styles), null);
         var quote = previews.preview(USER, input);
-        return new BatchController.Input("1001", 1L, model, fields, List.of(styles), null,
+        return new BatchController.Input("1001", 2L, model, fields, List.of(styles), null,
                 quote.pricingVersion(), quote.previewHash());
     }
 

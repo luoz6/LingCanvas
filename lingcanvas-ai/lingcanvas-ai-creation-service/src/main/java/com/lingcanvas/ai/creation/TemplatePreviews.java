@@ -25,7 +25,7 @@ import static org.springframework.http.HttpStatus.NOT_FOUND;
 @Service
 class TemplatePreviews {
     record Model(String modelId,String mode,int maxBatchSize,int maxPromptLength,
-                 List<RoutingPolicy> strategies,String capabilityVersion) {}
+                 List<RoutingPolicy> strategies,String capabilityVersion,long unitCredits) {}
     record Item(int index, String style, String prompt) {}
     record Preview(long templateVersion, long pricingVersion, long unitCredits, long totalCredits,
                    int width, int height, List<Item> items, String previewHash) {}
@@ -62,7 +62,7 @@ class TemplatePreviews {
             var cap=access.get().capabilities();
             int limit=Math.min(cap.maxBatchSize(),template.styles().size());
             if (limit>0) result.add(new Model(model,"LIVE".equals(cap.mode()) ? "WAN_TRIAL" : "DEMO",
-                    limit,cap.maxPromptLength(),cap.strategies(),cap.capabilityVersion()));
+                    limit,cap.maxPromptLength(),cap.strategies(),cap.capabilityVersion(),access.get().quote().costCredits()));
         }
         return result;
     }
@@ -142,6 +142,7 @@ class TemplatePreviews {
         String prefix = switch (definition.renderer()) {
             case "product_scene" -> "商品展示场景";
             case "illustration" -> "主题插画";
+            case "themed" -> definition.template().title();
             default -> throw new IllegalStateException("Unsupported template renderer");
         };
         var description = new ArrayList<String>();

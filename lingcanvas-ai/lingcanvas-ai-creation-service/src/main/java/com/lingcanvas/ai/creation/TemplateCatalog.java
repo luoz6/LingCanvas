@@ -16,11 +16,13 @@ import static org.springframework.http.HttpStatus.NOT_FOUND;
 @Component
 class TemplateCatalog {
     record Field(String key, String label, boolean required, int maxLength) {}
-    record Style(String key, String label, String description) {}
+    record Style(String key, String label, String description, String image) {}
     record Example(String description, Map<String, String> fields, String source) {}
-    record Schema(List<Field> fields, Example example) {}
+    record Schema(List<Field> fields, Example example, String category, List<Map<String,String>> ideas,
+                  List<String> recommended) {}
     record Template(String templateId, long version, String appId, String title, String cover,
-                    List<Field> fields, List<Style> styles, Example example, List<String> modelIds) {}
+                    List<Field> fields, List<Style> styles, Example example, List<String> modelIds,
+                    String category, List<Map<String,String>> ideas, List<String> recommended) {}
     record Definition(Template template, String renderer) {}
 
     private final JdbcTemplate db;
@@ -36,7 +38,7 @@ class TemplateCatalog {
             var t = definition.template();
             var demoModels = t.modelIds().stream().filter("301"::equals).toList();
             return new Template(t.templateId(), t.version(), t.appId(), t.title(), t.cover(), t.fields(),
-                    t.styles(), t.example(), demoModels);
+                    t.styles(), t.example(), demoModels, t.category(), t.ideas(), t.recommended());
         }).toList();
     }
 
@@ -68,7 +70,8 @@ class TemplateCatalog {
                 List<String> models = json.readValue(r.getString("model_ids"), new TypeReference<>() {});
                 return new Definition(new Template(r.getString("template_id"), r.getLong("version"),
                         r.getString("app_id"), r.getString("title"), r.getString("cover"), schema.fields(),
-                        styles, schema.example(), models), r.getString("renderer_key"));
+                        styles, schema.example(), models, schema.category(), schema.ideas(), schema.recommended()),
+                        r.getString("renderer_key"));
             } catch (JsonProcessingException invalid) {
                 throw new IllegalStateException("Invalid stored template definition", invalid);
             }

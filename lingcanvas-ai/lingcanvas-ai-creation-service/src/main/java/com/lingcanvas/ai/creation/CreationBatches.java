@@ -25,7 +25,8 @@ class CreationBatches {
     record Assignment(int index, String taskId) {}
     record Accepted(String requestId, String batchId, long totalCredits, List<Assignment> items) {}
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    record Item(int index, String taskId, String style, String status, long costCredits, String assetId, TaskFailure reason) {}
+    record Item(int index, String taskId, String style, String status, long costCredits, String assetId,
+                TaskFailure reason, String styleLabel) {}
     record Detail(String batchId, Instant createdAt, String status, int total, int succeeded, int failed,
                   int cancelled, int pending, long totalCredits, long frozenCredits, long consumedCredits,
                   long releasedCredits, List<Item> items) {}
@@ -128,9 +129,13 @@ class CreationBatches {
     Detail detail(long user, String batchId) {
         return db.query("""
                 SELECT b.created_at,b.total_credits,i.item_index,i.task_id,i.style_key,t.status,t.cost_credits,
-                       t.failure_code,a.asset_id
+                       t.failure_code,a.asset_id,s.label AS style_label
                   FROM creation_batch b JOIN creation_batch_item i ON i.batch_id=b.batch_id
                   JOIN creation_task t ON t.task_id=i.task_id AND t.user_id=b.user_id
+                  LEFT JOIN creation_template v ON v.template_id=b.template_id AND v.version=b.template_version
+                  LEFT JOIN JSON_TABLE(v.styles_json, '$[*]' COLUMNS (
+                      style_key VARCHAR(48) PATH '$.key', label VARCHAR(80) PATH '$.label'
+                  )) s ON s.style_key=i.style_key
                   LEFT JOIN asset a ON a.task_id=i.task_id AND a.owner_id=b.user_id AND a.image_index=0
                  WHERE b.user_id=? AND b.batch_id=? ORDER BY i.item_index
                 """, result -> {
@@ -154,7 +159,7 @@ class CreationBatches {
                 }
                 items.add(new Item(result.getInt("item_index"), result.getString("task_id"),
                         result.getString("style_key"), status, cost, result.getString("asset_id"),
-                        TaskFailure.forTask(status, result.getString("failure_code"))));
+                        TaskFailure.forTask(status, result.getString("failure_code")), result.getString("style_label")));
             } while (result.next());
             int total = items.size();
             int pending = total - succeeded - failed - cancelled;
