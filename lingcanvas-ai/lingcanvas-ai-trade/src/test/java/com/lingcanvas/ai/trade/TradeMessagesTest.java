@@ -5,7 +5,9 @@ import com.lingcanvas.ai.outbox.LocalEvents;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.apache.rocketmq.client.apis.consumer.ConsumeResult;
 import org.apache.rocketmq.client.apis.consumer.MessageListener;
 import org.apache.rocketmq.client.apis.message.MessageView;
@@ -30,9 +32,13 @@ class TradeMessagesTest {
 
     @BeforeEach
     void setup() throws Exception {
+        configure(Runnable::run);
+    }
+
+    private void configure(Consumer<Runnable> budget) throws Exception {
         var broker = mock(RocketTransport.class);
         var messages = new TradeMessages(broker, events, new ObjectMapper());
-        messages.listen("group", Trade.PAID, Trade.Paid.class, (p, trace) -> calls.incrementAndGet());
+        messages.listen("group", Trade.PAID, Trade.Paid.class, budget, (p, trace) -> calls.incrementAndGet());
         var capture = ArgumentCaptor.forClass(MessageListener.class);
         verify(broker).subscribe(eq("group"), anyMap(), capture.capture());
         listener = capture.getValue();
@@ -79,5 +85,13 @@ class TradeMessagesTest {
         doThrow(new CannotAcquireLockException("deadlock")).when(events).consumeOnce(anyString(), anyString(), any());
         assertEquals(ConsumeResult.FAILURE, receive(VALID));
         verify(events, times(3)).consumeOnce(anyString(), anyString(), any());
+    }
+
+    @Test
+    void exhaustedBudgetRequestsBrokerRetryBeforeCreatingDeduplicationRecord() throws Exception {
+        configure(work -> { throw new RejectedExecutionException("budget exhausted"); });
+        assertEquals(ConsumeResult.FAILURE,receive(VALID));
+        verifyNoInteractions(events);
+        assertEquals(0,calls.get());
     }
 }

@@ -10,6 +10,7 @@ public final class Trade {
     public static final String USER = "X-AI-User";
     public static final String INTERNAL = "X-AI-Internal";
     public static final String CREATE = "ai-order-create";
+    public static final String CAMPAIGN_CONFIRM = "ai-campaign-confirm";
     public static final String TERMINATE = "ai-order-terminate";
     public static final String EXPIRE = "ai-order-expire";
     public static final String CLOSE_REQUEST = "ai-payment-close-requested";
@@ -28,6 +29,15 @@ public final class Trade {
     public static long id(String value) {
         if (value == null || !value.matches("[1-9][0-9]{0,18}")) throw new IllegalArgumentException("Invalid ID");
         return Long.parseLong(value);
+    }
+
+    public record CampaignConfirm(String purchaseNo,String reservationId,String campaignId,String epoch) {
+        public CampaignConfirm {
+            id(purchaseNo);
+            id(reservationId);
+            id(campaignId);
+            id(epoch);
+        }
     }
 
     public record Snapshot(String packageId, long packageVersion, long amountFen, long credits,

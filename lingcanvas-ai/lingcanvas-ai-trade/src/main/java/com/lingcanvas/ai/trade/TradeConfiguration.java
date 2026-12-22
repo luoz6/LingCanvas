@@ -22,6 +22,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
@@ -76,7 +77,11 @@ public class TradeConfiguration {
     static class Errors {
         @ExceptionHandler(ResponseStatusException.class)
         ResponseEntity<?> business(ResponseStatusException e) {
-            return ResponseEntity.status(e.getStatusCode()).body(Map.of("code", String.valueOf(e.getReason())));
+            var response = ResponseEntity.status(e.getStatusCode()).headers(e.getHeaders());
+            if (e.getStatusCode().value() == 429 && !e.getHeaders().containsKey(HttpHeaders.RETRY_AFTER)) {
+                response.header(HttpHeaders.RETRY_AFTER, "1");
+            }
+            return response.body(Map.of("code", String.valueOf(e.getReason())));
         }
 
         @ExceptionHandler(IllegalArgumentException.class)
