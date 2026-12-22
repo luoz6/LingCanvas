@@ -41,7 +41,7 @@ class AssetSharingTest {
     private final JdbcTemplate db = new JdbcTemplate(source);
     private final TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(source));
     private final PrivateAssetStore store = mock(PrivateAssetStore.class);
-    private final AssetController assets = new AssetController(db,tx,store,REVIEW_KEY);
+    private final AssetController assets = new AssetController(db,tx,store,REVIEW_KEY,new AssetPublication(false));
     private final long owner = id(newId());
     private final long other = id(newId());
     private final String asset = newId();
@@ -62,6 +62,22 @@ class AssetSharingTest {
     }
 
     @Test
+    void directSharingRequiresTheOwnerAndLeavesCommunityOptInSeparate() {
+        var direct = new AssetController(db,tx,store,REVIEW_KEY,new AssetPublication(true));
+        assertTrue(direct.sharing(owner,asset).getBody().directPublish());
+        assertFalse(assets.sharing(owner,asset).getBody().directPublish());
+        var pending = assets.submit(owner,asset,version(0)).getBody();
+        assertTrue(direct.sharing(owner,asset).getBody().directPublish());
+        assertNull(pending.sharePath());
+        assertEquals(404,failure(()->direct.publish(other,asset,version(1))).getStatusCode().value());
+        assertEquals(409,failure(()->direct.publish(owner,asset,version(0))).getStatusCode().value());
+        var published = direct.publish(owner,asset,version(1)).getBody();
+        assertArrayEquals(IMAGE,direct.shared(token(published)).getBody());
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM community_post WHERE asset_id=?",Integer.class,id(asset)));
+        assertEquals(409,failure(()->assets.decide(REVIEW_KEY,asset,decision("APPROVED"))).getStatusCode().value());
+    }
+
+    @Test
     void approvedWorkStaysPrivateUntilPublishedAndEveryPublicationGetsANewLink() throws Exception {
         assertEquals("UNREVIEWED",assets.sharing(owner,asset).getBody().auditStatus());
         assertEquals(404,failure(()->assets.sharing(other,asset)).getStatusCode().value());
@@ -78,7 +94,7 @@ class AssetSharingTest {
         assertEquals(403,failure(()->assets.pending(null)).getStatusCode().value());
         assertEquals(403,failure(()->assets.preview("wrong",asset)).getStatusCode().value());
         assertEquals(403,failure(()->assets.decide(null,asset,decision("APPROVED"))).getStatusCode().value());
-        assertEquals(403,failure(()->new AssetController(db,tx,store,"").pending(REVIEW_KEY)).getStatusCode().value());
+        assertEquals(403,failure(()->new AssetController(db,tx,store,"",new AssetPublication(false)).pending(REVIEW_KEY)).getStatusCode().value());
         verifyNoInteractions(store);
         assertEquals(asset,assets.pending(REVIEW_KEY).getBody().get(0).assetId());
         assertArrayEquals(IMAGE,assets.preview(REVIEW_KEY,asset).getBody());

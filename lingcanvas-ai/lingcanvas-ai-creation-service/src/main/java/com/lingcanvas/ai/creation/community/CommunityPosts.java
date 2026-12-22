@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import com.lingcanvas.ai.creation.AssetPublication;
 import com.lingcanvas.ai.creation.InboxNotice;
 import com.lingcanvas.ai.creation.api.ApiException;
 import java.nio.charset.StandardCharsets;
@@ -36,7 +37,12 @@ public class CommunityPosts {
     public record Input(Long shareVersion, Long revision, Boolean listed, Boolean allowRemix,
                         @JsonDeserialize(using=CommunityText.class) String title,
                         @JsonDeserialize(using=CommunityText.class) String category,
-                        @JsonDeserialize(contentUsing=CommunityText.class) List<String> tags) {}
+                        @JsonDeserialize(contentUsing=CommunityText.class) List<String> tags, Boolean publishNow) {
+        public Input(Long shareVersion, Long revision, Boolean listed, Boolean allowRemix,
+                     String title, String category, List<String> tags) {
+            this(shareVersion,revision,listed,allowRemix,title,category,tags,false);
+        }
+    }
     public record Decision(Long revision, @JsonDeserialize(using=CommunityText.class) String outcome,
                            @JsonDeserialize(using=CommunityText.class) String reviewer,
                            @JsonDeserialize(using=CommunityText.class) String publicReason,
@@ -60,16 +66,18 @@ public class CommunityPosts {
     private final TransactionTemplate tx;
     private final ObjectMapper json;
     private final boolean enabled;
+    private final AssetPublication publication;
     private final byte[] aliasKey;
 
     public CommunityPosts(JdbcTemplate db, TransactionTemplate transactions, ObjectMapper json,
                           @Value("${AI_COMMUNITY_ENABLED:false}") boolean enabled,
-                          @Value("${AI_INTERNAL_KEY}") String key) {
+                          @Value("${AI_INTERNAL_KEY}") String key, AssetPublication publication) {
         this.db = db;
         this.tx = new TransactionTemplate(transactions.getTransactionManager());
         this.tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.json = json;
         this.enabled = enabled;
+        this.publication = publication;
         this.aliasKey = key.getBytes(StandardCharsets.UTF_8);
     }
 
@@ -85,28 +93,40 @@ public class CommunityPosts {
         return tx.execute(status -> {
             var asset = ownedAsset(user, id(assetId), true);
             var current = post(asset.id(), true);
-            requireVersion(input.shareVersion(), asset.version());
             if (!input.listed()) {
+                requireVersion(input.shareVersion(), asset.version());
                 requireVersion(input.revision(), current == null ? 0 : current.revision());
                 if (current != null && current.listed()) hideLocked(db, asset.id());
                 return owner(asset, post(asset.id(), false));
             }
             requireEnabled();
-            if (!asset.published()) throw new ApiException(CONFLICT,"SHARE_UNAVAILABLE","请先发布已通过审核的作品。",null);
+            boolean direct = Boolean.TRUE.equals(input.publishNow());
+            if (direct && !publication.direct()) {
+                throw new ApiException(CONFLICT,"REVIEW_REQUIRED","发布方式已变更，请刷新页面。",null);
+            }
             if (current != null && "BLOCKED".equals(current.status())) {
                 throw new ApiException(CONFLICT,"POST_BLOCKED","该帖子已下架，请联系审核人员。",null);
             }
             validate(input);
             var tags = input.tags().stream().sorted().toList();
             String title = input.title().strip();
-            boolean sameContent = current != null && current.listed() && current.shareVersion()==asset.version()
-                    && Set.of("LIVE","PENDING").contains(current.status())
+            boolean sameContent = asset.published() && current != null && current.listed() && current.shareVersion()==asset.version()
+                    && ("LIVE".equals(current.status()) || (!direct && "PENDING".equals(current.status())))
                     && title.equals(current.title()) && input.category().equals(current.category()) && tags.equals(tags(current.id()));
             boolean sameAuthorization = sameContent && current.remix() == input.allowRemix();
-            boolean firstReplay = Long.valueOf(0).equals(input.revision()) && sameAuthorization
-                    && current.revision() == 1 && "PENDING".equals(current.status()) && current.shareVersion() == asset.version();
+            boolean firstReplay = Long.valueOf(0).equals(input.revision()) && sameAuthorization && current.revision()==1
+                    && (direct ? "LIVE" : "PENDING").equals(current.status());
+            if (firstReplay && direct && Long.valueOf(asset.version()-1).equals(input.shareVersion())) return owner(asset,current);
+            requireVersion(input.shareVersion(), asset.version());
             if (firstReplay) return owner(asset,current);
             requireVersion(input.revision(), current == null ? 0 : current.revision());
+            if (!asset.published()) {
+                // The link and the post commit together. Invalid recipes or tags leave the image private.
+                if (!direct || !publication.publishLocked(db,asset.id())) {
+                    throw new ApiException(CONFLICT,"SHARE_UNAVAILABLE","当前作品暂时无法公开。",null);
+                }
+                asset = lockAsset(asset.id());
+            }
             if (sameAuthorization) {
                 db.update("""
                         UPDATE asset_thumbnail SET status='PENDING',attempts=0,next_run_at=UTC_TIMESTAMP(3)
@@ -123,17 +143,17 @@ public class CommunityPosts {
                 if (current == null) {
                     db.update("""
                             INSERT INTO community_post(post_id,asset_id,author_id,share_version,title,category,alias,status,revision,
-                                                       allow_remix,recipe_json,submitted_at,author_listed)
-                            VALUES (?,?,?,?,?,?,?,'PENDING',1,?,?,UTC_TIMESTAMP(3),TRUE)
+                                                       allow_remix,recipe_json,submitted_at,author_listed,published_at)
+                            VALUES (?,?,?,?,?,?,?,IF(?,'LIVE','PENDING'),1,?,?,UTC_TIMESTAMP(3),TRUE,IF(?,UTC_TIMESTAMP(3),NULL))
                             """,id(newId()),asset.id(),user,asset.version(),title,input.category(),alias(user),
-                            input.allowRemix(),recipe == null ? null : encode(recipe));
+                            direct,input.allowRemix(),recipe == null ? null : encode(recipe),direct);
                 } else {
                     db.update("""
-                            UPDATE community_post SET revision=revision+1,share_version=?,title=?,category=?,status='PENDING',
-                                   allow_remix=?,recipe_json=?,public_reason=NULL,submitted_at=UTC_TIMESTAMP(3),published_at=NULL,
+                            UPDATE community_post SET revision=revision+1,share_version=?,title=?,category=?,status=IF(?,'LIVE','PENDING'),
+                                   allow_remix=?,recipe_json=?,public_reason=NULL,submitted_at=UTC_TIMESTAMP(3),published_at=IF(?,UTC_TIMESTAMP(3),NULL),
                                    author_listed=TRUE
                              WHERE post_id=?
-                            """,asset.version(),title,input.category(),input.allowRemix(),recipe == null ? null : encode(recipe),current.id());
+                            """,asset.version(),title,input.category(),direct,input.allowRemix(),recipe == null ? null : encode(recipe),direct,current.id());
                 }
                 var saved = post(asset.id(), false);
                 db.update("DELETE FROM post_tag WHERE post_id=?",saved.id());

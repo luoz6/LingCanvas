@@ -39,9 +39,9 @@ class OpsReviewTest {
     private final TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(source));
     private final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
     private final PrivateAssetStore store = mock(PrivateAssetStore.class);
-    private final AssetController assets = new AssetController(db,tx,store,KEY);
+    private final AssetController assets = new AssetController(db,tx,store,KEY,new AssetPublication(false));
     private final OpsRoles roles = new OpsRoles(db);
-    private final CommunityPosts posts = new CommunityPosts(db,tx,json,true,KEY);
+    private final CommunityPosts posts = new CommunityPosts(db,tx,json,true,KEY,new AssetPublication(false));
     private final OpsReviewQueries queries = new OpsReviewQueries(db,new CreationHistory(db,KEY),json);
     private final OpsReviewCommands commands = new OpsReviewCommands(db,new OpsWrites(db,tx,json,roles,true),roles,posts);
     private final OpsReviewController controller = new OpsReviewController(roles,queries,commands,store,assets);

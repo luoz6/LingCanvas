@@ -29,7 +29,7 @@ class AssetFavoritesTest {
             "task_test",System.getenv("AI_CREATION_TEST_PASSWORD"));
     private final JdbcTemplate db = new JdbcTemplate(source);
     private final TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(source));
-    private final AssetController assets = new AssetController(db,tx,mock(PrivateAssetStore.class),"");
+    private final AssetController assets = new AssetController(db,tx,mock(PrivateAssetStore.class),"",new AssetPublication(false));
     private final long owner = id(newId());
     private final long viewer = id(newId());
 

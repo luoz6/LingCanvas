@@ -3,6 +3,7 @@ package com.lingcanvas.ai.creation;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lingcanvas.ai.creation.api.ApiException;
 import com.lingcanvas.ai.creation.community.CommunityPosts;
+import com.lingcanvas.ai.creation.ops.OpsRoles;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
@@ -36,9 +37,9 @@ class CommunityVisibilityTest {
     private final JdbcTemplate db = new JdbcTemplate(source);
     private final TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(source));
     private final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
-    private final CommunityPosts posts = new CommunityPosts(db,tx,json,true,"community-test-key");
+    private final CommunityPosts posts = new CommunityPosts(db,tx,json,true,"community-test-key",new AssetPublication(false));
     private final PrivateAssetStore store = mock(PrivateAssetStore.class);
-    private final AssetController assets = new AssetController(db,tx,store,"");
+    private final AssetController assets = new AssetController(db,tx,store,"",new AssetPublication(false));
     private final CommunityRank rank = mock(CommunityRank.class);
     private final CommunityGallery gallery = new CommunityGallery(db,new CreationHistory(db,"test-key"),json,store,rank,true);
     private final long owner = id(newId());
@@ -212,7 +213,51 @@ class CommunityVisibilityTest {
 
     @Test
     void galleryRequiresCurrentApprovalAndAReadyPrivateJpegEvenDuringWithdrawal() throws Exception {
-        var live = approve(posts.configure(owner,asset,input(3,0,true)));
+        verifyGallery(publishThroughReviewQueue());
+    }
+
+    @Test
+    void directPublicationFromPrivateCreatesBothLinkAndLivePostOnlyOnConfirmation() throws Exception {
+        db.update("UPDATE asset SET visibility='PRIVATE',audit_status='UNREVIEWED',share_token=NULL,share_version=0 WHERE asset_id=?",id(asset));
+        var direct = new CommunityPosts(db,tx,json,true,"community-test-key",new AssetPublication(true));
+        var draft = new CommunityPosts.Input(0L,0L,true,false,"窗边的白瓷杯","PRODUCT",List.of("warm"),true);
+        assertEquals("REVIEW_REQUIRED",assertThrows(ApiException.class,() -> posts.configure(owner,asset,draft)).code());
+        assertThrows(ApiException.class,() -> direct.configure(owner+1,asset,draft));
+        assertThrows(ApiException.class,() -> direct.configure(owner,asset,input(0,0,false)));
+        assertNull(assets.sharing(owner,asset).getBody().sharePath());
+        var live = direct.configure(owner,asset,draft);
+        assertEquals("LIVE",live.status());
+        assertEquals(1L,live.shareVersion());
+        assertFalse(live.allowRemix());
+        assertEquals(live,direct.configure(owner,asset,draft));
+        assertEquals(assets.sharing(owner,asset).getBody().sharePath(),direct.authorized(live.postId()).sharePath());
+        assertThrows(ApiException.class,() -> direct.decide(live.postId(),decision(live.revision(),"APPROVED")));
+        var edit = new CommunityPosts.Input(1L,live.revision(),true,true,"白瓷杯","PRODUCT",List.of("warm"),true);
+        var updated = direct.configure(owner,asset,edit);
+        assertEquals("LIVE",updated.status());
+        assertTrue(updated.allowRemix());
+        assertThrows(ApiException.class,() -> direct.configure(owner,asset,draft));
+        verifyGallery(updated);
+    }
+
+    @Test
+    void directPostFailureRollsBackLinkAndCannotOverrideRejectionOrBlock() {
+        var direct = new CommunityPosts(db,tx,json,true,"community-test-key",new AssetPublication(true));
+        var draft = new CommunityPosts.Input(1L,0L,true,true,"窗边的白瓷杯","PRODUCT",List.of(),true);
+        db.update("UPDATE creation_task SET params='{}' WHERE task_id=?",id(task));
+        db.update("UPDATE asset SET visibility='PRIVATE',audit_status='PENDING',share_token=NULL,share_version=1 WHERE asset_id=?",id(asset));
+        assertEquals("RECIPE_UNAVAILABLE",assertThrows(ApiException.class,() -> direct.configure(owner,asset,draft)).code());
+        assertNull(assets.sharing(owner,asset).getBody().sharePath());
+        assertEquals("PENDING",assets.sharing(owner,asset).getBody().auditStatus());
+        assertEquals("NONE",direct.owned(owner,asset).status());
+        for (String audit : List.of("BLOCKED","REJECTED")) {
+            db.update("UPDATE asset SET audit_status=? WHERE asset_id=?",audit,id(asset));
+            assertEquals("SHARE_UNAVAILABLE",assertThrows(ApiException.class,() -> direct.configure(owner,asset,draft)).code());
+            assertNull(assets.sharing(owner,asset).getBody().sharePath());
+        }
+    }
+
+    private void verifyGallery(CommunityPosts.Owner live) throws Exception {
         assertTrue(gallery.list("new",null,null,null,20).getBody().items().isEmpty());
         assertEquals(404,assertThrows(ApiException.class,() -> gallery.detail(live.postId())).status().value());
         var worker = new CommunityThumbnails(db,store,new SimpleMeterRegistry(),true);
@@ -245,13 +290,50 @@ class CommunityVisibilityTest {
         assertEquals(503,assertThrows(ApiException.class,() -> gallery.thumbnail(live.postId(),live.revision())).status().value());
         doAnswer(call -> {
             assertFalse(org.springframework.transaction.support.TransactionSynchronizationManager.hasResource(source));
-            assets.withdraw(owner,asset,new AssetController.Version(3L));
+            assets.withdraw(owner,asset,new AssetController.Version(live.shareVersion()));
             return written.get();
         }).when(store).readVerified(startsWith("community/thumb/"),any());
         assertEquals(404,assertThrows(ApiException.class,() -> gallery.thumbnail(live.postId(),live.revision())).status().value());
         assertEquals(404,assertThrows(ApiException.class,() -> gallery.detail(live.postId())).status().value());
         assertTrue(gallery.list("new",null,null,null,20).getBody().items().isEmpty());
         worker.stop();
+    }
+
+    private CommunityPosts.Owner publishThroughReviewQueue() {
+        db.update("""
+                UPDATE asset SET visibility='PRIVATE',audit_status='UNREVIEWED',share_token=NULL,share_version=0
+                 WHERE asset_id=?
+                """,id(asset));
+        long reviewer = id(newId());
+        var roles = new OpsRoles(db);
+        var reviews = new OpsReviewCommands(db,new OpsWrites(db,tx,json,roles,true),roles,posts);
+        db.update("INSERT INTO ops_role(user_id,role) VALUES (?,'REVIEWER')",reviewer);
+        try {
+            var image = assets.submit(owner,asset,new AssetController.Version(0L)).getBody();
+            reviews.decide(reviewer,OpsReviewQueries.Kind.ASSET,id(asset),"approve-image",
+                    new OpsReviewCommands.Input(image.version(),"APPROVE","图片审核通过",""));
+            var approved = assets.sharing(owner,asset).getBody();
+            assertEquals("PRIVATE",approved.visibility());
+            assertThrows(ApiException.class,() -> posts.configure(owner,asset,input(approved.version(),0,false)));
+            var shared = assets.publish(owner,asset,new AssetController.Version(approved.version())).getBody();
+            assertNotNull(shared.sharePath());
+            assertFalse(posts.owned(owner,asset).listed());
+            var pending = posts.configure(owner,asset,input(shared.version(),0,true));
+            assertEquals("PENDING",pending.status());
+            assertThrows(ApiException.class,() -> posts.authorized(pending.postId()));
+            reviews.decide(reviewer,OpsReviewQueries.Kind.POST,id(pending.postId()),"approve-post",
+                    new OpsReviewCommands.Input(pending.revision(),"APPROVE","社区投稿审核通过",""));
+            var live = posts.owned(owner,asset);
+            assertEquals("LIVE",live.status());
+            assertEquals(shared.sharePath(),posts.authorized(live.postId()).sharePath());
+            return live;
+        } finally {
+            db.update("DELETE FROM ops_audit WHERE actor_id=?",reviewer);
+            db.update("DELETE FROM ops_command WHERE actor_id=?",reviewer);
+            db.update("DELETE FROM ops_role WHERE user_id=?",reviewer);
+            db.update("DELETE FROM asset_review_history WHERE asset_id=?",id(asset));
+            db.update("DELETE FROM asset_moderation WHERE asset_id=?",id(asset));
+        }
     }
 
     @Test
@@ -445,7 +527,7 @@ class CommunityVisibilityTest {
     @Test
     void disabledFeatureAllowsRemovalAndBlockedPostsCannotBeResubmitted() {
         var live = approve(posts.configure(owner,asset,input(3,0,true)));
-        var disabled = new CommunityPosts(db,tx,json,false,"community-test-key");
+        var disabled = new CommunityPosts(db,tx,json,false,"community-test-key",new AssetPublication(false));
         assertThrows(ApiException.class,() -> disabled.authorized(live.postId()));
         var hidden = disabled.configure(owner,asset,new CommunityPosts.Input(3L,live.revision(),false,null,null,null,null));
         assertEquals("HIDDEN",hidden.status());

@@ -11,7 +11,6 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.CacheControl;
@@ -42,7 +41,8 @@ class AssetController {
 
     record Sharing(String assetId, long version, String auditStatus, String visibility, String sharePath,
                    @JsonInclude(JsonInclude.Include.NON_NULL) String publicReason,
-                   @JsonInclude(JsonInclude.Include.NON_NULL) Boolean canAppeal) {}
+                   @JsonInclude(JsonInclude.Include.NON_NULL) Boolean canAppeal,
+                   boolean directPublish) {}
     record Version(Long version) {}
     record Appeal(Long version, @JsonDeserialize(using = CreationTaskController.StrictText.class) String appeal) {}
     record ReviewItem(String assetId, long version, LocalDateTime submittedAt) {}
@@ -61,9 +61,10 @@ class AssetController {
     private final TransactionTemplate tx;
     private final PrivateAssetStore store;
     private final byte[] reviewKey;
+    private final AssetPublication publication;
 
     AssetController(JdbcTemplate db, TransactionTemplate tx, PrivateAssetStore store,
-                    @Value("${AI_ASSET_REVIEW_KEY:}") String reviewKey) {
+                    @Value("${AI_ASSET_REVIEW_KEY:}") String reviewKey, AssetPublication publication) {
         if (!reviewKey.isEmpty() && (reviewKey.length()<32 || reviewKey.isBlank())) {
             throw new IllegalArgumentException("Asset review key must contain at least 32 characters");
         }
@@ -71,6 +72,7 @@ class AssetController {
         this.tx = tx;
         this.store = store;
         this.reviewKey = reviewKey.getBytes(StandardCharsets.UTF_8);
+        this.publication = publication;
     }
 
     @GetMapping(PRIVATE_IMAGE)
@@ -120,12 +122,9 @@ class AssetController {
         return response(tx.execute(status -> {
             var current = owned(asset,user,true);
             requireVersion(input.version(),current.version());
-            if (!"APPROVED".equals(current.auditStatus()) || current.sharePath()!=null) {
+            if (!publication.publishLocked(db,asset)) {
                 throw new ResponseStatusException(CONFLICT,"ASSET_NOT_PUBLISHABLE");
             }
-            db.update("""
-                    UPDATE asset SET visibility='PUBLIC',share_token=?,share_version=share_version+1 WHERE asset_id=?
-                    """,UUID.randomUUID().toString(),asset);
             return owned(asset,user,false);
         }));
     }
@@ -274,12 +273,14 @@ class AssetController {
         return db.query("""
                 SELECT a.asset_id,a.share_version,a.audit_status,a.visibility,a.share_token,m.public_reason,
                        a.audit_status='REJECTED' AND a.visibility='PRIVATE'
-                           AND COALESCE(m.appeal_count,0)=0 AND NOT COALESCE(m.blocked,FALSE)
+                           AND COALESCE(m.appeal_count,0)=0 AND NOT COALESCE(m.blocked,FALSE),
+                       a.audit_status='APPROVED' OR (a.audit_status IN ('UNREVIEWED','PENDING') AND m.asset_id IS NULL)
                   FROM asset a LEFT JOIN asset_moderation m ON m.asset_id=a.asset_id WHERE a.asset_id=? AND a.owner_id=?
                 """+(lock ? " FOR UPDATE OF a" : ""),(r,i)->{
             String token = r.getString(5);
             return new Sharing(r.getString(1),r.getLong(2),r.getString(3),r.getString(4),
-                    token==null ? null : PUBLIC_LINK+token,r.getString(6),r.getBoolean(7) ? true : null);
+                    token==null ? null : PUBLIC_LINK+token,r.getString(6),r.getBoolean(7) ? true : null,
+                    publication.direct() && r.getBoolean(8));
         },asset,user).stream().findFirst().orElseThrow(AssetController::notFound);
     }
 

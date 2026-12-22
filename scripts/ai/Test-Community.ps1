@@ -31,7 +31,7 @@ $null = Request-Community '/api/assets/1/post' 401
     "INSERT INTO ai_creation_db.credit_account(user_id,available,granted) VALUES ($userId,100,100)" |
         docker compose -f $stack exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot'
     if ($LASTEXITCODE) { throw 'Could not fund the disposable owner' }
-    $draft = @{templateId='1001'; templateVersion=1; modelId='301'; fields=@{subject='白瓷杯'}; styles=@('warm')}
+    $draft = @{templateId='1001'; templateVersion=2; modelId='301'; fields=@{subject='白瓷杯'}; styles=@('warm')}
     $quote = Request-Community '/api/batches/preview' 200 $session 'POST' $draft
     $batch = Request-Community '/api/batches' 202 ($session + @{'Idempotency-Key'=[guid]::NewGuid().ToString('N')}) 'POST' (
         $draft + @{pricingVersion=$quote.pricingVersion; previewHash=$quote.previewHash})
