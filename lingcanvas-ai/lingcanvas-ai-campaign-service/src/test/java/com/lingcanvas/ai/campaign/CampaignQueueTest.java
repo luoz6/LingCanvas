@@ -77,7 +77,7 @@ class CampaignQueueTest {
         template = new StringRedisTemplate(connection);
         json = new ObjectMapper().findAndRegisterModules();
         budget = new CampaignDbBudget(meters,16,2,2,500);
-        pressure = new CampaignPressure(db,budget,meters,2_000);
+        pressure = new CampaignPressure(db,budget,meters,tx,2_000,1);
         runtime = new CampaignRuntime(db,meters,500,30,pressure);
         redis = new CampaignQueueRedis(template,meters,environment,100_000,2_000,2_000);
         tasks = new CampaignQueueTasks(db,tx,budget,redis,runtime,meters,mock(org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler.class),2,32,8);
@@ -98,8 +98,8 @@ class CampaignQueueTest {
         quote = new PurchaseController.Purchase("SECKILL",Long.toString(product),Long.toString(campaign),1L,45L);
         db.update("INSERT INTO credit_package(package_id,price_fen,credits,status) VALUES (?,100,20,'ACTIVE')",product);
         db.update("""
-                INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-                VALUES (?,?,1,UTC_TIMESTAMP(3)+INTERVAL 4 SECOND,UTC_TIMESTAMP(3)+INTERVAL 5 MINUTE,'ACTIVE',45,1,1)
+                INSERT INTO campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                VALUES ('MYSQL',?,?,1,UTC_TIMESTAMP(3)+INTERVAL 4 SECOND,UTC_TIMESTAMP(3)+INTERVAL 5 MINUTE,'ACTIVE',45,1,1)
                 """,campaign,product);
     }
 
@@ -111,6 +111,7 @@ class CampaignQueueTest {
                 db.update("DELETE FROM campaign_projection_task WHERE campaign_id=?",campaign);
                 db.update("DELETE FROM campaign_rebuild_attempt WHERE campaign_id=?",campaign);
                 db.update("DELETE FROM campaign_rebuild WHERE campaign_id=?",campaign);
+                db.update("DELETE FROM campaign_queue_bucket WHERE campaign_id=?",campaign);
                 db.update("DELETE FROM campaign_admission_control WHERE campaign_id=?",campaign);
                 db.update("DELETE FROM campaign_queue_count_audit WHERE campaign_id=?",campaign);
                 db.update("DELETE FROM campaign_hold_guard WHERE campaign_id=?",campaign);
@@ -133,6 +134,41 @@ class CampaignQueueTest {
             if (connection != null) connection.destroy();
             meters.close();
         }
+    }
+
+    @Test
+    void defaultRedisCampaignOpensWithoutTestEndpointAndNeverRefills() {
+        db.update("DELETE FROM campaign WHERE campaign_id=?",campaign);
+        db.update("""
+                INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                VALUES (?,?,1,UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,UTC_TIMESTAMP(3)+INTERVAL 5 MINUTE,'ACTIVE',45,1,1)
+                """,campaign,product);
+        route=runtime.read(campaign);
+        assertEquals(CampaignRuntime.Mode.REDIS_MQ,route.mode());
+        assertEquals("PREPARING",route.state());
+        var productionQueue=new CampaignQueue(db,redis,tasks,"prod",false);
+        var initializer=new CampaignQueueWarmup(db,tx,budget,runtime,productionQueue,redis,"");
+        assertEquals(403,assertThrows(ResponseStatusException.class,() -> initializer.initialize(Long.toString(campaign),""))
+                .getStatusCode().value());
+        var failed=spy(redis);
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("offline")).when(failed).enable(any());
+        new CampaignQueueWarmup(db,tx,budget,runtime,productionQueue,failed,"").warmDefaults();
+        assertEquals("PREPARING",runtime.read(campaign).state());
+        initializer.warmDefaults();
+        route=runtime.read(campaign);
+        assertTrue(route.open());
+        assertEquals("1",stock());
+        var controller=new PurchaseController(db,tx,events,json,orders,new CampaignReservations(db),mysqlAdmission,
+                new PurchaseReplay(db,meters,budget,500,300,1),meters,budget,runtime,productionQueue);
+        var accepted=controller.submit(user,"auto",quote);
+        assertEquals("QUEUED",controller.lookup(user,"auto").orderStatus());
+        assertEquals("0",stock());
+        assertEquals(1,available());
+        initializer.warmDefaults();
+        assertEquals("0",stock());
+        consume(UUID.randomUUID().toString(),command(accepted));
+        assertEquals(0,available());
+        verifyNoInteractions(mysqlAdmission);
     }
 
     private void open() throws InterruptedException {
@@ -224,7 +260,7 @@ class CampaignQueueTest {
         open();
         var unavailable=spy(runtime);
         doThrow(new ResponseStatusException(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS,"CAMPAIGN_BUSY"))
-                .when(unavailable).reserveQueueSlot(any());
+                .when(unavailable).reserveQueueSlot(any(),org.mockito.ArgumentMatchers.anyLong());
         var admission=new PurchaseController(db,tx,events,json,orders,new CampaignReservations(db),mysqlAdmission,
                 new PurchaseReplay(db,meters,budget,500,300,1),meters,budget,unavailable,
                 new CampaignQueue(db,redis,tasks,"local",true));
@@ -367,9 +403,9 @@ class CampaignQueueTest {
         var releaseBatch=new CountDownLatch(1);
         try {
             db.update("""
-                    INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                    INSERT INTO campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
                     WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<1001)
-                    SELECT /*+ SET_VAR(cte_max_recursion_depth=1100) */ ?+n,?,1,UTC_TIMESTAMP(3)-INTERVAL 2 MINUTE,
+                    SELECT /*+ SET_VAR(cte_max_recursion_depth=1100) */ 'MYSQL',?+n,?,1,UTC_TIMESTAMP(3)-INTERVAL 2 MINUTE,
                            TIMESTAMPADD(SECOND,IF(n=1001,-1,120),UTC_TIMESTAMP(3)),'ACTIVE',45,1,1 FROM numbers
                     """,campaign,product);
             db.update("UPDATE campaign_runtime SET mode='REDIS_MQ',epoch=1 WHERE campaign_id>? AND campaign_id<=?",campaign,last);
@@ -386,7 +422,7 @@ class CampaignQueueTest {
                 assertTrue(releaseBatch.await(5,TimeUnit.SECONDS));
                 return invocation.callRealMethod();
             }).when(samplingDb).batchUpdate(anyString(),anyList());
-            var scanner=new CampaignPressure(samplingDb,baseline,meters,2_000);
+            var scanner=new CampaignPressure(samplingDb,baseline,meters,tx,2_000,1);
             var poll=sampling.submit(scanner::scan);
             assertTrue(batchEntered.await(5,TimeUnit.SECONDS));
             assertEquals(1,baseline.call(CampaignDbBudget.Work.ADMISSION,this::available));
@@ -600,9 +636,72 @@ class CampaignQueueTest {
     }
 
     @Test
+    void queueBucketsShareExactCapacityAndReleaseTheRecordedFallback() throws Exception {
+        open();
+        var counters=new CampaignPressure(db,budget,meters,tx,3,2);
+        var gates=new CampaignRuntime(db,meters,0,30,counters);
+        tx.executeWithoutResult(status -> counters.reset(campaign,route.epoch()));
+        db.update("UPDATE campaign_admission_control SET divisor=0 WHERE campaign_id=?",campaign);
+        assertEquals(503,assertThrows(ResponseStatusException.class,() -> tx.executeWithoutResult(status ->
+                counters.reserve(campaign,route.epoch(),2,3))).getStatusCode().value());
+        db.update("UPDATE campaign_admission_control SET divisor=1 WHERE campaign_id=?",campaign);
+        var accepted=command(purchases.submit(user,"buckets",quote));
+        long reservation=id(accepted.reservationId());
+        int preferred=Math.floorMod(reservation,2);
+        assertEquals(2,gates.read(campaign).buckets());
+        // Saturate whichever bucket the request chose, then force it to borrow the other one.
+        tx.executeWithoutResult(status -> {
+            counters.release(campaign,route.epoch(),preferred);
+            counters.reserve(campaign,route.epoch(),2,3);
+            counters.reserve(campaign,route.epoch(),2,4);
+            if (preferred==0) {
+                counters.release(campaign,route.epoch(),1);
+                counters.reserve(campaign,route.epoch(),2,6);
+            }
+            counters.reserve(campaign,route.epoch(),2,reservation);
+        });
+        assertEquals(1-preferred,db.queryForObject("SELECT queue_bucket FROM campaign_intent WHERE reservation_id=?",
+                Integer.class,reservation));
+        assertTrue(gates.read(campaign).queueFull());
+        assertEquals(429,assertThrows(ResponseStatusException.class,() -> tx.executeWithoutResult(status ->
+                counters.reserve(campaign,route.epoch(),2,reservation))).getStatusCode().value());
+        consume(UUID.randomUUID().toString(),accepted);
+        assertFalse(gates.read(campaign).queueFull());
+        assertEquals(preferred==0 ? 0 : 1,db.queryForObject("""
+                SELECT queued FROM campaign_queue_bucket WHERE campaign_id=? AND bucket_no=?
+                """,Integer.class,campaign,1-preferred));
+        tx.executeWithoutResult(status -> {
+            counters.reserve(campaign,route.epoch(),2,1-preferred+8);
+            status.setRollbackOnly();
+        });
+        assertFalse(gates.read(campaign).queueFull());
+    }
+
+    @Test
+    void lostBucketRepairsUnderPauseAndQueuedCacheDoesNotHideRejection() throws Exception {
+        open();
+        var counters=new CampaignPressure(db,budget,meters,tx,2000,16);
+        tx.executeWithoutResult(status -> counters.reset(campaign,route.epoch()));
+        var accepted=command(purchases.submit(user,"cache",quote));
+        assertEquals("QUEUED",purchases.lookup(user,"cache").orderStatus());
+        assertEquals("QUEUED",purchases.lookup(user,"cache").orderStatus());
+        assertEquals(1,meters.get("ai.campaign.lookup.queued.hits").counter().count());
+        assertEquals(404,assertThrows(ResponseStatusException.class,() -> purchases.lookup(user+1,"cache")).getStatusCode().value());
+        db.update("DELETE FROM campaign_queue_bucket WHERE campaign_id=? AND bucket_no=?",campaign,
+                Math.floorMod(id(accepted.reservationId()),16));
+        tasks.scanQueueCounts();
+        assertEquals("PAUSED",runtime.read(campaign).state());
+        assertEquals(1,runtime.read(campaign).buckets());
+        assertEquals(1,db.queryForObject("SELECT actual_count FROM campaign_queue_count_audit WHERE campaign_id=?",Integer.class,campaign));
+        rejectForTest(accepted);
+        assertEquals("REJECTED",purchases.lookup(user,"cache").orderStatus());
+        assertEquals(0,db.queryForObject("SELECT queued FROM campaign_admission_control WHERE campaign_id=?",Integer.class,campaign));
+    }
+
+    @Test
     void liveCatalogKeepsPageSnapshotAndReflectsRedisAndAdmissionChanges() throws Exception {
         open();
-        var pressure=new CampaignPressure(db,budget,meters,2);
+        var pressure=new CampaignPressure(db,budget,meters,tx,2,1);
         var gates=new CampaignRuntime(db,meters,500,30,pressure);
         gates.resetPressure(campaign,route.epoch());
         var catalog=new CatalogController(db,com.lingcanvas.ai.catalog.CatalogCache.disabled(),meters,budget,gates,redis,60_000,1);
@@ -740,6 +839,24 @@ class CampaignQueueTest {
             release.countDown();
             worker.shutdownNow();
         }
+    }
+
+    @Test
+    void confirmTimersIncludeCommitOnlyOnDurableConfirmation() throws Exception {
+        open();
+        var event=command(purchases.submit(user,"timed",quote));
+        String eventId=UUID.randomUUID().toString();
+        assertThrows(IllegalStateException.class,() -> confirmation.withBudget(event,() ->
+                tx.executeWithoutResult(status -> {
+                    confirmation.confirm(event,"test");
+                    throw new IllegalStateException("rollback");
+                })));
+        assertNull(meters.find("ai.campaign.confirm.commit").timer());
+        confirmation.withBudget(event,() -> consume(eventId,event));
+        confirmation.withBudget(event,() -> consume(eventId,event));
+        assertEquals(3,meters.get("ai.campaign.confirm.transaction").timer().count());
+        assertEquals(1,meters.get("ai.campaign.confirm.commit").timer().count());
+        assertEquals(1,count("campaign_reservation"));
     }
 
     @Test

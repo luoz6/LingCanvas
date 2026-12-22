@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -45,6 +46,12 @@ public final class RocketTransport implements AutoCloseable {
 
     public void publish(String topic, String key, byte[] body, Instant deliverAt) throws ClientException {
         producer.send(message(topic,key,body,deliverAt));
+    }
+
+    /** Callers must keep completion callbacks nonblocking and free of JDBC work. */
+    public CompletableFuture<?> publishAsync(String topic, String key, byte[] body, Instant deliverAt, Duration timeout) {
+        return deadlineProducer.sendAsync(message(topic,key,body,deliverAt))
+                .orTimeout(timeout.toNanos(),TimeUnit.NANOSECONDS);
     }
 
     public void publishWithin(String topic, String key, byte[] body, Instant deliverAt, Duration timeout)

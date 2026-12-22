@@ -75,10 +75,18 @@ class CampaignQueueRedis {
                 epoch+"pending",namespace+"gate",namespace+"publish-fence");
     }
 
+    Result prepareDefault(CampaignRuntime.Route route,Offer offer) {
+        return prepare(route,offer,"AUTO");
+    }
+
     Result prepare(CampaignRuntime.Route route,Offer offer) {
+        return prepare(route,offer,"MANUAL");
+    }
+
+    private Result prepare(CampaignRuntime.Route route,Offer offer,String source) {
         return run(PREPARE,keys(route),epoch(route),offer.product(),Long.toString(offer.version()),
                 Long.toString(offer.price()),Long.toString(offer.credits()),Long.toString(offer.start().toEpochMilli()),
-                Long.toString(offer.end().toEpochMilli()),Integer.toString(offer.total()),rate,burst,maxHolds);
+                Long.toString(offer.end().toEpochMilli()),Integer.toString(offer.total()),rate,burst,maxHolds,source);
     }
 
     Result enable(CampaignRuntime.Route route) { return run(ENABLE,keys(route),epoch(route)); }

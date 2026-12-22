@@ -8,10 +8,13 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import static com.lingcanvas.ai.campaign.CampaignDbBudget.Work.PRESSURE;
@@ -32,6 +35,8 @@ class CampaignPressure {
     private final CampaignDbBudget budget;
     private final MeterRegistry meters;
     private final int maximumQueued;
+    private final int buckets;
+    private final TransactionTemplate tx;
     private final AtomicLong oldestSample=new AtomicLong();
     private final AtomicLong staleActivities=new AtomicLong();
 
@@ -39,10 +44,15 @@ class CampaignPressure {
         QueueCountMismatch() { super("Campaign admission counter is missing or empty"); }
     }
 
-    CampaignPressure(JdbcTemplate db,CampaignDbBudget budget,MeterRegistry meters,
-                     @Value("${ai.campaign.admission.max-queued:256}") int maximumQueued) {
+    @Autowired
+    CampaignPressure(JdbcTemplate db,CampaignDbBudget budget,MeterRegistry meters,TransactionTemplate tx,
+                     @Value("${ai.campaign.admission.max-queued:256}") int maximumQueued,
+                     @Value("${ai.campaign.admission.buckets:16}") int buckets) {
+        if (buckets<1 || buckets>32) throw new IllegalArgumentException("Invalid Campaign queue bucket count");
+        this.buckets=Math.min(buckets,maximumQueued);
         if (maximumQueued<1 || maximumQueued>10000) throw new IllegalArgumentException("Invalid Campaign queue limit");
         this.db=db;
+        this.tx=tx;
         this.budget=budget;
         this.meters=meters;
         this.maximumQueued=maximumQueued;
@@ -54,9 +64,48 @@ class CampaignPressure {
 
     void reset(long campaign,long epoch) {
         db.update("""
-                INSERT INTO campaign_admission_control(campaign_id,epoch) VALUES (?,?) AS next_epoch
-                ON DUPLICATE KEY UPDATE epoch=next_epoch.epoch,queued=0,divisor=1,healthy_windows=0,sampled_at=UTC_TIMESTAMP(3)
-                """,campaign,epoch);
+                INSERT INTO campaign_admission_control(campaign_id,epoch,bucket_count) VALUES (?,?,?) AS next_epoch
+                ON DUPLICATE KEY UPDATE epoch=next_epoch.epoch,bucket_count=next_epoch.bucket_count,
+                    queued=0,divisor=1,healthy_windows=0,sampled_at=UTC_TIMESTAMP(3)
+                """,campaign,epoch,buckets);
+        db.update("DELETE FROM campaign_queue_bucket WHERE campaign_id=?",campaign);
+        if (buckets>1) {
+            var rows=new ArrayList<Object[]>();
+            for (int i=0;i<buckets;i++) rows.add(new Object[]{campaign,epoch,i});
+            db.batchUpdate("INSERT INTO campaign_queue_bucket(campaign_id,epoch,bucket_no) VALUES (?,?,?)",rows);
+        }
+    }
+
+    // The runtime share lock pins the epoch and its layout throughout T1.
+    void reserve(long campaign,long epoch,int count,long reservation) {
+        if (count==1) {
+            reserve(campaign,epoch);
+            return;
+        }
+        int base=maximumQueued/count, extra=maximumQueued%count;
+        int preferred=Math.floorMod(reservation,count);
+        if (db.update("""
+                UPDATE campaign_queue_bucket SET queued=queued+1
+                 WHERE campaign_id=? AND epoch=? AND bucket_no=? AND queued<?
+                   AND EXISTS(SELECT 1 FROM campaign_admission_control a WHERE a.campaign_id=? AND a.epoch=?
+                       AND a.bucket_count=? AND a.divisor>0 AND a.sampled_at>TIMESTAMPADD(SECOND,-?,UTC_TIMESTAMP(3)))
+                """,campaign,epoch,preferred,base+(preferred<extra ? 1 : 0),campaign,epoch,count,STALE_SECONDS)==1) return;
+        if (db.query("""
+                SELECT campaign_id FROM campaign_admission_control WHERE campaign_id=? AND epoch=? AND bucket_count=?
+                   AND divisor>0 AND sampled_at>TIMESTAMPADD(SECOND,-?,UTC_TIMESTAMP(3)) FOR SHARE
+                """,(r,i) -> r.getLong(1),campaign,epoch,count,STALE_SECONDS).isEmpty()) throw CampaignRuntime.unavailable();
+        // A hot/full bucket must not strand capacity in other buckets. Never wait in reverse lock order.
+        int selected=db.query("""
+                SELECT bucket_no FROM campaign_queue_bucket WHERE campaign_id=? AND epoch=? AND bucket_no<?
+                  AND queued < ? + (bucket_no < ?) ORDER BY bucket_no LIMIT 1 FOR UPDATE SKIP LOCKED
+                """,(r,i) -> r.getInt(1),campaign,epoch,count,base,extra).stream().findFirst()
+                .orElseThrow(() -> new ResponseStatusException(TOO_MANY_REQUESTS,"CAMPAIGN_BUSY"));
+        CampaignReservations.requireOne(db.update("""
+                UPDATE campaign_queue_bucket SET queued=queued+1 WHERE campaign_id=? AND epoch=? AND bucket_no=?
+                """,campaign,epoch,selected));
+        CampaignReservations.requireOne(db.update("""
+                UPDATE campaign_intent SET queue_bucket=? WHERE reservation_id=? AND campaign_id=? AND epoch=? AND state='QUEUED'
+                """,selected,reservation,campaign,epoch));
     }
 
     void reserve(long campaign,long epoch) {
@@ -74,6 +123,14 @@ class CampaignPressure {
         throw CampaignRuntime.unavailable();
     }
 
+    void release(long campaign,long epoch,Integer bucket) {
+        if (bucket==null) release(campaign,epoch);
+        else if (db.update("""
+                UPDATE campaign_queue_bucket SET queued=queued-1
+                 WHERE campaign_id=? AND epoch=? AND bucket_no=? AND queued>0
+                """,campaign,epoch,bucket)!=1) throw new QueueCountMismatch();
+    }
+
     void release(long campaign,long epoch) {
         if (db.update("""
                 UPDATE campaign_admission_control SET queued=queued-1 WHERE campaign_id=? AND epoch=? AND queued>0
@@ -82,17 +139,34 @@ class CampaignPressure {
 
     // The caller locks the current runtime row exclusively before inspecting or changing the counter.
     boolean reconcileCount(long campaign,long epoch,String operator,String reason) {
-        record Count(Long epoch,Integer queued,int actual) {}
+        record Count(Long epoch,Integer queued,int actual,int buckets) {}
         var count=db.queryForObject("""
-                SELECT a.epoch,a.queued,(SELECT COUNT(*) FROM campaign_intent i
-                    WHERE i.campaign_id=c.campaign_id AND i.epoch=c.epoch AND i.state='QUEUED')
+                SELECT a.epoch,a.queued+COALESCE((SELECT SUM(b.queued) FROM campaign_queue_bucket b
+                        WHERE b.campaign_id=a.campaign_id AND b.epoch=a.epoch),0),
+                       (SELECT COUNT(*) FROM campaign_intent i
+                    WHERE i.campaign_id=c.campaign_id AND i.epoch=c.epoch AND i.state='QUEUED'),a.bucket_count
                   FROM campaign_runtime c LEFT JOIN campaign_admission_control a USING(campaign_id)
                  WHERE c.campaign_id=? AND c.epoch=?
-                """,(r,i) -> new Count(r.getObject(1,Long.class),r.getObject(2,Integer.class),r.getInt(3)),campaign,epoch);
-        if (count.epoch()!=null && count.epoch()==epoch && count.queued()==count.actual()) return false;
+                """,(r,i) -> new Count(r.getObject(1,Long.class),r.getObject(2,Integer.class),r.getInt(3),r.getInt(4)),campaign,epoch);
+        if (count.epoch()!=null && count.epoch()==epoch && count.queued()==count.actual()) {
+            if (count.buckets()==1) return false;
+            var matching=db.queryForObject("""
+                    SELECT COUNT(*) FROM campaign_queue_bucket b WHERE b.campaign_id=? AND b.epoch=?
+                      AND b.bucket_no<? AND b.queued=(SELECT COUNT(*) FROM campaign_intent i
+                          WHERE i.campaign_id=b.campaign_id AND i.epoch=b.epoch AND i.state='QUEUED'
+                            AND i.queue_bucket=b.bucket_no)
+                    """,Integer.class,campaign,epoch,count.buckets());
+            if (matching==count.buckets()) return false;
+        }
         if (count.epoch()==null || count.epoch()!=epoch) reset(campaign,epoch);
+        // Repair under the exclusive runtime lock, including missing layout metadata.
+        // Keep a single authoritative counter until the next epoch.
+        db.update("DELETE FROM campaign_queue_bucket WHERE campaign_id=?",campaign);
+        db.update("""
+                UPDATE campaign_intent SET queue_bucket=NULL WHERE campaign_id=? AND epoch=? AND state='QUEUED'
+                """,campaign,epoch);
         CampaignReservations.requireOne(db.update("""
-                UPDATE campaign_admission_control SET queued=? WHERE campaign_id=? AND epoch=?
+                UPDATE campaign_admission_control SET queued=?,bucket_count=1 WHERE campaign_id=? AND epoch=?
                 """,count.actual(),campaign,epoch));
         db.update("""
                 INSERT INTO campaign_queue_count_audit(campaign_id,epoch,previous_epoch,previous_count,actual_count,operator_name,reason)
@@ -133,10 +207,12 @@ class CampaignPressure {
                     var next=nextLevel(sample.divisor(),sample.healthy(),sample.queueAge(),sample.orderAge());
                     changes.add(new Object[]{next.divisor(),next.healthyWindows(),sample.campaign(),sample.epoch(),sample.sampled()});
                 }
-                int[] updated=budget.runWithPermit(PRESSURE,() -> db.batchUpdate("""
+                // JDBC batching alone still commits each update when autocommit is enabled.
+                // Bound the transaction to one page and keep sampling outside the write locks.
+                int[] updated=budget.runWithPermit(PRESSURE,() -> tx.execute(status -> db.batchUpdate("""
                         UPDATE campaign_admission_control SET divisor=?,healthy_windows=?,sampled_at=UTC_TIMESTAMP(3)
                          WHERE campaign_id=? AND epoch=? AND sampled_at=?
-                        """,changes));
+                        """,changes)));
                 for (int i=0;i<updated.length;i++) {
                     var sample=samples.get(i);
                     int divisor=(int) changes.get(i)[0];
@@ -161,7 +237,7 @@ class CampaignPressure {
                 }
                 return null;
             },STALE_SECONDS));
-        } catch (RejectedExecutionException | DataAccessException unavailable) {
+        } catch (RejectedExecutionException | DataAccessException | TransactionException unavailable) {
             LOG.warn("Campaign admission sampling deferred type={}",unavailable.getClass().getSimpleName());
         }
     }

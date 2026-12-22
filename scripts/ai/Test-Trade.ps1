@@ -492,10 +492,10 @@ function Test-CampaignFlow {
     $orphan = $campaign+1
     $price = [Math]::Max(1,$package.priceFen-1)
     $null = Invoke-TradeSql @"
-INSERT INTO ai_campaign_db.campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-VALUES ($campaign,$($package.packageId),$($package.version),UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,
+INSERT INTO ai_campaign_db.campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+VALUES ('MYSQL',$campaign,$($package.packageId),$($package.version),UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,
         UTC_TIMESTAMP(3)+INTERVAL 10 MINUTE,'ACTIVE',$price,1,1),
-       ($orphan,$($package.packageId),$($package.version),UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,
+       ('MYSQL',$orphan,$($package.packageId),$($package.version),UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,
         UTC_TIMESTAMP(3)+INTERVAL 10 MINUTE,'ACTIVE',$price,1,0);
 "@
     $entry = @(Invoke-Trade campaigns @{} | Where-Object { $_.campaignId -ceq "$campaign" })

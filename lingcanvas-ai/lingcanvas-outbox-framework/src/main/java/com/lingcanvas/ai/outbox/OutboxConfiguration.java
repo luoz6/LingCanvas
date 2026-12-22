@@ -32,10 +32,11 @@ public class OutboxConfiguration {
     OutboxRelay outboxRelay(JdbcTemplate jdbc, PlatformTransactionManager manager, RocketTransport transport,
                             ObjectProvider<OutboxDeadlines> deadlines, ObjectProvider<MeterRegistry> meters,
                             @Value("${ai.outbox.senders:1}") int senders,
-                            @Value("${ai.outbox.db-operations:1}") int dbOperations) {
+                            @Value("${ai.outbox.db-operations:1}") int dbOperations,
+                            @Value("${ai.outbox.purchase-batch:1}") int purchaseBatch) {
         return new OutboxRelay(jdbc, new TransactionTemplate(manager), transport,
                 deadlines.getIfAvailable(() -> keys -> Map.of()), meters.getIfAvailable(SimpleMeterRegistry::new),
-                senders, dbOperations);
+                senders, dbOperations, purchaseBatch);
     }
 
     @Bean

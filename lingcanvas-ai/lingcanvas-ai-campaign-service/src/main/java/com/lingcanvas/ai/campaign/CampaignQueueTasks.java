@@ -1,6 +1,7 @@
 package com.lingcanvas.ai.campaign;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -35,6 +36,7 @@ class CampaignQueueTasks {
     private final List<AtomicBoolean> scheduled;
     private final MeterRegistry meters;
     private final int workPerScan;
+    private final int claimSize;
 
     CampaignQueueTasks(JdbcTemplate db, TransactionTemplate transaction, CampaignDbBudget budget,
                        CampaignQueueRedis redis,CampaignRuntime runtime,MeterRegistry meters,
@@ -46,6 +48,7 @@ class CampaignQueueTasks {
             throw new IllegalArgumentException("Invalid campaign projection worker configuration");
         }
         this.db = db;
+        this.claimSize = Math.min(8,batchSize);
         this.tx = new TransactionTemplate(transaction.getTransactionManager());
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -80,7 +83,8 @@ class CampaignQueueTasks {
                  WHERE reservation_id=? AND state='QUEUED'
                 """,reason,reservation));
         append(route,reservation,"RELEASED");
-        runtime.releaseQueueSlot(route);
+        var bucket=db.queryForObject("SELECT queue_bucket FROM campaign_intent WHERE reservation_id=?",Integer.class,reservation);
+        runtime.releaseQueueSlot(route,reservation,bucket);
         if ("QUEUE_EXPIRED".equals(reason)) afterCommitCount("ai.campaign.intent.expired");
         if ("CAMPAIGN_SOLD_OUT".equals(reason)) {
             runtime.invalidateAfterCommit(route.campaign());
@@ -116,13 +120,18 @@ class CampaignQueueTasks {
         record Candidate(long campaign,long epoch) {}
         try {
             var candidates=budget.runWithPermit(CampaignDbBudget.Work.PRESSURE,() -> db.query("""
-                    SELECT c.campaign_id,c.epoch FROM campaign_runtime c JOIN campaign s USING(campaign_id)
+                    SELECT c.campaign_id,c.epoch,
+                           IF(a.bucket_count>1,(SELECT SUM(b.queued) FROM campaign_queue_bucket b
+                               WHERE b.campaign_id=c.campaign_id AND b.epoch=c.epoch),a.queued) AS total_queued,
+                           (SELECT COUNT(*) FROM campaign_intent i
+                            WHERE i.campaign_id=c.campaign_id AND i.epoch=c.epoch AND i.state='QUEUED') AS actual,
+                           IF(a.bucket_count>1,(SELECT COUNT(*) FROM campaign_queue_bucket b
+                               WHERE b.campaign_id=c.campaign_id AND b.epoch=c.epoch),1) AS layout_size,a.bucket_count
+                      FROM campaign_runtime c JOIN campaign s USING(campaign_id)
                       LEFT JOIN campaign_admission_control a USING(campaign_id,epoch)
                      WHERE c.mode='REDIS_MQ' AND c.state='OPEN' AND s.status='ACTIVE' AND s.end_at>UTC_TIMESTAMP(3)
-                       AND (a.campaign_id IS NULL OR (a.queued>0 AND a.queued>(
-                           SELECT COUNT(*) FROM campaign_intent i
-                            WHERE i.campaign_id=c.campaign_id AND i.epoch=c.epoch AND i.state='QUEUED')))
-                     ORDER BY a.queued DESC,c.campaign_id LIMIT 16
+                    HAVING total_queued IS NULL OR total_queued<>actual OR layout_size<>bucket_count
+                     ORDER BY total_queued DESC,c.campaign_id LIMIT 16
                     """,(r,i) -> new Candidate(r.getLong(1),r.getLong(2))));
             for (var candidate : candidates) {
                 try {
@@ -222,8 +231,11 @@ class CampaignQueueTasks {
 
     boolean drain() {
         try {
-            for (int i=0;i<workPerScan;i++) {
-                if (!process(null)) return false;
+            int remaining=workPerScan;
+            while (remaining>0) {
+                int processed=processBatch(null,Math.min(remaining,claimSize));
+                if (processed==0) return false;
+                remaining-=processed;
             }
             return true;
         } catch (RejectedExecutionException busy) {
@@ -235,15 +247,31 @@ class CampaignQueueTasks {
     }
 
     boolean process(Long taskId) {
-        var claimed = budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> tx.execute(status -> claim(taskId)));
-        if (claimed==null) return false;
-        var task = claimed.task();
-        if (budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> covered(task))) return true;
-        var route = new CampaignRuntime.Route(task.campaign(),CampaignRuntime.Mode.REDIS_MQ,task.epoch(),"OPEN");
-        String error = apply(claimed,route);
-        if (error!=null) meters.counter("ai.campaign.projection.retry","reason",error).increment();
+        return processBatch(taskId,1)>0;
+    }
+
+    private record Result(Task task,String error) {}
+
+    private int processBatch(Long taskId,int limit) {
+        var wave = budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> tx.execute(status -> claim(taskId,limit)));
+        if (wave.isEmpty()) return 0;
+        var results=new ArrayList<Result>(wave.size());
+        // Redis is outside both transactions. Recheck coverage per task because a rebuild
+        // may have committed since this wave was claimed.
+        for (var claimed : wave) {
+            var task=claimed.task();
+            if (budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> covered(task))) continue;
+            var route=new CampaignRuntime.Route(task.campaign(),CampaignRuntime.Mode.REDIS_MQ,task.epoch(),"OPEN");
+            String error=apply(claimed,route);
+            if (error!=null) meters.counter("ai.campaign.projection.retry","reason",error).increment();
+            results.add(new Result(task,error));
+        }
+        if (results.isEmpty()) return wave.size();
         try {
-            finish(task,error);
+            budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> tx.execute(status -> {
+                for (var result : results) finish(result.task(),result.error());
+                return null;
+            }));
         } catch (RejectedExecutionException busy) {
             meters.counter("ai.campaign.projection.retry","reason","DB_BUDGET_BUSY").increment();
             throw busy;
@@ -251,7 +279,7 @@ class CampaignQueueTasks {
             meters.counter("ai.campaign.projection.retry","reason","DATABASE_UNAVAILABLE").increment();
             throw unavailable;
         }
-        return true;
+        return wave.size();
     }
 
     private String apply(Claimed claimed,CampaignRuntime.Route route) {
@@ -287,15 +315,15 @@ class CampaignQueueTasks {
 
     private void finish(Task task,String error) {
         int delay = "DB_BUDGET_BUSY".equals(error) ? 1 : Math.min(60,1<<Math.min(6,task.attempts()));
-        budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> db.update("""
+        db.update("""
                 UPDATE campaign_projection_task SET state=?,lease_until=NULL,last_error=?,
                        next_check_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3))
                  WHERE task_id=? AND state='RUNNING' AND lease_version=? AND lease_until>UTC_TIMESTAMP(3)
                 """,error==null ? "DONE" : "PENDING",error,delay,
-                task.id(),task.version()));
+                task.id(),task.version());
     }
 
-    private Claimed claim(Long taskId) {
+    private List<Claimed> claim(Long taskId,int limit) {
         String select = """
                 SELECT t.task_id,t.campaign_id,t.epoch,t.reservation_id,t.target,t.lease_version,t.attempts
                   FROM campaign_projection_task t WHERE t.state=? AND t.next_check_at<=UTC_TIMESTAMP(3)
@@ -306,20 +334,22 @@ class CampaignQueueTasks {
         List<Task> rows = List.of();
         for (String state : List.of("RUNNING","PENDING")) {
             String suffix = taskId == null ? "" : " AND task_id=?";
-            Object[] args = taskId == null ? new Object[]{state} : new Object[]{state,taskId};
-            rows = db.query(select+suffix+" ORDER BY next_check_at,task_id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            Object[] args = taskId == null ? new Object[]{state,limit} : new Object[]{state,taskId,limit};
+            rows = db.query(select+suffix+" ORDER BY next_check_at,task_id LIMIT ? FOR UPDATE SKIP LOCKED",
                     (r,i) -> new Task(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getString(5),
                             r.getLong(6)+1,r.getInt(7)+1),args);
             if (!rows.isEmpty()) break;
         }
-        if (rows.isEmpty()) return null;
-        var result = rows.get(0);
-        db.update("""
-                UPDATE campaign_projection_task SET state='RUNNING',lease_version=?,attempts=?,
-                       lease_until=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND,
-                       next_check_at=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND WHERE task_id=?
-                """,result.version(),result.attempts(),result.id());
-        return readBusiness(result);
+        var wave=new ArrayList<Claimed>(rows.size());
+        for (var result : rows) {
+            CampaignReservations.requireOne(db.update("""
+                    UPDATE campaign_projection_task SET state='RUNNING',lease_version=?,attempts=?,
+                           lease_until=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND,
+                           next_check_at=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND WHERE task_id=?
+                    """,result.version(),result.attempts(),result.id()));
+            wave.add(readBusiness(result));
+        }
+        return wave;
     }
 
     private boolean covered(Task task) {

@@ -1,6 +1,9 @@
 package com.lingcanvas.ai.campaign;
 
 import com.lingcanvas.ai.outbox.LocalEvents;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import java.time.Duration;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -43,6 +46,8 @@ class PurchaseController {
     private final CampaignDbBudget budget;
     private final CampaignRuntime runtime;
     private final CampaignQueue queue;
+    private final Cache<PurchaseReplay.Key,Saved> pending=Caffeine.newBuilder().maximumSize(10_000)
+            .expireAfterWrite(Duration.ofMillis(300)).build();
 
     PurchaseController(JdbcTemplate db, TransactionTemplate tx, LocalEvents events, ObjectMapper json,
                        CampaignOrders orders, CampaignReservations reservations, CampaignAdmission admission,
@@ -71,15 +76,15 @@ class PurchaseController {
     record Accepted(String requestId, String purchaseNo) {}
     record Status(String requestId, String purchaseNo, String orderNo, String orderStatus,
                   String fulfillmentStatus, Instant expireAt, long amountFen, long credits, String rejectionCode) {}
-    private record Saved(String number, long price, long credits, String mode, String state, String reason) {}
+    private record Saved(String number, long price, long credits, String mode, String state, String reason,long reservation) {}
 
     private Optional<Saved> find(long user, String key) {
         return db.query("""
-                SELECT p.purchase_no,p.snapshot->>'$.amountFen',p.snapshot->>'$.credits',p.admission_mode,i.state,i.reason
+                SELECT p.purchase_no,p.snapshot->>'$.amountFen',p.snapshot->>'$.credits',p.admission_mode,i.state,i.reason,i.reservation_id
                   FROM purchase_request p LEFT JOIN campaign_intent i
                     ON i.purchase_no=p.purchase_no AND i.reservation_id=p.reservation_id AND i.user_id=p.user_id
                  WHERE p.user_id=? AND p.request_id=?
-                """, (r, i) -> new Saved(r.getString(1),r.getLong(2),r.getLong(3),r.getString(4),r.getString(5),r.getString(6)),
+                """, (r, i) -> new Saved(r.getString(1),r.getLong(2),r.getLong(3),r.getString(4),r.getString(5),r.getString(6),r.getLong(7)),
                 user, key).stream().findFirst();
     }
 
@@ -181,7 +186,7 @@ class PurchaseController {
 
     private String persist(PurchaseReplay.Key key,Purchase request,long packageId,CampaignRuntime.Route route,
                            byte[] hash,CampaignQueueRedis.Hold hold) {
-        if (route != null) runtime.requireOpen(route);
+        if (route != null) route=runtime.requireOpen(route);
         if (hold != null) queue.guard(route,hold);
         Snapshot snapshot = db.query("""
                 SELECT version,price_fen,credits FROM credit_package
@@ -210,8 +215,8 @@ class PurchaseController {
             queue.enqueue(route,hold,key.user(),acceptedAt);
             events.append(CAMPAIGN_CONFIRM,no,no,new CampaignConfirm(no,reservation,Long.toString(route.campaign()),
                     Long.toString(route.epoch())),null);
-            // Acquire the shared counter last. A failed reservation rolls back the whole purchase.
-            runtime.reserveQueueSlot(route);
+            // Acquire the queue counter last. A failed reservation rolls back the whole purchase.
+            runtime.reserveQueueSlot(route,id(reservation));
         } else {
             Instant createBy = route != null ? reservations.reserve(snapshot,key.user(),no,reservation).toInstant(ZoneOffset.UTC) : null;
             events.append(CREATE,no,no,new Create(no,Long.toString(key.user()),request.orderType(),snapshot,reservation,createBy),null);
@@ -236,8 +241,19 @@ class PurchaseController {
 
     @GetMapping("/{requestId}")
     Status lookup(@RequestHeader(USER) long user, @PathVariable("requestId") String key) {
-        Saved saved = budget.call(CampaignDbBudget.Work.DETAIL, () -> find(user, key))
-                .orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "PURCHASE_NOT_FOUND"));
+        var identity=new PurchaseReplay.Key(user,key);
+        var saved=pending.getIfPresent(identity);
+        if (saved==null || runtime.recentlyCompleted(saved.reservation())) {
+            saved=budget.call(CampaignDbBudget.Work.DETAIL, () -> find(user,key))
+                    .orElseThrow(() -> new ResponseStatusException(NOT_FOUND,"PURCHASE_NOT_FOUND"));
+            if ("REDIS_MQ".equals(saved.mode()) && "QUEUED".equals(saved.state())) {
+                pending.put(identity,saved);
+            } else {
+                pending.invalidate(identity);
+            }
+        } else {
+            meters.counter("ai.campaign.lookup.queued.hits").increment();
+        }
         if ("REDIS_MQ".equals(saved.mode())) {
             if (saved.state()==null) {
                 LOG.error("Purchase is missing its queue intent purchase={}",saved.number());

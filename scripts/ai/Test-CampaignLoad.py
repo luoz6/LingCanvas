@@ -1,6 +1,8 @@
 """Local Compose only. Use expiring sessions for a throwaway channel and keep trade evidence."""
 import argparse
 import base64
+import csv
+import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -105,8 +107,15 @@ def queue_operation(campaign, action, key, method="POST", operation=None):
 
 def queue_drained(campaign, epoch, remaining, active):
     pending = sql(f"""
-        SELECT COUNT(*) FROM ai_campaign_db.campaign_projection_task
-         WHERE campaign_id={campaign} AND state IN ('PENDING','RUNNING');
+        SELECT (SELECT COUNT(*) FROM ai_campaign_db.campaign_projection_task
+                 WHERE campaign_id={campaign} AND state IN ('PENDING','RUNNING'))
+             OR NOT EXISTS (
+                 SELECT 1 FROM ai_campaign_db.campaign_admission_control a
+                 LEFT JOIN ai_campaign_db.campaign_queue_bucket b USING(campaign_id,epoch)
+                 WHERE a.campaign_id={campaign} AND a.epoch={epoch} AND a.queued=0
+                 GROUP BY a.campaign_id,a.bucket_count
+                 HAVING COUNT(b.bucket_no)=IF(a.bucket_count=1,0,a.bucket_count)
+                    AND COALESCE(SUM(b.queued),0)=0);
     """)
     if pending != "0":
         return False
@@ -194,7 +203,7 @@ def timer_sample(metric, tags=()):
         if response.status != 200:
             return None
         counts = {sample["statistic"]: sample["value"] for sample in json.load(response)["measurements"]}
-        return counts["COUNT"], counts["TOTAL_TIME"]
+        return counts["COUNT"], counts.get("TOTAL_TIME")
     except (OSError,http.client.HTTPException,KeyError,ValueError):
         return None
     finally:
@@ -203,6 +212,12 @@ def timer_sample(metric, tags=()):
 
 CAMPAIGN_TIMERS = {
     "pool_acquire": ("hikaricp.connections.acquire", ()),
+    "confirm_delivery_age": ("ai.campaign.confirm.delivery.age", ()),
+    "confirm_activity_wait": ("ai.campaign.confirm.wait", ()),
+    "confirm_transaction": ("ai.campaign.confirm.transaction", ()),
+    "confirm_commit": ("ai.campaign.confirm.commit", ()),
+    "confirm_busy": ("ai.campaign.confirm.busy", ()),
+    "confirm_redeliveries": ("ai.campaign.confirm.redeliveries", ()),
     "confirm_db_permit": ("ai.campaign.db.wait", ("work:CONFIRM",)),
     "confirm_stock_transaction": ("ai.campaign.confirm.stock", ()),
     "relay_claim_db": ("ai.outbox.db", ("phase:claim",)),
@@ -226,7 +241,9 @@ def timer_deltas(before, after):
         if end is None:
             continue
         start = before[name] or (0, 0)
-        if end[0] > start[0] and end[1] >= start[1]:
+        if end[1] is None:
+            results[name] = {"count": int(end[0] - start[0])}
+        elif end[0] > start[0] and end[1] >= start[1]:
             count = int(end[0] - start[0])
             results[name] = {"count": count, "mean_ms": round((end[1] - start[1]) * 1000 / count, 3)}
     return results
@@ -288,8 +305,8 @@ def seed_create_probe(count, business_id):
         SELECT package_id,version,price_fen,credits INTO @package,@version,@price,@credits
           FROM credit_package WHERE status='ACTIVE' ORDER BY package_id LIMIT 1;
         SET @deadline = UTC_TIMESTAMP(3)+INTERVAL 2 MINUTE;
-        INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-        VALUES ({business_id},@package,@version,UTC_TIMESTAMP(3),@deadline,'DRAFT',@price,1,1);
+        INSERT INTO campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+        VALUES ('MYSQL',{business_id},@package,@version,UTC_TIMESTAMP(3),@deadline,'DRAFT',@price,1,1);
         INSERT INTO purchase_request(purchase_no,user_id,request_id,payload_hash,order_type,package_id,snapshot,reservation_id)
         WITH RECURSIVE probes(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM probes WHERE n<{count})
         SELECT {business_id}+n,{business_id},CONCAT('relay-probe-',n),UNHEX(SHA2(CONCAT({business_id},'-',n),256)),
@@ -489,6 +506,45 @@ def monitor_order_backlog(campaign):
             poller.result()
 
 
+def jmeter_purchases(args, campaign, channel, users, headers, product, version, price, classify):
+    # Keep short-lived fixture sessions out of process arguments, JTLs and the repo.
+    java = Path(os.environ["JAVA_HOME"]) / "bin" / ("java.exe" if os.name == "nt" else "java")
+    plan = Path(__file__).with_name("CampaignPurchase.jmx")
+    with tempfile.TemporaryDirectory(prefix="campaign-jmeter-") as work:
+        buyers = Path(work) / "buyers.csv"
+        with buyers.open("w", encoding="ascii", newline="") as out:
+            writer = csv.writer(out)
+            for i in range(args.requests):
+                writer.writerow((i, headers(users[i])["token"]))
+        params = dict(buyers=buyers, workers=args.workers, qps=args.arrival_rate,
+                      port=GATEWAY_PORT, activity=campaign, product=product, version=version,
+                      price=price, channel=channel, sample_variables="idx,purchase,reason")
+        cmd = [str(java), "-jar", str(args.jmeter.resolve()), "-n", "-t", str(plan.resolve()),
+               "-l", "purchases.csv", "-j", "jmeter.log", *[f"-J{k}={v}" for k,v in params.items()]]
+        subprocess.run(cmd, cwd=work, check=True, timeout=args.duration + 180)
+        if " ERROR " in (Path(work) / "jmeter.log").read_text(encoding="utf-8", errors="replace"):
+            raise RuntimeError("JMeter reported a test plan error")
+        with (Path(work) / "purchases.csv").open(encoding="utf-8", newline="") as stream:
+            samples = list(csv.DictReader(stream))
+        if sorted(int(row["idx"]) for row in samples) != list(range(args.requests)):
+            raise RuntimeError("Missing or repeated JMeter request index")
+        results = []
+        for row in samples:
+            idx = int(row["idx"])
+            status = int(row["responseCode"]) if row["responseCode"].isdecimal() else 0
+            results.append(classify(status, {"purchaseNo": row["purchase"], "code": row["reason"]},
+                                    int(row["elapsed"]), users[idx], f"load-{campaign}-{idx}"))
+        first = min(int(r["timeStamp"]) for r in samples)
+        last = max(int(r["timeStamp"]) for r in samples)
+        completed = max(int(r["timeStamp"]) + int(r["elapsed"]) for r in samples)
+        span = (last - first) / 1000
+        print(json.dumps({"phase": "jmeter", "samples": len(samples), "send_span_s": span,
+                          "actual_qps": round((len(samples)-1)/span,2) if span else None}), flush=True)
+        # Exclude JVM startup and teardown while retaining any real post-response drain time.
+        now, wall = time.perf_counter(), time.time()
+        return results, now - (wall - first/1000), now - (wall - completed/1000)
+
+
 def run(args):
     campaign = 800_000_000_000_000_000 + secrets.randbelow(90_000_000_000_000_000)
     restart_campaign = campaign + 1
@@ -507,18 +563,26 @@ def run(args):
     sql(f"""
         INSERT INTO ai_local_auth.d_channel_data(id,code,token_secret)
         VALUES ({campaign},'{channel}','{base64.b64encode(secret).decode()}');
-        INSERT INTO ai_campaign_db.campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-        VALUES ({campaign},{package_id},{version},TIMESTAMPADD(SECOND,{start_delay},UTC_TIMESTAMP(3)),
+        INSERT INTO ai_campaign_db.campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+        VALUES ('{args.mode}',{campaign},{package_id},{version},TIMESTAMPADD(SECOND,{start_delay},UTC_TIMESTAMP(3)),
             TIMESTAMPADD(SECOND,{end_delay},UTC_TIMESTAMP(3)),'ACTIVE',{price},{args.stock},{args.stock}),
-          ({restart_campaign},{package_id},{version},TIMESTAMPADD(SECOND,{start_delay},UTC_TIMESTAMP(3)),
+          ('{args.mode if args.restart else "MYSQL"}',{restart_campaign},{package_id},{version},TIMESTAMPADD(SECOND,{start_delay},UTC_TIMESTAMP(3)),
             TIMESTAMPADD(SECOND,{end_delay},UTC_TIMESTAMP(3)),'ACTIVE',{price},1,1);
     """)
     prefix = args.redis_prefix
     try:
-        test_key = "AI_CAMPAIGN_QUEUE_TEST_KEY"
-        epoch = int(queue_operation(campaign, "prepare", test_key)["epoch"]) if args.mode == "REDIS_MQ" else None
-        if epoch and args.restart:
-            queue_operation(restart_campaign, "prepare", test_key)
+        def ready_epoch(activity):
+            value = sql(f"""
+                SELECT epoch FROM ai_campaign_db.campaign_runtime
+                 WHERE campaign_id={activity} AND mode='REDIS_MQ' AND state='OPEN';
+            """)
+            return int(value) if value else None
+
+        epoch = None
+        if args.mode == "REDIS_MQ":
+            epoch = wait_for("automatic Redis warmup", lambda: ready_epoch(campaign), timeout=30)
+            if args.restart:
+                wait_for("restart campaign warmup", lambda: ready_epoch(restart_campaign), timeout=30)
         payload = b"".join(redis_command("SETEX", f"{prefix}-user_login_{channel}_{user}", ttl,
                                           json.dumps({"id": str(user)})) for user in users)
         result = compose("exec", "-T", "redis", "redis-cli", "--pipe", data=payload)
@@ -544,10 +608,14 @@ def run(args):
                 THREAD.connection.close()
                 status, body = 0, None
             elapsed = round((time.perf_counter() - start) * 1000, 1)
+            result = classify(status, body, elapsed, user, key)
+            if activity == campaign and result[0] == "accepted":
+                schedule_poll(user, key, result[-1])
+            return result
+
+        def classify(status, body, elapsed, user, key):
             purchase = body.get("purchaseNo") if isinstance(body, dict) else None
             if status == 202 and isinstance(purchase, str) and purchase.isdecimal():
-                if activity == campaign:
-                    schedule_poll(user, key, purchase)
                 return "accepted", elapsed, user, key, purchase
             code = body.get("code") if isinstance(body, dict) else None
             if status == 429:
@@ -630,14 +698,19 @@ def run(args):
         with broker_outage(args.expire_in_queue, args.broker_pause_seconds) as broker_summary, \
                 monitor_order_backlog(campaign) as backlog, \
                 live_status_polling(args.live_poll_qps, poll_purchase) as (schedule_poll, live_poll_summary):
-            started = time.perf_counter()
-            with ThreadPoolExecutor(max_workers=args.workers) as pool:
-                if args.arrival_rate:
-                    results, missed = fixed_arrivals(pool,submit,campaign,args.requests,args.arrival_rate,args.workers)
-                else:
-                    results = list(pool.map(lambda i: submit(i, campaign), range(args.requests)))
-                    missed = Counter()
-            admitted_at = time.perf_counter()
+            if args.jmeter:
+                results, started, admitted_at = jmeter_purchases(
+                    args, campaign, channel, users, headers, package_id, version, price, classify)
+                missed = Counter()
+            else:
+                started = time.perf_counter()
+                with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                    if args.arrival_rate:
+                        results, missed = fixed_arrivals(pool,submit,campaign,args.requests,args.arrival_rate,args.workers)
+                    else:
+                        results = list(pool.map(lambda i: submit(i, campaign), range(args.requests)))
+                        missed = Counter()
+                admitted_at = time.perf_counter()
             totals = Counter(row[0] for row in results)
             accepted = [row for row in results if row[0] == "accepted"]
             accepted_numbers = {number: (user, key) for _, _, user, key, number in accepted}
@@ -899,10 +972,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--requests", type=int)
     parser.add_argument("--stock", type=int)
+    parser.add_argument("--jmeter", type=Path, help="ApacheJMeter.jar for a fixed-rate local purchase run (requires JAVA_HOME)")
     parser.add_argument("--workers", type=int, default=32)
     parser.add_argument("--redis-prefix", default="lingcanvas")
     parser.add_argument("--restart", action="store_true")
-    parser.add_argument("--mode", choices=("MYSQL", "REDIS_MQ"), default="MYSQL")
+    parser.add_argument("--mode", choices=("MYSQL", "REDIS_MQ"), default="REDIS_MQ")
     parser.add_argument("--compose-file", type=Path)
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--project")
@@ -927,16 +1001,18 @@ if __name__ == "__main__":
     parser.add_argument("--arrival-rate", type=int, metavar="QPS", help="submit at a fixed offered arrival rate")
     parser.add_argument("--duration", type=int, default=60, metavar="SECONDS")
     options = parser.parse_args()
+    if options.jmeter and (not options.arrival_rate or not options.jmeter.is_file() or not os.getenv("JAVA_HOME")
+                           or options.live_poll_qps or options.broker_pause_seconds or options.expire_in_queue
+                           or options.order_create_probes or options.outbox_probes):
+        parser.error("JMeter requires JAVA_HOME, an existing jar and --arrival-rate without live polling, outages or probes")
     if min(options.lookup_qps, options.gateway_port, options.campaign_port) < 1:
         parser.error("Ports and lookup QPS must be positive")
     if not 0 <= options.live_poll_qps <= 100:
         parser.error("Require 0 <= live poll QPS <= 100")
     if options.live_terminal_probes and (not options.live_poll_qps or options.expire_in_queue or options.sold_out_probes):
         parser.error("Live terminal probes require polling and are incompatible with expiry and sold-out probes")
-    if options.mode == "REDIS_MQ" and not all(os.environ.get(name) for name in
-                                              ("AI_INTERNAL_KEY", "AI_CAMPAIGN_QUEUE_TEST_KEY")):
-        parser.error("REDIS_MQ requires the local internal and campaign test keys in the environment")
-    if options.pause and (options.mode != "REDIS_MQ" or not os.environ.get("AI_CAMPAIGN_OPS_KEY")):
+    if options.pause and (options.mode != "REDIS_MQ" or not os.environ.get("AI_INTERNAL_KEY")
+                          or not os.environ.get("AI_CAMPAIGN_OPS_KEY")):
         parser.error("--pause requires REDIS_MQ and the local campaign operations key")
     if not 0 <= options.sold_out_probes <= 10000:
         parser.error("Require 0 <= sold-out probes <= 10000")

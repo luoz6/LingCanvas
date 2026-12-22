@@ -122,7 +122,7 @@ class CatalogController {
             throw new ResponseStatusException(BAD_REQUEST,"INVALID_CAMPAIGN_CURSOR");
         }
         if (limit==100 && afterStartAt==null && !availableOnly && !firstPageTtl.isZero()) {
-            return withAdmission(firstPage.get(true, ignored -> loadFirstPage()).response());
+            return withAdmission(firstPage.get(true, ignored -> readCampaigns(100,null,null,false)).response());
         }
         LocalDateTime start=null;
         Long number=null;
@@ -137,46 +137,41 @@ class CatalogController {
                 throw new ResponseStatusException(BAD_REQUEST,"INVALID_CAMPAIGN_CURSOR");
             }
         }
-        return withAdmission(readCampaigns(limit, start, number, availableOnly));
+        return withAdmission(readCampaigns(limit, start, number, availableOnly).response());
     }
 
-    private CampaignPage loadFirstPage() {
-        long started = System.nanoTime();
-        var response = readCampaigns(100, null, null, false);
-        long checked = System.nanoTime();
-        Duration ttl = firstPageTtl.minusNanos(checked - started);
-        Instant now = Instant.now();
-        for (Campaign row : response.getBody()) {
-            Duration remaining = Duration.between(now, row.endAt());
-            if (remaining.compareTo(ttl) < 0) ttl = remaining;
-        }
-        return new CampaignPage(response, checked + (ttl.isNegative() ? 0 : ttl.toNanos()));
-    }
-
-    private ResponseEntity<List<Campaign>> readCampaigns(int limit, LocalDateTime start, Long number, boolean availableOnly) {
+    private CampaignPage readCampaigns(int limit, LocalDateTime start, Long number, boolean availableOnly) {
         if (!campaignReads.tryAcquire()) {
             meters.counter("ai.campaign.catalog.busy").increment();
             throw new ResponseStatusException(TOO_MANY_REQUESTS,"CAMPAIGN_BUSY");
         }
         List<Campaign> rows;
+        // Measure remaining lifetime with the same database clock that filters the page.
+        long started=System.nanoTime();
+        var ttl=new java.util.concurrent.atomic.AtomicLong(firstPageTtl.toNanos());
         try {
             rows=budget.call(CampaignDbBudget.Work.CATALOG, () -> meters.timer("ai.campaign.catalog.query").record(() -> db.query("""
-                SELECT c.campaign_id,c.package_id,c.package_version,c.price_fen,p.credits,c.start_at,c.end_at,c.available
+                SELECT c.campaign_id,c.package_id,c.package_version,c.price_fen,p.credits,c.start_at,c.end_at,c.available,
+                       TIMESTAMPDIFF(MICROSECOND,UTC_TIMESTAMP(3),c.end_at)
                   FROM campaign c JOIN credit_package p ON p.package_id=c.package_id AND p.version=c.package_version
                  WHERE c.status='ACTIVE' AND p.status='ACTIVE' AND c.end_at>UTC_TIMESTAMP(3)
                    AND (NOT ? OR c.available>0)
                    AND (? IS NULL OR c.start_at>? OR (c.start_at=? AND c.campaign_id>?))
                  ORDER BY c.start_at,c.campaign_id LIMIT ?
-                """,(r,i)->new Campaign(r.getString(1),r.getString(2),r.getLong(3),r.getLong(4),r.getLong(5),
-                r.getObject(6,LocalDateTime.class).toInstant(ZoneOffset.UTC),r.getObject(7,LocalDateTime.class).toInstant(ZoneOffset.UTC),r.getInt(8),true),
+                """,(r,i)->{
+                    if (i<limit) ttl.accumulateAndGet(java.util.concurrent.TimeUnit.MICROSECONDS.toNanos(r.getLong(9)),Math::min);
+                    return new Campaign(r.getString(1),r.getString(2),r.getLong(3),r.getLong(4),r.getLong(5),
+                r.getObject(6,LocalDateTime.class).toInstant(ZoneOffset.UTC),r.getObject(7,LocalDateTime.class).toInstant(ZoneOffset.UTC),r.getInt(8),true);
+                },
                 availableOnly,number,start,start,number,limit+1)));
         } finally {
             campaignReads.release();
         }
-        if (rows.size()<=limit) return ResponseEntity.ok(List.copyOf(rows));
+        long expires=started+ttl.get();
+        if (rows.size()<=limit) return new CampaignPage(ResponseEntity.ok(List.copyOf(rows)),expires);
         var last=rows.get(limit-1);
-        return ResponseEntity.ok().header("X-Next-Campaign-Start",last.startAt().toString())
-                .header("X-Next-Campaign-Id",last.campaignId()).body(List.copyOf(rows.subList(0,limit)));
+        return new CampaignPage(ResponseEntity.ok().header("X-Next-Campaign-Start",last.startAt().toString())
+                .header("X-Next-Campaign-Id",last.campaignId()).body(List.copyOf(rows.subList(0,limit))),expires);
     }
 
     private ResponseEntity<List<Campaign>> withAdmission(ResponseEntity<List<Campaign>> page) {

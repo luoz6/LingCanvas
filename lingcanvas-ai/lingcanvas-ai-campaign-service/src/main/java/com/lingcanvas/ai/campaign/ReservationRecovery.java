@@ -7,6 +7,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.LinkedHashSet;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -160,24 +161,49 @@ class ReservationRecovery {
         });
     }
 
-    private List<Due> claim() {
-        record Locator(long reservation,long campaign) {}
-        var due=db.query("""
+    record Locator(long reservation,long campaign) {}
+
+    List<Locator> candidates() {
+        // A terminal message cannot establish the first binding. Reserve a quarter of each
+        // page for those lookups while continuing to drain the oldest ordinary checks.
+        int limit=RecoveryScheduling.BATCH_SIZE;
+        var due=new LinkedHashSet<>(db.query("""
+                SELECT r.reservation_id,r.campaign_id FROM campaign_reservation r FORCE INDEX (ix_terminal_binding)
+                  JOIN campaign_runtime c ON c.campaign_id=r.campaign_id
+                 WHERE r.status='RESERVED' AND r.unverified_order_no IS NOT NULL AND r.order_no IS NULL
+                   AND r.next_check_at<=UTC_TIMESTAMP(3) AND c.freeze_t3=FALSE
+                 ORDER BY r.next_check_at,r.reservation_id LIMIT ?
+                """,(r,i) -> new Locator(r.getLong(1),r.getLong(2)),limit/4));
+        due.addAll(db.query("""
                 SELECT r.reservation_id,r.campaign_id FROM campaign_reservation r FORCE INDEX (ix_reservation_check)
                   JOIN campaign_runtime c ON c.campaign_id=r.campaign_id
                  WHERE r.status='RESERVED' AND r.next_check_at<=UTC_TIMESTAMP(3) AND c.freeze_t3=FALSE
                  ORDER BY r.next_check_at,r.reservation_id LIMIT ?
-                """,(r,i) -> new Locator(r.getLong(1),r.getLong(2)),RecoveryScheduling.BATCH_SIZE);
-        var claimed=new ArrayList<Due>(due.size());
-        for (var candidate : due) {
-            var row=tx.execute(status -> claim(candidate.reservation(),candidate.campaign()));
-            if (row!=null) claimed.add(row);
-        }
-        return claimed;
+                """,(r,i) -> new Locator(r.getLong(1),r.getLong(2)),limit));
+        return due.stream().limit(limit).toList();
+    }
+
+    private List<Due> claim() {
+        var due=candidates();
+        if (due.isEmpty()) return List.of();
+        // One short claim transaction per page. Lock runtimes in a stable order before
+        // taking any reservation locks. All Order RPCs run after the page commits.
+        return tx.execute(status -> {
+            var frozen=new java.util.HashSet<Long>();
+            due.stream().map(Locator::campaign).distinct().sorted().forEach(campaign -> {
+                if (runtime.share(campaign).freezeTerminal()) frozen.add(campaign);
+            });
+            var claimed=new ArrayList<Due>(due.size());
+            for (var candidate : due) {
+                if (frozen.contains(candidate.campaign())) continue;
+                var row=claim(candidate.reservation(),candidate.campaign());
+                if (row!=null) claimed.add(row);
+            }
+            return claimed;
+        });
     }
 
     private Due claim(long reservation,long campaign) {
-        if (runtime.share(campaign).freezeTerminal()) return null;
         var rows=db.query("""
                 SELECT purchase_no,user_id,create_by,created_at FROM campaign_reservation
                  WHERE reservation_id=? AND campaign_id=? AND status='RESERVED' AND next_check_at<=UTC_TIMESTAMP(3)

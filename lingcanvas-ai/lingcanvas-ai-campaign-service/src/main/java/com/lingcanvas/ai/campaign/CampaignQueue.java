@@ -31,7 +31,7 @@ class CampaignQueue {
         this.enabled = enabled && "local".equals(environment);
     }
 
-    boolean enabled() { return enabled; }
+    boolean testWarmupEnabled() { return enabled; }
 
     static ResponseStatusException unknown() {
         return new ResponseStatusException(SERVICE_UNAVAILABLE,"PURCHASE_RESULT_UNKNOWN");
@@ -40,7 +40,7 @@ class CampaignQueue {
     record Admission(CampaignQueueRedis.Hold hold,boolean replay) {}
 
     Admission admit(CampaignRuntime.Route route,PurchaseReplay.Key key,byte[] hash,PurchaseController.Purchase quote) {
-        if (!enabled || !route.open()) throw unavailable();
+        if (!route.open()) throw unavailable();
         var hold = new CampaignQueueRedis.Hold(newId(),newId());
         CampaignQueueRedis.Result result;
         try {
@@ -74,10 +74,11 @@ class CampaignQueue {
     void enqueue(CampaignRuntime.Route route,CampaignQueueRedis.Hold hold,long user,LocalDateTime now) {
         db.update("""
                 INSERT INTO campaign_intent(reservation_id,purchase_no,campaign_id,user_id,epoch,state,
-                                            accepted_at,confirm_by,create_by,next_check_at)
-                VALUES (?,?,?,?,?,'QUEUED',?,?,?,?)
+                                            accepted_at,confirm_by,create_by,next_check_at,queue_bucket)
+                VALUES (?,?,?,?,?,'QUEUED',?,?,?,?,?)
                 """,id(hold.reservation()),id(hold.purchase()),route.campaign(),user,route.epoch(),now,
-                now.plusSeconds(30),now.plusSeconds(120),now.plusSeconds(5));
+                now.plusSeconds(30),now.plusSeconds(120),now.plusSeconds(5),
+                route.buckets()==1 ? null : Math.floorMod(id(hold.reservation()),route.buckets()));
     }
 
     void reclaim(CampaignRuntime.Route route,CampaignQueueRedis.Hold hold) {

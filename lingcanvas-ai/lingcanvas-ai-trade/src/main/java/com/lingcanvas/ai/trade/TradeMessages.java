@@ -71,11 +71,17 @@ public record TradeMessages(RocketTransport transport, LocalEvents events, Objec
 
     public <T> PushConsumer listen(String group, String topic, Class<T> type, BiConsumer<T,Runnable> databaseBudget,
                                    BiConsumer<T, String> apply,Runnable onDelivery) throws ClientException {
+        return listen(group,topic,type,databaseBudget,apply,message -> onDelivery.run());
+    }
+
+    public <T> PushConsumer listen(String group, String topic, Class<T> type, BiConsumer<T,Runnable> databaseBudget,
+                                   BiConsumer<T, String> apply,
+                                   Consumer<org.apache.rocketmq.client.apis.message.MessageView> onDelivery) throws ClientException {
         ObjectReader reader = json.readerFor(JsonNode.class)
                 .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         return transport.subscribe(group, Map.of(topic, FilterExpression.SUB_ALL), message -> {
-            onDelivery.run();
+            onDelivery.accept(message);
             String eventId;
             String trace;
             T value;

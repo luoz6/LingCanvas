@@ -49,6 +49,66 @@ class OutboxRelayTest {
         db.update("DELETE FROM outbox_event WHERE biz_id='42' AND topic IN ('relay-test','ai-order-create','ai-campaign-confirm','relay-priority')");
     }
 
+    @Test
+    void singleBatchWorkerDrainsCoreEvenWithNoPurchases() throws Exception {
+        var first=insert("relay-priority");
+        var second=insert("relay-priority");
+        var done=new CountDownLatch(2);
+        doAnswer(call -> { done.countDown(); return null; })
+                .when(transport).publish(eq("relay-priority"),any(),any(),any());
+        try (var relay=new OutboxRelay(db,tx,transport,keys -> java.util.Map.of(),new SimpleMeterRegistry(),1,1,8)) {
+            relay.wake();
+            assertTrue(done.await(5,TimeUnit.SECONDS));
+        }
+        assertEquals("SENT/1/1",state(first));
+        assertEquals("SENT/1/1",state(second));
+    }
+
+    @Test
+    void batchDispatchDoesNotWaitForFirstAckAndFencesLateSuccess() throws Exception {
+        String slow=insert("ai-order-create"), fast=insert("ai-order-create"), failed=insert("ai-order-create");
+        var waiting=new CompletableFuture<Void>();
+        var sent=new CountDownLatch(3);
+        doAnswer(call -> {
+            String body=new String(call.getArgument(2,byte[].class),java.nio.charset.StandardCharsets.UTF_8);
+            sent.countDown();
+            if (body.contains(slow)) return waiting;
+            if (body.contains(failed)) return CompletableFuture.failedFuture(new java.io.IOException());
+            return CompletableFuture.completedFuture(null);
+        }).when(transport).publishAsync(anyString(),anyString(),any(),any(),any());
+        try (var relay=new OutboxRelay(db,tx,transport,keys -> java.util.Map.of(),new SimpleMeterRegistry(),1,1,8)) {
+            relay.wake();
+            try {
+                assertTrue(sent.await(5,TimeUnit.SECONDS));
+                long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
+                while ((!state(fast).startsWith("SENT") || !state(failed).startsWith("PENDING")) && System.nanoTime()<until) {
+                    Thread.sleep(10);
+                }
+                assertEquals("SENT/1/1",state(fast));
+                assertEquals("PENDING/1/1",state(failed));
+                assertEquals("SENDING/1/1",state(slow));
+                expire(slow);
+                assertEquals(slow,b.claim(1,false,true).events().get(0).id());
+            } finally {
+                waiting.complete(null);
+            }
+        }
+        assertEquals("SENDING/2/1",state(slow));
+    }
+
+    @Test
+    void expiredDeadlineBetweenBatchClaimAndStartDoesNotSend() throws Exception {
+        var id=insert("ai-campaign-confirm");
+        try (var relay=relay(1,keys -> java.util.Map.of(keys.get(0),
+                new OutboxDeadlines.Resolution(LocalDateTime.now().plusDays(1),false)))) {
+            var batch=relay.claim(8,false,false,true);
+            var expired=batch.events().get(0).withDeadline(LocalDateTime.of(2000,1,1,0,0));
+            relay.sendBatch(new OutboxRelay.ClaimBatch(java.util.List.of(expired),true,batch.sampledAt(),batch.now()));
+            assertEquals("FAILED/1/0",state(id));
+            verifyNoInteractions(transport);
+        }
+    }
+
     private String insert() {
         return insert("relay-test");
     }

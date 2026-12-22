@@ -14,6 +14,9 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
@@ -49,6 +52,7 @@ public final class OutboxRelay implements AutoCloseable {
     private final ExecutorService workers;
     private final List<Slot> slots;
     private final Semaphore database;
+    private final int purchaseBatch;
     private volatile boolean closed;
     private boolean started;
 
@@ -61,13 +65,22 @@ public final class OutboxRelay implements AutoCloseable {
 
     private record Policy(int leaseSeconds, int timeoutSeconds, String tag) {}
     private record SendWindow(long sampledAtNanos, Long remainingMicros) {}
-    record ClaimBatch(List<Event> events, boolean examinedRows) {}
+    record ClaimBatch(List<Event> events, boolean examinedRows, long sampledAt, LocalDateTime now) {}
     private static final Policy CONFIRM_POLICY = new Policy(8, 3, "confirm");
     private static final Policy CREATE_POLICY = new Policy(15, 5, "create");
     private static final Policy DEFAULT_POLICY = new Policy(60, 0, "other");
 
     OutboxRelay(JdbcTemplate jdbc, TransactionTemplate tx, RocketTransport transport,
                 OutboxDeadlines deadlines, MeterRegistry meters, int senders, int dbOperations) {
+        this(jdbc,tx,transport,deadlines,meters,senders,dbOperations,1);
+    }
+
+    OutboxRelay(JdbcTemplate jdbc, TransactionTemplate tx, RocketTransport transport,
+                OutboxDeadlines deadlines, MeterRegistry meters, int senders, int dbOperations, int purchaseBatch) {
+        if (purchaseBatch < 1 || purchaseBatch > MAX_SWEEP || purchaseBatch * senders > 128) {
+            throw new IllegalArgumentException("Invalid Outbox purchase batch");
+        }
+        this.purchaseBatch = purchaseBatch;
         if (senders < 1 || senders > MAX_SWEEP || dbOperations < 1 || dbOperations > senders) {
             throw new IllegalArgumentException("Invalid Outbox worker or database budget");
         }
@@ -115,6 +128,9 @@ public final class OutboxRelay implements AutoCloseable {
             try {
                 while (!closed) {
                     wake.acquire();
+                    // Coalesce commit notifications only on idle purchase workers. A backlog
+                    // drains without this delay and the reserved CORE worker never sleeps here.
+                    if (purchaseBatch>1 && !reserved && slots.size()>1) Thread.sleep(40);
                     signalled.set(false);
                     drain();
                 }
@@ -123,19 +139,32 @@ public final class OutboxRelay implements AutoCloseable {
             }
         }
 
-        private void drain() {
+        private void drain() throws InterruptedException {
             try {
                 for (int i = 0; i < MAX_SWEEP && !closed; i++) {
-                    var batch = claim(1, reserved, expiredFirst);
+                    // With a single worker, check CORE between waves. Otherwise slot zero owns CORE.
+                    boolean bulk = purchaseBatch > 1 && !reserved;
+                    boolean examinedCore=false;
+                    if (bulk && slots.size()==1) {
+                        var core=claim(1,true,expiredFirst);
+                        examinedCore=core.examinedRows();
+                        if (!core.events().isEmpty()) {
+                            var event=core.events().get(0);
+                            if (closed) releaseUnstarted(event);
+                            else send(event);
+                        }
+                        if (closed) return;
+                    }
+                    var batch = claim(bulk ? purchaseBatch : 1, reserved, expiredFirst, bulk);
                     expiredFirst = !expiredFirst;
-                    if (!batch.examinedRows()) return;
+                    if (!batch.examinedRows() && !examinedCore) return;
                     if (batch.events().isEmpty()) continue;
-                    Event event = batch.events().get(0);
-                    if (closed) {
-                        releaseUnstarted(event);
+                    if (closed && !bulk) {
+                        batch.events().forEach(OutboxRelay.this::releaseUnstarted);
                         return;
                     }
-                    send(event);
+                    if (bulk) sendBatch(batch);
+                    else send(batch.events().get(0));
                 }
                 if (!closed) signal();
             } catch (RuntimeException failure) {
@@ -144,14 +173,18 @@ public final class OutboxRelay implements AutoCloseable {
         }
     }
 
-    // Each running slot claims one event. The only work queued by wake() is a scan signal.
+    // A slot claims only when its previous wave has completely drained.
     ClaimBatch claim(int limit, boolean reserved, boolean expiredFirst) {
+        return claim(limit,reserved,expiredFirst,false);
+    }
+
+    ClaimBatch claim(int limit, boolean reserved, boolean expiredFirst, boolean purchaseOnly) {
         return inDatabase("claim", () -> tx.execute(status -> {
             int expiredLimit = limit == 1 ? (expiredFirst ? 1 : 0) : limit / 2;
-            var candidates = new ArrayList<>(select(true, reserved, expiredLimit));
-            candidates.addAll(select(false, reserved, limit - candidates.size()));
-            if (candidates.isEmpty() && !expiredFirst) candidates.addAll(select(true, reserved, limit));
-            if (candidates.isEmpty()) return new ClaimBatch(List.of(),false);
+            var candidates = new ArrayList<>(select(true, reserved, purchaseOnly, expiredLimit));
+            candidates.addAll(select(false, reserved, purchaseOnly, limit - candidates.size()));
+            if (candidates.isEmpty() && !expiredFirst) candidates.addAll(select(true, reserved, purchaseOnly, limit));
+            if (candidates.isEmpty()) return new ClaimBatch(List.of(),false,0,null);
 
             var eligible = new ArrayList<Event>(limit);
             for (Event event : candidates) {
@@ -161,6 +194,7 @@ public final class OutboxRelay implements AutoCloseable {
             }
             var cutoffs = deadlines.find(eligible.stream().map(e -> new OutboxDeadlines.Key(e.topic(),e.key()))
                     .distinct().toList());
+            long sampledAt=System.nanoTime();
             var now = jdbc.queryForObject("SELECT UTC_TIMESTAMP(3)", LocalDateTime.class);
             var batch = new ArrayList<Event>(limit);
             for (Event row : eligible) {
@@ -181,7 +215,23 @@ public final class OutboxRelay implements AutoCloseable {
                     batch.add(event);
                 }
             }
-            if (!batch.isEmpty()) {
+            if (purchaseOnly && !batch.isEmpty()) {
+                // Claim and start in one commit. The monotonic timer includes the commit and any
+                // earlier sends, so a slow wave cannot start an attempt outside its DB time budget.
+                var args=new ArrayList<Object>();
+                Collections.addAll(args,owner,CONFIRM,CONFIRM_POLICY.leaseSeconds(),CREATE_POLICY.leaseSeconds());
+                for (var event : batch) {
+                    Collections.addAll(args,event.id(),event.version()-1,event.previousState(),event.previousOwner(),event.attempt()-1);
+                }
+                String guard=String.join(" OR ",Collections.nCopies(batch.size(),
+                        "(event_id=? AND lease_version=? AND state=? AND owner <=> ? AND attempts=?)"));
+                int changed=jdbc.update("""
+                        UPDATE outbox_event SET state='SENDING',owner=?,lease_version=lease_version+1,
+                               attempts=attempts+1,lease_until=TIMESTAMPADD(SECOND,IF(topic=?,?,?),UTC_TIMESTAMP(3))
+                         WHERE
+                        """+guard,args.toArray());
+                if (changed!=batch.size()) throw new IllegalStateException("Outbox claim changed under row lock");
+            } else if (!batch.isEmpty()) {
                 jdbc.batchUpdate("""
                         UPDATE outbox_event SET state='SENDING', owner=?, lease_version=?,
                                lease_until=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3))
@@ -196,8 +246,91 @@ public final class OutboxRelay implements AutoCloseable {
                     stmt.setString(7, e.previousState());
                 });
             }
-            return new ClaimBatch(batch,true);
+            return new ClaimBatch(batch,true,sampledAt,now);
         }));
+    }
+
+    private record Receipt(Event event, Throwable failure) {}
+
+    // Lock by primary key before sampling MySQL time. A delayed ACK cannot cross a takeover.
+    private List<Event> lockOwned(List<Event> events) {
+        var byId=new HashMap<String,Event>();
+        var args=new ArrayList<Object>();
+        args.add(owner);
+        for (var e : events) {
+            byId.put(e.id(),e);
+            Collections.addAll(args,e.id(),e.version());
+        }
+        return jdbc.query("""
+                SELECT event_id FROM outbox_event FORCE INDEX (PRIMARY)
+                 WHERE owner=? AND state='SENDING' AND (
+                """+String.join(" OR ",Collections.nCopies(events.size(),"(event_id=? AND lease_version=?)"))+") ORDER BY event_id FOR UPDATE",
+                (rs,i) -> byId.get(rs.getString(1)),args.toArray());
+    }
+
+    void sendBatch(ClaimBatch window) throws InterruptedException {
+        // At most one completion per event. Only the owning slot touches JDBC.
+        var replies=new ArrayBlockingQueue<Receipt>(window.events().size());
+        int pending=0;
+        for (var e : window.events()) {
+            var policy=policy(e);
+            var elapsed=Duration.ofNanos(System.nanoTime()-window.sampledAt());
+            var timeout=Duration.ofSeconds(policy.timeoutSeconds());
+            if (e.deadline()!=null) {
+                var remaining=Duration.between(window.now(),e.deadline()).minus(elapsed);
+                if (remaining.compareTo(timeout)<0) timeout=remaining;
+            }
+            if (closed || timeout.isNegative() || timeout.isZero()
+                    || elapsed.plus(timeout).compareTo(Duration.ofSeconds(policy.leaseSeconds()))>=0) {
+                abandonUnsentDeadline(e);
+                continue;
+            }
+            var timer=Timer.start(meters);
+            pending++;
+            try {
+                transport.publishAsync(e.topic(),e.key(),e.json().getBytes(StandardCharsets.UTF_8),e.deliverAt(),timeout)
+                        .whenComplete((ack,failure) -> {
+                            replies.add(new Receipt(e,failure));
+                            timer.stop(meters.timer("ai.outbox.publish","topic",policy.tag(),
+                                    "outcome",failure==null ? "sent" : "failed"));
+                        });
+            } catch (RuntimeException failure) {
+                replies.add(new Receipt(e,failure));
+                timer.stop(meters.timer("ai.outbox.publish","topic",policy.tag(),"outcome","failed"));
+            }
+        }
+        while (pending>0) {
+            var receipts=new ArrayList<Receipt>();
+            receipts.add(replies.take());
+            long until=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(5);
+            while (receipts.size()<pending) {
+                var next=replies.poll(Math.max(0,until-System.nanoTime()),TimeUnit.NANOSECONDS);
+                if (next==null) break;
+                receipts.add(next);
+            }
+            pending-=receipts.size();
+            var sent=receipts.stream().filter(r -> r.failure()==null).map(Receipt::event).toList();
+            if (!sent.isEmpty()) finishBatch(sent);
+            for (var receipt : receipts) {
+                if (receipt.failure()!=null) recordFailure(receipt.event(),receipt.failure());
+            }
+        }
+    }
+
+    private void finishBatch(List<Event> sent) {
+        int changed=inDatabase("finish",() -> tx.execute(status -> {
+            var locked=lockOwned(sent);
+            if (locked.isEmpty()) return 0;
+            var args=new ArrayList<Object>();
+            args.add(owner);
+            for (var e : locked) Collections.addAll(args,e.id(),e.version());
+            return jdbc.update("""
+                    UPDATE outbox_event SET state='SENT',owner=NULL,lease_until=NULL,last_error=NULL
+                     WHERE owner=? AND state='SENDING' AND lease_until>UTC_TIMESTAMP(3)
+                       AND (
+                    """+String.join(" OR ",Collections.nCopies(locked.size(),"(event_id=? AND lease_version=?)"))+")",args.toArray());
+        }));
+        if (changed<sent.size()) meters.counter("ai.outbox.late.acks","topic","batch").increment(sent.size()-changed);
     }
 
     private String invalidPurchase(Event event) {
@@ -236,13 +369,13 @@ public final class OutboxRelay implements AutoCloseable {
     }
 
     // Separate ordered indexes keep SKIP LOCKED scans from locking an entire sorted backlog.
-    private List<Event> select(boolean expired, boolean reserved, int limit) {
+    private List<Event> select(boolean expired, boolean reserved, boolean purchaseOnly, int limit) {
         if (limit == 0) return List.of();
-        String index = expired ? (reserved ? "ix_class_lease" : "ix_lease")
-                               : (reserved ? "ix_class_ready" : "ix_ready");
+        String index = expired ? (reserved || purchaseOnly ? "ix_class_lease" : "ix_lease")
+                               : (reserved || purchaseOnly ? "ix_class_ready" : "ix_ready");
         String time = expired ? "lease_until" : "next_send_at";
         String state = expired ? "SENDING" : "PENDING";
-        String dispatchFilter = reserved ? "dispatch_class='CORE' AND " : "";
+        String dispatchFilter = reserved ? "dispatch_class='CORE' AND " : purchaseOnly ? "dispatch_class='PURCHASE' AND " : "";
         return jdbc.query("""
                 SELECT event_id,topic,biz_id,payload,deliver_at,lease_version,attempts,owner,state,created_at
                   FROM outbox_event FORCE INDEX (%s) WHERE %sstate=? AND %s<=UTC_TIMESTAMP(3)
@@ -357,13 +490,13 @@ public final class OutboxRelay implements AutoCloseable {
         whileOwned(event,"finish", () -> jdbc.update("""
                 UPDATE outbox_event SET state=IF(?<=UTC_TIMESTAMP(3),'FAILED','PENDING'),
                        last_error=IF(?<=UTC_TIMESTAMP(3),'DEADLINE_EXPIRED',last_error),
-                       next_send_at=?,attempts=attempts-1,owner=NULL,lease_until=NULL
+                       next_send_at=UTC_TIMESTAMP(3),attempts=attempts-1,owner=NULL,lease_until=NULL
                  WHERE event_id=? AND state='SENDING' AND owner=? AND lease_version=?
                    AND attempts=? AND lease_until>UTC_TIMESTAMP(3)
-                """,event.deadline(),event.deadline(),event.deadline(),event.id(),owner,event.version(),event.attempt()),0);
+                """,event.deadline(),event.deadline(),event.id(),owner,event.version(),event.attempt()),0);
     }
 
-    private void recordFailure(Event event, Exception failure) {
+    private void recordFailure(Event event, Throwable failure) {
         long backoffMs = CONFIRM.equals(event.topic())
                 ? 1_000L * (1L << Math.min(2,event.attempt()-1)) - java.util.concurrent.ThreadLocalRandom.current().nextLong(250)
                 : 1_000L * (1L << Math.min(9,event.attempt()));

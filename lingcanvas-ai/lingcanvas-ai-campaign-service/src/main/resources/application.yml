@@ -20,6 +20,7 @@ management:
         include: health,metrics
 ai:
   outbox:
+    purchase-batch: ${AI_CAMPAIGN_OUTBOX_BATCH:8}
     senders: ${AI_CAMPAIGN_OUTBOX_SENDERS:1}
     db-operations: ${AI_CAMPAIGN_OUTBOX_DB_OPERATIONS:1}
     scan-ms: ${AI_CAMPAIGN_OUTBOX_SCAN_MS:2000}

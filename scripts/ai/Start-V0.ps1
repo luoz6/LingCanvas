@@ -19,7 +19,7 @@ try {
     if ($LASTEXITCODE) { throw 'Outbox dispatch index upgrade failed.' }
     docker @composeArgs stop campaign
     if ($LASTEXITCODE) { throw 'Could not stop Campaign before the queue migration.' }
-    Get-Content -Raw -Encoding utf8 sql/ai/29-campaign-queue.sql,sql/ai/30-campaign-stock-flow.sql,sql/ai/31-campaign-projection-backlog.sql,sql/ai/32-campaign-rebuild.sql,sql/ai/33-campaign-admission-control.sql,sql/ai/34-campaign-recovery.sql |
+    Get-Content -Raw -Encoding utf8 sql/ai/29-campaign-queue.sql,sql/ai/30-campaign-stock-flow.sql,sql/ai/31-campaign-projection-backlog.sql,sql/ai/32-campaign-rebuild.sql,sql/ai/33-campaign-admission-control.sql,sql/ai/34-campaign-recovery.sql,sql/ai/35-campaign-queue-buckets.sql,sql/ai/36-campaign-default-redis-mq.sql |
         docker @composeArgs exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot'
     if ($LASTEXITCODE) { throw 'Campaign queue migration failed.' }
     if (Select-String -LiteralPath deploy/ai/.env -Pattern '^AI_CATALOG_CACHE_ENABLED=true$' -Quiet) {

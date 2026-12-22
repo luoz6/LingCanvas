@@ -16,5 +16,8 @@ management:
       exposure:
         include: health
 ai:
+  outbox:
+    senders: ${AI_ORDER_OUTBOX_SENDERS:1}
+    db-operations: ${AI_ORDER_OUTBOX_DB_OPERATIONS:1}
   rocketmq:
     endpoints: ${AI_MQ_ENDPOINTS:127.0.0.1:18081}

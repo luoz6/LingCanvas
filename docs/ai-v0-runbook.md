@@ -213,7 +213,11 @@ Campaign 默认使用 5 个连接、1 个发送线程和 2 秒扫描间隔。基
 
 [29-campaign-queue.sql](../sql/ai/29-campaign-queue.sql) 为已有活动补 `MYSQL` 运行记录，通过数据库触发器为新增活动建立同事务的运行记录。新版启动前，`Start-V0.ps1` 停止 Campaign 并迁移活动库。已有发布库需先执行迁移。交易 Redis 使用独立卷、AOF 和 `noeviction`，内存上限由 `AI_CAMPAIGN_REDIS_MEMORY` 配置，默认 128 MiB。
 
-隔离环境使用 `AI_ENV=local`、`AI_CAMPAIGN_QUEUE_TEST_ENABLED=true` 和独立的 `AI_CAMPAIGN_QUEUE_TEST_KEY`。对尚未开场且从未交易的活动调用 `POST /internal/campaign-queue/{campaignId}/prepare`，同时携带 `X-AI-Internal` 和 `X-Campaign-Ops-Key`。预热读取主库活动和套餐，在 Redis 核对初始库存与代次后开放该活动。预热失败的 `PREPARING` 活动需核对后另建测试场次，避免覆写可疑 Redis 库存。发布 Compose 将测试入口关闭。
+**新建秒杀活动默认使用 REDIS_MQ**。已有库在完成 35 后应用 [36-campaign-default-redis-mq.sql](../sql/ai/36-campaign-default-redis-mq.sql)，迁移期间暂停创建活动并停止旧 Campaign 实例。启动新版后，省略 `campaign.initial_mode` 即可采用默认值。显式写入 `MYSQL` 可创建使用旧流程的新场次。已存在的活动以 `campaign_runtime.mode` 为准，迁移不切换存量场次，不修改普通购买。
+
+新场次的运行记录初始为 `REDIS_MQ / PREPARING`。服务默认每秒扫描，单轮最多 16 场，只预热未结束、有效、库存完整且无交易记录的新活动。活动开场时间仍按原规则校验。预热成功后变为 `OPEN`，Redis 异常时保持关闭并重试，不自动改走 MYSQL。若持续失败，检查活动与套餐快照、Redis 连通性和旧键冲突。禁止清空正在交易的库存或直接将状态改为 OPEN。
+
+本地手动测试入口 `POST /internal/campaign-queue/{campaignId}/prepare` 仅用于尚未开场且未交易的 MYSQL 场次，要求 `AI_ENV=local`、`AI_CAMPAIGN_QUEUE_TEST_ENABLED=true` 和独立的 `AI_CAMPAIGN_QUEUE_TEST_KEY`。发布环境保留关闭状态，不影响默认自动预热。
 
 抢购仍使用原来的 `POST /api/purchases`。Redis 预扣后，MySQL 一次提交购买请求、排队凭证和 `ai-campaign-confirm`。确认消息携带购买号、预占号、活动号和代次。详情及历史可直接查询 `QUEUED`、`REJECTED`，排队截止后以 `QUEUE_EXPIRED` 记录拒绝，并按数据库的回补任务恢复临时名额。Redis 主节点变化、关键键异常或脚本异常会阻止该场新受理，已持久化的请求仍可按原键查找。
 
@@ -277,7 +281,7 @@ Web 区分已受理待查询、排队、建单和拒绝，拒绝后停止轮询�
 
 #### V8.6 隔离验收
 
-[验收记录](ai-v86-acceptance.md) 汇总双模式压测、故障演练和 A01～A23 的覆盖情况。使用 [Test-CampaignLoad.py](../scripts/ai/Test-CampaignLoad.py) 的 `--compose-file`、`--env-file`、`--project`、`--gateway-port` 和 `--campaign-port` 指定同一套隔离环境。`--mode REDIS_MQ` 从环境读取 `AI_INTERNAL_KEY` 和 `AI_CAMPAIGN_QUEUE_TEST_KEY`，自动预热新场次。`--sold-out-probes 10000` 在首轮耗尽库存后继续施压。`--pause` 使用隔离环境的 `AI_CAMPAIGN_OPS_KEY` 验证暂停后新请求被拒绝且已受理请求仍能重放、查单和结算。`--expire-in-queue` 暂停并恢复隔离 Broker，验证排队过期、迟到确认和回补。
+[验收记录](ai-v86-acceptance.md) 汇总双模式压测、故障演练和 A01～A23 的覆盖情况。使用 [Test-CampaignLoad.py](../scripts/ai/Test-CampaignLoad.py) 的 `--compose-file`、`--env-file`、`--project`、`--gateway-port` 和 `--campaign-port` 指定同一套隔离环境。默认使用 `REDIS_MQ` 并等待自动预热。使用 `--mode MYSQL` 可验证旧模式。`--sold-out-probes 10000` 在首轮耗尽库存后继续施压。`--pause` 使用隔离环境的 `AI_CAMPAIGN_OPS_KEY` 验证暂停后新请求被拒绝且已受理请求仍能重放、查单和结算。`--expire-in-queue` 暂停并恢复隔离 Broker，验证排队过期、迟到确认和回补。
 
 #### 重建与动态准入修复
 
@@ -292,6 +296,23 @@ Web 区分已受理待查询、排队、建单和拒绝，拒绝后停止轮询�
 - 反压采样和主动计数校准共享独立的数据库许可。5 连接配置下，冷幂等读取和购买受理共用一个前台许可。查单、交易终态和 Relay 各保留一个。连接池达到 16 时，按已配置的幂等读取和 Relay 许可扣除采样所需的额度，再分配最多 4 个购买受理许可。
 
 隔离环境将排队上限设为 1，并中断 RocketMQ 投递，验证了排队详情、429 和 `Retry-After`、积压暂停、原键重放及超时拒绝历史。随后模拟连续健康窗口并恢复实际投递，验证了新订单可付款、队列名额释放和目录实时库存。专项回归通过 108 项，另有 1 项条件压测跳过。网关回归通过 3 项，Web 回归通过 91 项。
+
+### V8.9 批量投递与排队计数
+
+已有环境先停止所有旧版 Campaign 实例，按序完成 34 及 [35-campaign-queue-buckets.sql](../sql/ai/35-campaign-queue-buckets.sql)，再启动新版。不要让只认识单行计数的旧实例处理已分片的活动。迁移 36 后新场次默认采用 REDIS_MQ，两段消息和消费幂等事务保持不变。
+
+- Campaign 的 `AI_CAMPAIGN_OUTBOX_BATCH` 默认 8，范围 1～32，每实例发送器数乘以批大小最多 128。设为 1 恢复单发。批量仅用于 PURCHASE。多发送器留一个处理 CORE，其他发送器从空闲唤醒后等待 40 ms 合并通知。单发送器在每批前检查 CORE。认领和尝试次数同事务提交，发送时逐条检查剩余时限，完成回执最多聚合 5 ms。失败按条重试，超时结果仍可能已到 Broker，消费端必须保留幂等。
+- `AI_CAMPAIGN_ADMISSION_BUCKETS` 默认 16，范围 1～32，实际桶数不超过排队上限。所有实例使用同一排队上限。初始化或重建新代次才应用桶数，旧代次继续原布局。每桶按商和余数分配额度，合计等于单场上限。首选桶满时尝试其他未锁定的空余名额，全部占用或争用时可返回 429。按 `campaign_intent.queue_bucket` 归还实际使用的桶。
+- 检查 `campaign_admission_control.bucket_count`。单桶读取原 `queued`，多桶按活动和当前代次汇总 `campaign_queue_bucket.queued`。发现总数不符或缺桶后，校准会暂停新增、记录审计，并把当前排队凭证统一恢复到单行计数。按原重建流程恢复。回退单桶时将配置设为 1 并重建，确认没有分片代次在运行后才能回退旧代码。
+- 原键详情只缓存已提交的 QUEUED，按用户和请求号隔离，每实例最多 10,000 条，写入后 300 ms 过期。本机确认和拒绝提交后绕过旧值，多实例可能短暂读到排队中。命中指标为 `ai.campaign.lookup.queued.hits`。支付、履约、失败和不存在的结果均不缓存。
+- 准入采样每页最多 64 场，每页更新使用一个事务。首次订单绑定仍由 Order 查单确认。每批 16 个到期核验名额中，优先挑选最多 4 个已收到终态消息但尚未绑定的预占，再按最早到期补足并去重。冻结中的场次跳过。该查询依赖迁移 35 内的 `ix_terminal_binding`。
+- Order 可独立配置 `AI_ORDER_OUTBOX_SENDERS` 和 `AI_ORDER_OUTBOX_DB_OPERATIONS`，二者默认均为 1。数据库许可不能超过发送器数量，并应为建单和终态事务保留连接。本次仅在隔离环境试验 4 个发送器和 2 个许可。不要以增加发送器代替监控积压和验证顺序、重试及幂等。
+- 如果支付已到账但售出或释放慢，先对照 Order 的 `outbox_event.created_at` 和 `updated_at`、Campaign 的 `consumed_event.processed_at` 与 `campaign_stock_flow.created_at`。检查 Order 待发积压、未绑定订单的 `unverified_order_no` 和已到期检查数量。消息可先于 ACK 写库被消费，重试消息的更新时间也不能代表首次投递。
+- [隔离压测结果和验收范围](ai-v89-throughput.md)
+
+### V9.0 购买长测
+
+[单场并发对照和 JMeter 复测步骤](ai-v90-throughput.md) 包含两轮 180 秒结果。订单核验按页认领，Redis 投影每次最多 8 笔，外部调用在事务外。监控新增 `ai.campaign.confirm.delivery.age`、`ai.campaign.confirm.transaction`、`ai.campaign.confirm.commit` 和 `ai.campaign.confirm.redeliveries`。保留单活动并发默认值 1。
 
 ### V3a 创作任务加权公平调度
 

@@ -53,8 +53,8 @@ function Wait-HistoryOrder([string] $requestId, [string] $state, [hashtable] $au
         $pendingKey = "pending-$buyerId"
         $campaign = $buyerId
         $null = Invoke-HistorySql @"
-INSERT INTO ai_campaign_db.campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-VALUES ($campaign,$($package.packageId),$($package.version),UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,
+INSERT INTO ai_campaign_db.campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+VALUES ('MYSQL',$campaign,$($package.packageId),$($package.version),UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,
         UTC_TIMESTAMP(3)+INTERVAL 10 MINUTE,'ACTIVE',1,1,1);
 "@
         $normal = Invoke-HistoryApi '/api/purchases' ($buyer + @{'Idempotency-Key'=$normalKey}) POST 202 @{

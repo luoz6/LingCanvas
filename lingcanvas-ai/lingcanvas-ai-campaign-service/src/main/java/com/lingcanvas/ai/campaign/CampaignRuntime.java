@@ -23,12 +23,12 @@ import static org.springframework.http.HttpStatus.TOO_MANY_REQUESTS;
 @Component
 class CampaignRuntime {
     enum Mode { MYSQL, REDIS_MQ }
-    record Route(long campaign, Mode mode, long epoch, String state,boolean freezeTerminal,int divisor,boolean queueFull) {
+    record Route(long campaign, Mode mode, long epoch, String state,boolean freezeTerminal,int divisor,boolean queueFull,int buckets) {
         Route(long campaign,Mode mode,long epoch,String state) {
             this(campaign,mode,epoch,state,false);
         }
         Route(long campaign,Mode mode,long epoch,String state,boolean freezeTerminal) {
-            this(campaign,mode,epoch,state,freezeTerminal,1,false);
+            this(campaign,mode,epoch,state,freezeTerminal,1,false,1);
         }
         boolean open() { return "OPEN".equals(state) && divisor>0; }
         boolean matches(Route other) { return mode == other.mode && epoch == other.epoch; }
@@ -36,6 +36,9 @@ class CampaignRuntime {
 
     private final JdbcTemplate db;
     private final Cache<Long,Route> admissionRoutes;
+    // A short tombstone also covers a SELECT that started just before T2 committed.
+    private final Cache<Long,Boolean> completed=Caffeine.newBuilder().maximumSize(10_000)
+            .expireAfterWrite(Duration.ofSeconds(1)).build();
     private final MeterRegistry meters;
     private final int backlogSeconds;
     private final CampaignPressure pressure;
@@ -91,22 +94,30 @@ class CampaignRuntime {
                 """,(r,i) -> new Route(r.getLong(1),Mode.REDIS_MQ,r.getLong(2),r.getString(3)),after);
     }
 
-    void requireOpen(Route expected) {
+    Route requireOpen(Route expected) {
         var current = admissionRoute(expected.campaign(),true);
         if (!current.open() || !current.matches(expected)) throw unavailable();
         if (current.queueFull()) throw new ResponseStatusException(TOO_MANY_REQUESTS,"CAMPAIGN_BUSY");
+        return current;
     }
 
     void resetPressure(long campaign,long epoch) {
         if (pressure!=null) pressure.reset(campaign,epoch);
     }
 
-    void reserveQueueSlot(Route route) {
-        if (pressure!=null) pressure.reserve(route.campaign(),route.epoch());
+    void reserveQueueSlot(Route route,long reservation) {
+        if (pressure!=null) pressure.reserve(route.campaign(),route.epoch(),route.buckets(),reservation);
     }
 
-    void releaseQueueSlot(Route route) {
-        if (pressure!=null) pressure.release(route.campaign(),route.epoch());
+    void releaseQueueSlot(Route route,long reservation,Integer bucket) {
+        if (pressure!=null) pressure.release(route.campaign(),route.epoch(),bucket);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { completed.put(reservation,true); }
+        });
+    }
+
+    boolean recentlyCompleted(long reservation) {
+        return completed.getIfPresent(reservation)!=null;
     }
 
     boolean reconcileQueueCount(Route current,String operator,String reason) {
@@ -156,12 +167,14 @@ class CampaignRuntime {
                        c.freeze_t3,
                        CASE WHEN c.mode='REDIS_MQ' AND ? THEN
                            IF(a.sampled_at>TIMESTAMPADD(SECOND,-?,UTC_TIMESTAMP(3)),a.divisor,0) ELSE 1 END,
-                       COALESCE(a.queued>=?,FALSE)
+                       COALESCE(IF(a.bucket_count>1,(SELECT SUM(b.queued) FROM campaign_queue_bucket b
+                           WHERE b.campaign_id=c.campaign_id AND b.epoch=c.epoch),a.queued)>=?,FALSE),
+                       COALESCE(a.bucket_count,1)
                   FROM campaign_runtime c LEFT JOIN campaign_admission_control a USING(campaign_id,epoch)
                  WHERE c.campaign_id IN (
                 """+String.join(",",Collections.nCopies(ids.size(),"?"))+")"+(locking ? " FOR SHARE OF c" : ""),
                 (r,i) -> new Route(r.getLong(1),Mode.valueOf(r.getString(2)),r.getLong(3),r.getString(4),
-                        r.getBoolean(5),r.getInt(6),r.getBoolean(7)),args.toArray());
+                        r.getBoolean(5),r.getInt(6),r.getBoolean(7),r.getInt(8)),args.toArray());
     }
 
     void invalidateAfterCommit(long campaign) {

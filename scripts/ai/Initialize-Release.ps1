@@ -88,19 +88,26 @@ WHERE (table_schema='ai_creation_db' AND table_name='community_post' AND column_
        AND table_name='purchase_request' AND column_name='admission_mode')
    + (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ai_campaign_db'
        AND table_name IN ('campaign_runtime','campaign_intent','campaign_hold_guard','campaign_projection_task','campaign_stock_flow',
-                           'campaign_rebuild','campaign_rebuild_attempt','campaign_admission_control','campaign_queue_count_audit'))
+                           'campaign_rebuild','campaign_rebuild_attempt','campaign_admission_control','campaign_queue_count_audit','campaign_queue_bucket'))
    + (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='ai_campaign_db'
        AND ((table_name='purchase_request' AND column_name='queue_campaign_id')
+         OR (table_name='campaign_admission_control' AND column_name='bucket_count')
+         OR (table_name='campaign_intent' AND column_name='queue_bucket')
          OR (table_name='campaign_reservation' AND column_name='order_missing')))
    + (SELECT COUNT(DISTINCT table_name,index_name) FROM information_schema.statistics WHERE table_schema='ai_campaign_db'
        AND ((table_name='purchase_request' AND index_name='ix_queue_purchase_campaign')
          OR (table_name='campaign_hold_guard' AND index_name='ix_hold_guard_campaign')
+         OR (table_name='campaign_reservation' AND index_name='ix_terminal_binding')
          OR (table_name='campaign_admission_control' AND index_name='ix_admission_sample')))
+   + (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='ai_campaign_db'
+       AND table_name='campaign' AND column_name='initial_mode' AND column_default='REDIS_MQ')
+   + (SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema='ai_campaign_db'
+       AND trigger_name='campaign_create_runtime' AND action_statement LIKE '%initial_mode%')
    + (SELECT COUNT(DISTINCT index_name) FROM information_schema.statistics WHERE table_schema='ai_campaign_db'
        AND table_name='campaign_projection_task' AND index_name IN ('ix_projection_age','ix_projection_campaign_age'));
 "@
 $latest = $schema | docker @configPaths exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -N -B -uroot'
-if ($LASTEXITCODE -or $latest -ne '31') {
+if ($LASTEXITCODE -or $latest -ne '37') {
     throw 'Existing MySQL volume needs the release schema migrations before services can start.'
 }
 $count = $statement -join "`n" | docker @configPaths exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -N -B --default-character-set=utf8mb4 -uroot' 2>$null

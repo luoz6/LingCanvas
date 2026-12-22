@@ -69,7 +69,7 @@ try {
     @($dispatchUpgrade,$dispatchUpgrade) |
         docker exec -i $container sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot --default-character-set=utf8mb4'
     if ($LASTEXITCODE) { throw 'Test Outbox dispatch index upgrade failed' }
-    $queueUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/29-campaign-queue.sql","$PSScriptRoot/../../sql/ai/30-campaign-stock-flow.sql","$PSScriptRoot/../../sql/ai/31-campaign-projection-backlog.sql","$PSScriptRoot/../../sql/ai/32-campaign-rebuild.sql","$PSScriptRoot/../../sql/ai/33-campaign-admission-control.sql","$PSScriptRoot/../../sql/ai/34-campaign-recovery.sql"
+    $queueUpgrade=Get-Content -Raw -Encoding utf8 "$PSScriptRoot/../../sql/ai/29-campaign-queue.sql","$PSScriptRoot/../../sql/ai/30-campaign-stock-flow.sql","$PSScriptRoot/../../sql/ai/31-campaign-projection-backlog.sql","$PSScriptRoot/../../sql/ai/32-campaign-rebuild.sql","$PSScriptRoot/../../sql/ai/33-campaign-admission-control.sql","$PSScriptRoot/../../sql/ai/34-campaign-recovery.sql","$PSScriptRoot/../../sql/ai/35-campaign-queue-buckets.sql","$PSScriptRoot/../../sql/ai/36-campaign-default-redis-mq.sql"
     ($queueUpgrade+$queueUpgrade) |
         docker exec -i $container sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot --default-character-set=utf8mb4'
     if ($LASTEXITCODE) { throw 'Test Campaign queue migration failed' }

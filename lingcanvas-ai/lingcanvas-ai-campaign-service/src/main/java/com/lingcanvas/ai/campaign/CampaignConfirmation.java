@@ -72,7 +72,15 @@ class CampaignConfirmation {
     @Bean(destroyMethod="close")
     PushConsumer campaignConfirmationConsumer() throws ClientException {
         return messages.listen(GROUP,CAMPAIGN_CONFIRM,CampaignConfirm.class,this::withBudget,this::confirm,
-                () -> meters.counter("ai.campaign.confirm.deliveries").increment());
+                message -> {
+                    meters.counter("ai.campaign.confirm.deliveries").increment();
+                    if (message.getDeliveryAttempt()>1) meters.counter("ai.campaign.confirm.redeliveries").increment();
+                    long born=message.getBornTimestamp();
+                    long elapsed=System.currentTimeMillis()-born;
+                    if (born>0 && elapsed>=0) {
+                        meters.timer("ai.campaign.confirm.delivery.age").record(elapsed,TimeUnit.MILLISECONDS);
+                    }
+                });
     }
 
     void withBudget(CampaignConfirm event,Runnable work) {
@@ -99,7 +107,8 @@ class CampaignConfirmation {
                 throw new RejectedExecutionException("Campaign confirmation concurrency exhausted");
             }
             budget.runWithPermit(CampaignDbBudget.Work.CONFIRM,() -> {
-                work.run();
+                // Includes consumeOnce, deduplication, transaction completion and commit callbacks.
+                meters.timer("ai.campaign.confirm.transaction").record(work);
                 return null;
             });
         } catch (CampaignPressure.QueueCountMismatch mismatch) {
@@ -117,17 +126,17 @@ class CampaignConfirmation {
     }
 
     private record Intent(long purchase,long campaign,long user,long epoch,String state,LocalDateTime acceptedAt,
-                          LocalDateTime confirmBy,LocalDateTime createBy) {}
+                          LocalDateTime confirmBy,LocalDateTime createBy,Integer bucket) {}
     private record Purchase(long user,long reservation,long product,String snapshot,String mode,String type) {}
 
     void confirm(CampaignConfirm event,String trace) {
         long campaign=id(event.campaignId()),reservation=id(event.reservationId());
         var route=runtime.share(campaign);
         var intent=db.query("""
-                SELECT purchase_no,campaign_id,user_id,epoch,state,accepted_at,confirm_by,create_by
+                SELECT purchase_no,campaign_id,user_id,epoch,state,accepted_at,confirm_by,create_by,queue_bucket
                   FROM campaign_intent WHERE reservation_id=? AND campaign_id=? FOR UPDATE
                 """,(r,i) -> new Intent(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getString(5),
-                r.getObject(6,LocalDateTime.class),r.getObject(7,LocalDateTime.class),r.getObject(8,LocalDateTime.class)),
+                r.getObject(6,LocalDateTime.class),r.getObject(7,LocalDateTime.class),r.getObject(8,LocalDateTime.class),r.getObject(9,Integer.class)),
                 reservation,campaign).stream().findFirst().orElseThrow(() -> mismatch(event));
         if (intent.purchase()!=id(event.purchaseNo()) || intent.epoch()!=id(event.epoch())) throw mismatch(event);
         if (!"QUEUED".equals(intent.state())) return;
@@ -163,10 +172,15 @@ class CampaignConfirmation {
         tasks.append(route,reservation,"CONFIRMED");
         messages.events().append(CREATE,event.purchaseNo(),trace,new Create(event.purchaseNo(),Long.toString(intent.user()),
                 "SECKILL",snapshot,event.reservationId(),intent.createBy().toInstant(ZoneOffset.UTC)),null);
-        runtime.releaseQueueSlot(route);
+        runtime.releaseQueueSlot(route,reservation,intent.bucket());
         TransactionSynchronizationManager.registerSynchronization(
                 new TransactionSynchronization() {
-                    @Override public void afterCommit() { meters.counter("ai.campaign.confirm.committed").increment(); }
+                    private long beforeCommit;
+                    @Override public void beforeCompletion() { beforeCommit=System.nanoTime(); }
+                    @Override public void afterCommit() {
+                        meters.timer("ai.campaign.confirm.commit").record(System.nanoTime()-beforeCommit,TimeUnit.NANOSECONDS);
+                        meters.counter("ai.campaign.confirm.committed").increment();
+                    }
                 });
     }
 

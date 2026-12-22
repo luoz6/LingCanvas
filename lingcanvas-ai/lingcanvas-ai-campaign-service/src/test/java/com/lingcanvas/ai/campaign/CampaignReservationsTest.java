@@ -70,8 +70,8 @@ class CampaignReservationsTest {
         quote=new PurchaseController.Purchase("SECKILL",Long.toString(product),Long.toString(campaign),1L,45L);
         db.update("INSERT INTO credit_package(package_id,price_fen,credits,status) VALUES (?,100,20,'ACTIVE')",product);
         db.update("""
-                INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-                VALUES (?,?,1,UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
+                INSERT INTO campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                VALUES ('MYSQL',?,?,1,UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE,UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
                 """,campaign,product);
     }
 
@@ -110,6 +110,27 @@ class CampaignReservationsTest {
         when(orders.lookup(purchase,user)).thenReturn(new OrderView(order,status,"NONE",null,45,20,reservation));
         db.update("UPDATE campaign_reservation SET next_check_at='2000-01-01' WHERE reservation_id=?",id(reservation));
         recovery.scan();
+    }
+
+    @Test
+    void unboundTerminalEvidenceGetsCapacityWithoutDisplacingOrdinaryRecovery() {
+        db.update("UPDATE campaign SET total=24,available=24 WHERE campaign_id=?",campaign);
+        for (int i=0;i<24;i++) {
+            var accepted=purchases.submit(1000+i,"priority-"+i,quote);
+            db.update("""
+                    UPDATE campaign_reservation SET next_check_at=IF(?<16,'2000-01-01','2001-01-01'),
+                           unverified_order_no=IF(?<16,NULL,?) WHERE purchase_no=?
+                    """,i,i,5000+i,id(accepted.purchaseNo()));
+        }
+        var candidates=recovery.candidates();
+        assertEquals(16,candidates.size());
+        assertEquals(16,candidates.stream().distinct().count());
+        var urgent=db.queryForList("""
+                SELECT reservation_id FROM campaign_reservation WHERE campaign_id=? AND unverified_order_no IS NOT NULL
+                """,Long.class,campaign);
+        assertEquals(4,candidates.stream().filter(c -> urgent.contains(c.reservation())).count());
+        db.update("UPDATE campaign_runtime SET freeze_t3=TRUE WHERE campaign_id=?",campaign);
+        assertTrue(recovery.candidates().isEmpty());
     }
 
     @Test
@@ -366,8 +387,8 @@ class CampaignReservationsTest {
         db.update("UPDATE campaign SET start_at='2000-01-01', available=0 WHERE campaign_id=?",campaign);
         long second=campaign==Long.MAX_VALUE-1 ? campaign-1 : campaign+1;
         db.update("""
-                INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-                VALUES (?,?,1,'2000-01-01',UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
+                INSERT INTO campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                VALUES ('MYSQL',?,?,1,'2000-01-01',UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
                 """,second,product);
         var catalog=new CatalogController(db, CatalogCache.disabled(), meters, budget,new CampaignRuntime(db),null, 0, 1);
         var page=catalog.campaigns(1,null,null,false);
@@ -383,8 +404,8 @@ class CampaignReservationsTest {
         long firstExtra = campaign - 101;
         for (int i=0; i<100; i++) {
             db.update("""
-                    INSERT INTO campaign(campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
-                    VALUES (?,?,1,'2001-01-01',UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
+                    INSERT INTO campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+                    VALUES ('MYSQL',?,?,1,'2001-01-01',UTC_TIMESTAMP(3)+INTERVAL 20 MINUTE,'ACTIVE',45,1,1)
                     """, firstExtra+i,product);
         }
         // Refresh the near end just before the cache load so fixture insertion time cannot consume its TTL.
