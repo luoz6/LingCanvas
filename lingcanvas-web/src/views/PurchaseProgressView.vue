@@ -12,14 +12,14 @@ import {
   PhXCircle
 } from '@phosphor-icons/vue'
 import { ApiError } from '@/api/http'
-import { cancelOrder, fetchPurchaseStatus, submitMockPayment } from '@/api/purchases'
+import { cancelOrder, submitMockPayment } from '@/api/purchases'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useCreditsStore } from '@/stores/credits'
 import { useBatchDraftStore } from '@/stores/batchDraft'
 import { useUiStore } from '@/stores/ui'
 import type { ApiPurchaseStatus } from '@/types/api'
-import { formatApiErrorMessage } from '@/utils/errorMap'
+import { formatApiErrorMessage, purchaseRejectionMessage } from '@/utils/errorMap'
 import { formatCountdown, formatFenToYuan } from '@/utils/format'
 
 const authStore = useAuthStore()
@@ -49,6 +49,9 @@ const nowMs = ref(Date.now())
 let clockTimer: number | null = null
 let pollTimer: number | null = null
 let pollAttempt = 0
+const pollUntil = ref(0)
+const retryAt = ref(0)
+let loadingStatus = false
 let fetchSeq = 0
 let grantedRefreshed = false
 let disposed = false
@@ -69,10 +72,11 @@ const isExpiredLocally = computed(() => {
 const isTerminal = computed(() => {
   if (!statusData.value) return false
   return (
-    statusData.value.orderStatus === 'CLOSED' ||
+    ['CLOSED', 'REJECTED'].includes(statusData.value.orderStatus) ||
     (statusData.value.orderStatus === 'PAID' && statusData.value.fulfillmentStatus === 'GRANTED')
   )
 })
+const pollingElapsed = computed(() => !isTerminal.value && pollUntil.value > 0 && nowMs.value >= pollUntil.value)
 
 const effectivePhase = computed<
   | 'LOADING'
@@ -80,6 +84,8 @@ const effectivePhase = computed<
   | 'UNAUTH'
   | 'NOT_FOUND'
   | 'ACCEPTED'
+  | 'QUEUED'
+  | 'REJECTED'
   | 'PENDING_PAYMENT'
   | 'PAYMENT_IN_FLIGHT'
   | 'PAYMENT_UNCERTAIN'
@@ -97,6 +103,7 @@ const effectivePhase = computed<
 
   const s = statusData.value
   const hint = orderPaymentHint.value
+  if (s.orderStatus === 'QUEUED' || s.orderStatus === 'REJECTED') return s.orderStatus
   if (s.orderStatus === 'PAID' && s.fulfillmentStatus === 'GRANTED') return 'PAID_GRANTED'
   if (s.orderStatus === 'PAID') return 'PAID_PENDING'
   if (s.orderStatus === 'CLOSED') return 'CLOSED'
@@ -118,17 +125,22 @@ function stopPolling(): void {
   }
 }
 
-function schedulePoll(): void {
+function schedulePoll(returning = false): void {
   stopPolling()
-  if (disposed || !authStore.isLoggedIn || notFound.value || isTerminal.value) return
-  if (typeof document !== 'undefined' && document.hidden) return
+  if (disposed || !authStore.isLoggedIn || notFound.value || isTerminal.value || loadingStatus || document.hidden) return
+  const now = Date.now()
+  if (now >= pollUntil.value) return
 
-  const delay = pollAttempt < 5 ? 2000 : pollAttempt < 12 ? 3000 : 5000
+  const ceiling = [1000, 2000, 4000, 5000][Math.min(Math.max(0, pollAttempt - 1), 3)]
+  const delay = pollAttempt === 0 || returning ? 300 + Math.random() * 500 : ceiling * (0.5 + Math.random() * 0.5)
+  const cooldown = Math.max(0, creditsStore.nextStatusCheck(requestId.value) - now)
+  const wait = Math.max(delay, cooldown) + (cooldown >= delay ? Math.random() * 500 : 0)
+  if (now + wait >= pollUntil.value) return
   pollTimer = window.setTimeout(async () => {
     pollAttempt += 1
     await loadStatus(false)
     schedulePoll()
-  }, delay)
+  }, wait)
 }
 
 async function loadStatus(manual = false): Promise<void> {
@@ -136,14 +148,17 @@ async function loadStatus(manual = false): Promise<void> {
     initialLoading.value = false
     return
   }
+  if (document.hidden || loadingStatus || Date.now() < creditsStore.nextStatusCheck(requestId.value)) return
   const seq = ++fetchSeq
+  loadingStatus = true
   if (manual) refreshing.value = true
   try {
-    const data = await fetchPurchaseStatus(requestId.value)
+    const data = await creditsStore.queryPurchaseStatus(requestId.value)
     if (seq !== fetchSeq) return
     statusData.value = data
     notFound.value = false
     inlineError.value = ''
+    retryAt.value = 0
     creditsStore.syncLocalPurchaseFromStatus(data)
 
     if (data.orderStatus === 'PAID' && data.fulfillmentStatus === 'GRANTED') {
@@ -153,7 +168,7 @@ async function loadStatus(manual = false): Promise<void> {
         grantedRefreshed = true
         void Promise.all([creditsStore.refreshBalance(), creditsStore.refreshLedger()])
       }
-    } else if (data.orderStatus === 'CLOSED') {
+    } else if (data.orderStatus === 'CLOSED' || data.orderStatus === 'REJECTED') {
       creditsStore.clearOrderPaymentHint(data.orderNo)
       stopPolling()
     } else if (data.orderStatus === 'PAID' && data.orderNo) {
@@ -161,14 +176,20 @@ async function loadStatus(manual = false): Promise<void> {
     }
   } catch (err) {
     if (seq !== fetchSeq) return
+    retryAt.value = creditsStore.nextStatusCheck(requestId.value)
     if (err instanceof ApiError && err.status === 404) {
-      notFound.value = true
-      stopPolling()
+      if (localRecord.value || creditsStore.pendingPurchases[requestId.value]) {
+        inlineError.value = '暂未查到本次购买，请保留原请求号并稍后核对。'
+      } else {
+        notFound.value = true
+        stopPolling()
+      }
     } else {
       inlineError.value = formatApiErrorMessage(err, '暂时无法确认结果，稍后再查。')
     }
   } finally {
     if (seq === fetchSeq) {
+      loadingStatus = false
       initialLoading.value = false
       refreshing.value = false
     }
@@ -179,14 +200,14 @@ function handleVisibilityChange(): void {
   if (document.hidden) {
     stopPolling()
   } else if (authStore.isLoggedIn && !isTerminal.value && !notFound.value) {
-    pollAttempt = 0
-    void loadStatus(false).then(() => schedulePoll())
+    schedulePoll(true)
   }
 }
 
-async function initPage(): Promise<void> {
+function initPage(): void {
   stopPolling()
   fetchSeq += 1
+  loadingStatus = false
   cancelModalOpen.value = false
   cancelling.value = false
   refreshing.value = false
@@ -196,12 +217,14 @@ async function initPage(): Promise<void> {
   grantedRefreshed = false
   initialLoading.value = true
   pollAttempt = 0
+  nowMs.value = Date.now()
+  retryAt.value = creditsStore.nextStatusCheck(requestId.value)
+  pollUntil.value = nowMs.value + 30_000
 
   if (!authStore.isLoggedIn) {
     initialLoading.value = false
     return
   }
-  await loadStatus(false)
   schedulePoll()
 }
 
@@ -255,7 +278,8 @@ async function handlePay(): Promise<void> {
     inlineError.value = formatApiErrorMessage(err, '支付结果暂未确认，请刷新进度核对。')
   }
   if (disposed || statusData.value?.orderNo !== orderNo) return
-  pollAttempt = 0
+  pollAttempt = 1
+  pollUntil.value = Date.now() + 30_000
   await loadStatus(false)
   schedulePoll()
 }
@@ -272,7 +296,8 @@ async function handleConfirmCancel(): Promise<void> {
     creditsStore.setOrderPaymentHint(orderNo, 'CANCEL_REQUESTED')
     if (disposed || statusData.value?.orderNo !== orderNo) return
     cancelModalOpen.value = false
-    pollAttempt = 0
+    pollAttempt = 1
+    pollUntil.value = Date.now() + 30_000
     await loadStatus(false)
     schedulePoll()
   } catch (err) {
@@ -285,7 +310,10 @@ async function handleConfirmCancel(): Promise<void> {
 }
 
 async function handleManualRefresh(): Promise<void> {
-  pollAttempt = 0
+  if (isTerminal.value || loadingStatus || Date.now() < creditsStore.nextStatusCheck(requestId.value)) return
+  stopPolling()
+  pollAttempt = 1
+  pollUntil.value = Date.now() + 30_000
   await loadStatus(true)
   schedulePoll()
 }
@@ -311,6 +339,23 @@ const statusView = computed(() => {
         tone: 'warning' as const
       }
     case 'LOADING':
+      return {
+        title: localRecord.value ? '已受理，正在查询' : '正在查询购买进度',
+        subtitle: '正在核对本次购买的最新状态。',
+        tone: 'info' as const
+      }
+    case 'QUEUED':
+      return {
+        title: '正在排队，名额待确认',
+        subtitle: '名额确认后才会创建付款订单。',
+        tone: 'info' as const
+      }
+    case 'REJECTED':
+      return {
+        title: '本次购买未成功',
+        subtitle: purchaseRejectionMessage(statusData.value?.rejectionCode),
+        tone: 'danger' as const
+      }
     case 'ACCEPTED':
       return {
         title: '正在创建订单',
@@ -381,7 +426,7 @@ const statusView = computed(() => {
       <div class="status-hero" :class="statusView.tone">
         <div class="status-icon-wrap">
           <PhCheckCircle v-if="effectivePhase === 'PAID_GRANTED'" :size="36" weight="fill" />
-          <PhXCircle v-else-if="effectivePhase === 'CLOSED'" :size="36" weight="duotone" />
+          <PhXCircle v-else-if="effectivePhase === 'CLOSED' || effectivePhase === 'REJECTED'" :size="36" weight="duotone" />
           <PhWarningCircle
             v-else-if="
               effectivePhase === 'PAYMENT_UNCERTAIN' ||
@@ -404,6 +449,12 @@ const statusView = computed(() => {
         </div>
       </div>
 
+      <div v-if="pollingElapsed && authStore.isLoggedIn && !notFound" class="purchase-body">
+        <p class="notice-banner" role="status">
+          可稍后回来核对结果。
+          <RouterLink :to="{ name: 'purchase-history', query: { templateId: returnTemplate } }">查看购买记录</RouterLink>
+        </p>
+      </div>
       <div v-if="effectivePhase === 'UNAUTH'" class="missing-actions">
         <button
           type="button"
@@ -443,7 +494,7 @@ const statusView = computed(() => {
           <button
             type="button"
             class="btn btn-primary btn-lg"
-            :disabled="refreshing"
+            :disabled="refreshing || nowMs < retryAt"
             @click="handleManualRefresh"
           >
             <PhArrowsClockwise :size="16" :class="{ 'icon-spin': refreshing }" />
@@ -458,12 +509,12 @@ const statusView = computed(() => {
       <div v-else-if="statusData" class="purchase-body">
         <div class="amount-band">
           <div class="amount-item">
-            <span class="amount-label">应付金额</span>
+            <span class="amount-label">{{ effectivePhase === 'QUEUED' || effectivePhase === 'REJECTED' ? '活动报价' : '应付金额' }}</span>
             <strong class="amount-figure tabular-nums">{{ formatFenToYuan(statusData.amountFen) }}</strong>
           </div>
           <div class="amount-divider" />
           <div class="amount-item">
-            <span class="amount-label">到账点数</span>
+            <span class="amount-label">{{ effectivePhase === 'QUEUED' || effectivePhase === 'REJECTED' ? '套餐点数' : '到账点数' }}</span>
             <strong class="amount-figure credits tabular-nums">+{{ statusData.credits }} 点</strong>
           </div>
           <div v-if="effectivePhase === 'PENDING_PAYMENT' && statusData.expireAt" class="amount-divider" />
@@ -473,7 +524,7 @@ const statusView = computed(() => {
           </div>
         </div>
 
-        <div class="demo-banner">
+        <div v-if="effectivePhase !== 'QUEUED' && effectivePhase !== 'REJECTED'" class="demo-banner">
           <PhShieldCheck :size="16" weight="duotone" />
           <span>演示支付，不会真实扣款。</span>
         </div>
@@ -495,7 +546,7 @@ const statusView = computed(() => {
             <dt>购买号</dt>
             <dd class="mono">{{ statusData.purchaseNo }}</dd>
           </div>
-          <div class="detail-row">
+          <div v-if="statusData.orderNo || effectivePhase === 'ACCEPTED'" class="detail-row">
             <dt>订单号</dt>
             <dd class="mono">{{ statusData.orderNo || '建单中…' }}</dd>
           </div>
@@ -508,7 +559,11 @@ const statusView = computed(() => {
         </dl>
 
         <div class="action-bar">
-          <template v-if="effectivePhase === 'PENDING_PAYMENT'">
+          <RouterLink v-if="effectivePhase === 'REJECTED'" class="btn btn-primary btn-lg"
+            :to="{ name: 'credits', query: { tab: 'campaigns', templateId: returnTemplate } }">
+            查看活动与最新报价
+          </RouterLink>
+          <template v-else-if="effectivePhase === 'PENDING_PAYMENT'">
             <button
               type="button"
               class="btn btn-primary btn-lg"
@@ -529,7 +584,7 @@ const statusView = computed(() => {
 
           <template
             v-else-if="
-              effectivePhase === 'ACCEPTED' ||
+              effectivePhase === 'ACCEPTED' || effectivePhase === 'QUEUED' ||
               effectivePhase === 'PAYMENT_IN_FLIGHT' ||
               effectivePhase === 'CLOSING' ||
               effectivePhase === 'PAYMENT_UNCERTAIN' ||
@@ -539,7 +594,7 @@ const statusView = computed(() => {
             <button
               type="button"
               class="btn btn-secondary btn-lg"
-              :disabled="refreshing"
+              :disabled="refreshing || nowMs < retryAt"
               @click="handleManualRefresh"
             >
               <PhArrowsClockwise :size="16" :class="{ 'icon-spin': refreshing }" />
@@ -555,6 +610,8 @@ const statusView = computed(() => {
           </template>
 
           <template v-else-if="effectivePhase === 'PAID_GRANTED'">
+            <RouterLink v-if="statusData?.orderNo" class="btn btn-secondary"
+              :to="{ path:'/credits', query:{ tab:'ledger', order:statusData.orderNo, templateId:returnTemplate } }">查看到账流水</RouterLink>
             <RouterLink :to="returnToCreation" class="btn btn-primary btn-lg">
               {{ returnTemplate ? '返回模板继续创作' : '返回创作' }}
             </RouterLink>

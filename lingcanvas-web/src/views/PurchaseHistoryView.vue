@@ -8,7 +8,7 @@ import { useBatchDraftStore } from '@/stores/batchDraft'
 import { useCreditsStore } from '@/stores/credits'
 import { useUiStore } from '@/stores/ui'
 import type { ApiPurchaseHistoryItem } from '@/types/api'
-import { formatApiErrorMessage } from '@/utils/errorMap'
+import { formatApiErrorMessage, purchaseRejectionMessage } from '@/utils/errorMap'
 import { formatFenToYuan, formatLocalDateTime } from '@/utils/format'
 
 const auth = useAuthStore()
@@ -18,6 +18,8 @@ const draft = useBatchDraftStore()
 const route = useRoute()
 const templateId = computed(() => draft.ownedTemplateId(route.query.templateId, auth.session?.userId))
 const items = ref<ApiPurchaseHistoryItem[]>([])
+const order = computed(() => typeof route.query.order === 'string' && /^\d+$/.test(route.query.order) ? route.query.order : '')
+const matching = computed(() => order.value ? items.value.filter(item => item.orderNo === order.value) : items.value)
 const cursor = ref<string | null>(null)
 const loading = ref(false)
 const error = ref('')
@@ -47,7 +49,7 @@ async function load(append = false): Promise<void> {
     }
     cursor.value = page.nextCursor
     for (const item of page.items) {
-      if (credits.pendingPurchases[item.requestId]?.state === 'UNCERTAIN') {
+      if (credits.pendingPurchases[item.requestId]?.state !== 'IN_FLIGHT') {
         credits.removePendingPurchase(item.requestId)
       }
     }
@@ -80,6 +82,8 @@ onBeforeUnmount(() => {
 function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
   if (item.lookupStatus === 'UNAVAILABLE') return { label: '状态暂不可查', tone: 'warning' }
   switch (item.orderStatus) {
+    case 'QUEUED': return { label: '排队中', tone: 'neutral' }
+    case 'REJECTED': return { label: '未取得名额', tone: 'danger' }
     case 'ACCEPTED': return { label: '创建订单中', tone: 'neutral' }
     case 'PENDING_PAYMENT': return { label: '待付款', tone: 'warning' }
     case 'CLOSING': return { label: '确认状态中', tone: 'neutral' }
@@ -116,6 +120,10 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
       </button>
     </section>
     <template v-else>
+      <div v-if="order" class="notice-banner info history-notice">
+        <span>查找订单 {{ order }}{{ !loading && !matching.length ? (cursor ? '，请加载更早记录' : '，未找到匹配记录') : '' }}</span>
+        <RouterLink :to="{ path:'/credits/orders', query:{ templateId } }">全部订单</RouterLink>
+      </div>
       <div v-if="pending.length" class="notice-banner warning history-notice">
         <span>还有 {{ pending.length }} 笔本次会话的购买请求待核对。</span>
         <RouterLink :to="{ name: 'credits', query: { templateId }, hash: '#pending-purchases' }">
@@ -134,7 +142,7 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
         </RouterLink>
       </section>
       <ul v-else-if="items.length" class="panel order-list" aria-label="购买记录" :aria-busy="loading">
-        <li v-for="item in items" :key="item.requestId" class="order">
+        <li v-for="item in matching" :key="item.requestId" class="order">
           <div class="order-heading">
             <div class="order-title">
               <h2>{{ item.orderType === 'SECKILL' ? '限时活动' : '算力套餐' }}</h2>
@@ -146,6 +154,7 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
             <div><dt>购买单号</dt><dd class="mono">{{ item.purchaseNo }}</dd></div>
             <div v-if="item.orderNo"><dt>订单号</dt><dd class="mono">{{ item.orderNo }}</dd></div>
           </dl>
+          <p v-if="item.orderStatus === 'REJECTED'" class="order-rejection">{{ purchaseRejectionMessage(item.rejectionCode) }}</p>
           <div class="order-footer">
             <span class="order-amount tabular-nums">{{ formatFenToYuan(item.amountFen) }} <span>{{ item.credits }} 点</span></span>
             <RouterLink
@@ -157,7 +166,7 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
           </div>
         </li>
       </ul>
-      <div v-if="cursor" class="history-more">
+      <div v-if="cursor && (!order || !matching.length)" class="history-more">
         <button type="button" class="btn btn-secondary" :disabled="loading" @click="load(true)">
           {{ loading ? '读取中…' : '加载更早记录' }}
         </button>
@@ -187,6 +196,7 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
 .order-facts { display: flex; flex-wrap: wrap; gap: 0.35rem 1.5rem; margin: 0.65rem 0; }
 .order-facts div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.45rem; }
 .order-facts dd { margin: 0; font-size: 0.8rem; overflow-wrap: anywhere; }
+.order-rejection { color: var(--text-secondary); font-size: 0.875rem; }
 .order-amount { font-weight: 700; }
 .order-amount span { margin-inline-start: 0.4rem; font-weight: 500; }
 .order-progress { display: inline-flex; align-items: center; gap: 0.35rem; min-height: 2rem; font-size: 0.875rem; }

@@ -5,7 +5,7 @@ import type {
   ApiPurchaseStatus,
   PurchaseSubmitPayload
 } from '@/types/api'
-import { requestJson } from './http'
+import { ApiError, requestJson } from './http'
 
 export function submitPurchase(
   payload: PurchaseSubmitPayload,
@@ -28,10 +28,14 @@ export function submitPurchase(
   })
 }
 
-export function fetchPurchaseStatus(requestId: string): Promise<ApiPurchaseStatus> {
-  return requestJson<ApiPurchaseStatus>(`/api/purchases/${encodeURIComponent(requestId)}`, {
+export async function fetchPurchaseStatus(requestId: string): Promise<ApiPurchaseStatus> {
+  const result = await requestJson<ApiPurchaseStatus>(`/api/purchases/${encodeURIComponent(requestId)}`, {
     auth: true
   })
+  if (result?.requestId !== requestId || typeof result.purchaseNo !== 'string' || typeof result.orderStatus !== 'string') {
+    throw new ApiError(503, 'STATUS_UNAVAILABLE', '暂时无法确认购买进度。')
+  }
+  return result
 }
 
 export function fetchPurchaseHistory(cursor: string | null, signal: AbortSignal): Promise<ApiPurchaseHistoryPage> {

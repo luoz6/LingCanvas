@@ -89,7 +89,7 @@ export function enrichPackage(pkg: ApiCreditPackage, index: number): CreditPacka
 export function computeCampaignPhase(camp: ApiCampaign, nowMs: number): CampaignPhase | 'ENDED' {
   const startMs = new Date(camp.startAt).getTime()
   const endMs = new Date(camp.endAt).getTime()
-  if (nowMs >= endMs) return 'ENDED'
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs || nowMs >= endMs) return 'ENDED'
   if (nowMs < startMs) return 'UPCOMING'
   if (camp.available <= 0) return 'SOLD_OUT'
   return 'ACTIVE'
@@ -103,15 +103,16 @@ export function enrichCampaign(
   const phase = computeCampaignPhase(camp, nowMs)
   if (phase === 'ENDED') return null
   const pkg = packagesById[camp.packageId]
-  const originalPriceFen = pkg && pkg.priceFen > camp.priceFen ? pkg.priceFen : null
+  const originalPriceFen = pkg && pkg.version === camp.packageVersion && pkg.credits === camp.credits &&
+    pkg.priceFen > camp.priceFen ? pkg.priceFen : null
   const title = pkg
-    ? `限时特惠 · ${pkg.title}（${camp.credits} 点）`
+    ? `限时活动 · ${pkg.title}（${camp.credits} 点）`
     : `限时算力活动 · ${camp.credits} 点`
   return {
     ...camp,
     title,
     originalPriceFen,
-    phase
+    phase: camp.admissionAvailable === false ? 'PAUSED' : phase
   }
 }
 

@@ -26,6 +26,11 @@ export const useCatalogStore = defineStore('catalog', () => {
   const campaignsError = ref('')
   const clockMs = ref(Date.now())
 
+  const tools = computed(() => applications.value.length ? applications.value : [
+    enrichApplication({ appId: '101', title: '灵感插画', description: '从一句描述开始创作插画', modelIds: ['301'], cover: null }),
+    enrichApplication({ appId: '102', title: '商品场景', description: '为商品构思不同展示场景', modelIds: ['301'], cover: null })
+  ])
+
   const packagesById = computed<Record<string, CreditPackageViewModel>>(() => {
     const map: Record<string, CreditPackageViewModel> = {}
     for (const pkg of packages.value) {
@@ -49,14 +54,26 @@ export const useCatalogStore = defineStore('catalog', () => {
   )
 
   const featuredCampaign = computed<CampaignViewModel | null>(
-    () => visibleCampaigns.value.find((c) => c.phase === 'ACTIVE' && c.available > 0) ?? null
+    () => campaignsError.value ? null : visibleCampaigns.value.find(c => c.phase === 'ACTIVE' && c.originalPriceFen !== null)
+      ?? visibleCampaigns.value.find(c => c.phase === 'ACTIVE') ?? null
   )
 
   function refreshClock(): void {
     clockMs.value = Date.now()
   }
 
-  async function loadApplications(): Promise<void> {
+  function pauseCampaign(campaignId: string): void {
+    rawCampaigns.value = rawCampaigns.value.map(campaign => campaign.campaignId === campaignId
+      ? { ...campaign, admissionAvailable: false } : campaign)
+  }
+
+  // Share the in-flight promise so callers awaiting a price refresh see the same result.
+  function shared<T extends unknown[]>(request: (...params: T) => Promise<void>) {
+    let inFlight: Promise<void> | undefined
+    return (...params: T) => inFlight ??= request(...params).finally(() => { inFlight = undefined })
+  }
+
+  const loadApplications = shared(async function loadApps(): Promise<void> {
     appsLoading.value = true
     appsError.value = ''
     try {
@@ -67,9 +84,9 @@ export const useCatalogStore = defineStore('catalog', () => {
     } finally {
       appsLoading.value = false
     }
-  }
+  })
 
-  async function loadPackages(): Promise<void> {
+  const loadPackages = shared(async function loadOffers(): Promise<void> {
     packagesLoading.value = true
     packagesError.value = ''
     try {
@@ -80,9 +97,10 @@ export const useCatalogStore = defineStore('catalog', () => {
     } finally {
       packagesLoading.value = false
     }
-  }
+  })
 
-  async function loadCampaigns(limit = 100): Promise<void> {
+  const loadCampaigns = shared(async function loadFirstPage(limit: number = 100): Promise<void> {
+    if (campaignsLoadingMore.value) return
     campaignsLoading.value = true
     campaignsError.value = ''
     try {
@@ -95,10 +113,10 @@ export const useCatalogStore = defineStore('catalog', () => {
     } finally {
       campaignsLoading.value = false
     }
-  }
+  })
 
   async function loadMoreCampaigns(limit = 100): Promise<void> {
-    if (!nextCampaignCursor.value || campaignsLoadingMore.value) return
+    if (!nextCampaignCursor.value || campaignsLoadingMore.value || campaignsLoading.value) return
     campaignsLoadingMore.value = true
     try {
       const page = await fetchCampaignsPage({ limit, cursor: nextCampaignCursor.value })
@@ -123,6 +141,8 @@ export const useCatalogStore = defineStore('catalog', () => {
 
   return {
     applications,
+    tools,
+    clockMs,
     packages,
     packagesById,
     rawCampaigns,
@@ -137,6 +157,7 @@ export const useCatalogStore = defineStore('catalog', () => {
     campaignsLoading,
     campaignsLoadingMore,
     campaignsError,
+    pauseCampaign,
     refreshClock,
     loadApplications,
     loadPackages,

@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { fetchCreditBalance, fetchCreditLedger } from '@/api/credits'
+import { ApiError, retryDeadline } from '@/api/http'
+import { fetchPurchaseStatus } from '@/api/purchases'
 import type {
   ApiCreditBalance,
   ApiCreditLedgerEntry,
@@ -13,7 +15,7 @@ import { formatApiErrorMessage } from '@/utils/errorMap'
 const PURCHASES_KEY_PREFIX = 'lingcanvas.localPurchases.v1.'
 const MAX_LOCAL_PURCHASES = 20
 
-export type PendingPurchaseState = 'IN_FLIGHT' | 'UNCERTAIN'
+export type PendingPurchaseState = 'IN_FLIGHT' | 'UNCERTAIN' | 'CONFLICT'
 
 export interface PendingPurchaseSubmission {
   idempotencyKey: string
@@ -26,6 +28,8 @@ export interface PendingPurchaseSubmission {
   priceFen: number
   credits: number
   state: PendingPurchaseState
+  retryAt?: number
+  verifyBeforeRetry?: boolean
   createdAt: string
 }
 
@@ -51,6 +55,8 @@ export const useCreditsStore = defineStore('credits', () => {
   let boundUserId = ''
   let balanceSeq = 0
   let ledgerSeq = 0
+  const statusQueries = new Map<string, Promise<ApiPurchaseStatus>>()
+  const statusCooldowns = new Map<string, { until: number; error: ApiError }>()
 
   const pendingPurchaseList = computed<PendingPurchaseSubmission[]>(() =>
     Object.values(pendingPurchases.value).sort(
@@ -67,6 +73,29 @@ export const useCreditsStore = defineStore('credits', () => {
     } catch {
       // Account history is still available from the server when storage is blocked.
     }
+  }
+
+  function nextStatusCheck(key: string): number {
+    return statusCooldowns.get(key)?.until ?? 0
+  }
+
+  function queryPurchaseStatus(key: string): Promise<ApiPurchaseStatus> {
+    const current = statusQueries.get(key)
+    if (current) return current
+    const cooldown = statusCooldowns.get(key)
+    if (cooldown && cooldown.until > Date.now()) return Promise.reject(cooldown.error)
+    statusCooldowns.delete(key)
+    const request = fetchPurchaseStatus(key).catch((error: unknown) => {
+      if (statusQueries.get(key) === request && error instanceof ApiError && (error.status === 429 || error.retryAfter)) {
+        if (statusCooldowns.size >= 100) statusCooldowns.delete(statusCooldowns.keys().next().value!)
+        statusCooldowns.set(key, { until: retryDeadline(error.retryAfter), error })
+      }
+      throw error
+    }).finally(() => {
+      if (statusQueries.get(key) === request) statusQueries.delete(key)
+    })
+    statusQueries.set(key, request)
+    return request
   }
 
   function upsertPendingPurchase(submission: PendingPurchaseSubmission): void {
@@ -173,17 +202,24 @@ export const useCreditsStore = defineStore('credits', () => {
   function syncLocalPurchaseFromStatus(status: ApiPurchaseStatus): void {
     if (!boundUserId) return
     const idx = localPurchases.value.findIndex((item) => item.requestId === status.requestId)
-    if (idx === -1) return
-    const current = localPurchases.value[idx]
-    localPurchases.value[idx] = {
+    const pending = pendingPurchases.value[status.requestId]
+    if (idx === -1 && !pending) return
+    if (idx === -1 && pending.state === 'CONFLICT') {
+      removePendingPurchase(status.requestId)
+      return
+    }
+    const current = idx === -1 ? pending : localPurchases.value[idx]
+    recordLocalPurchase({
       ...current,
+      requestId: status.requestId,
       purchaseNo: status.purchaseNo,
       orderNo: status.orderNo,
       amountFen: status.amountFen,
       credits: status.credits,
       orderStatus: status.orderStatus,
       fulfillmentStatus: status.fulfillmentStatus
-    }
+    })
+    if (pending) removePendingPurchase(status.requestId)
   }
 
   function findLocalPurchaseByRequestId(requestId: string): LocalPurchaseRecord | null {
@@ -193,7 +229,7 @@ export const useCreditsStore = defineStore('credits', () => {
   function findActiveCampaignPurchase(campaignId: string): LocalPurchaseRecord | null {
     return (
       localPurchases.value.find(
-        (item) => item.campaignId === campaignId && item.orderStatus !== 'CLOSED'
+        (item) => item.campaignId === campaignId && item.orderStatus !== 'CLOSED' && item.orderStatus !== 'REJECTED'
       ) ?? null
     )
   }
@@ -211,6 +247,8 @@ export const useCreditsStore = defineStore('credits', () => {
     localPurchases.value = []
     pendingPurchases.value = {}
     orderPaymentHints.value = {}
+    statusQueries.clear()
+    statusCooldowns.clear()
   }
 
   return {
@@ -237,6 +275,8 @@ export const useCreditsStore = defineStore('credits', () => {
     syncLocalPurchaseFromStatus,
     findLocalPurchaseByRequestId,
     findActiveCampaignPurchase,
+    queryPurchaseStatus,
+    nextStatusCheck,
     reset
   }
 })

@@ -12,7 +12,9 @@ const CODE_MESSAGES: Record<string, string> = {
   CAMPAIGN_ADMISSION_UNAVAILABLE: '活动排队服务暂不可用，请稍后重试。',
   ALREADY_RESERVED: '你已有本场活动订单正在处理中。',
   ALREADY_PURCHASED: '你已购买过本场活动套餐，每人限购一次。',
-  IDEMPOTENCY_CONFLICT: '本次请求号与参数不一致，请重新确认后发起。',
+  IDEMPOTENCY_CONFLICT: '本次请求号已有原购买记录，请先核对原购买。',
+  PURCHASE_RESULT_UNKNOWN: '购买结果暂未确认，请保留原请求号并先核对购买记录。',
+  QUEUE_EXPIRED: '排队等待已超时，本次未生成订单。',
   PURCHASE_NOT_FOUND: '未找到该购买记录，请确认当前登录账号。',
 
   // Order & Payment
@@ -44,6 +46,10 @@ const CODE_MESSAGES: Record<string, string> = {
   AUTH_RATE_LIMIT: '尝试次数过多，请稍后再试。'
 }
 
+export function purchaseRejectionMessage(code?: string | null): string {
+  return (code && CODE_MESSAGES[code]) || '本次未取得购买名额，请重新查看活动。'
+}
+
 export function formatApiErrorMessage(err: unknown, fallback = '暂时无法确认结果，稍后再查。'): string {
   if (err instanceof ApiError) {
     if (err.code === 'INVALID_CREDENTIALS') return '手机号或密码不正确。'
@@ -56,11 +62,9 @@ export function formatApiErrorMessage(err: unknown, fallback = '暂时无法确�
     if (err.code && CODE_MESSAGES[err.code]) {
       return CODE_MESSAGES[err.code]
     }
-    if (err.message && err.message !== err.code) {
+    if (err.status === 0 || err.status >= 500) return fallback
+    if (err.message && err.message !== err.code && /[\u4e00-\u9fff]/.test(err.message)) {
       return err.message
-    }
-    if (err.status === 0 || err.status >= 500) {
-      return '暂时无法确认结果，稍后再查。'
     }
   }
   return fallback

@@ -90,3 +90,19 @@ it('clears displayed rows and ignores an aborted previous-account request', asyn
   expect(wrapper.find('.history-more').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('keeps local queue and rejection results visible when an order lookup is unavailable', async () => {
+  const { mountPage } = await fixture()
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(json({ items: [
+    row('1', { orderType: 'SECKILL', orderStatus: 'QUEUED' }),
+    row('2', { orderType: 'SECKILL', orderStatus: 'REJECTED', rejectionCode: 'QUEUE_EXPIRED' }),
+    row('3', { orderStatus: null, lookupStatus: 'UNAVAILABLE' })
+  ], nextCursor: 'older' }))
+  const wrapper = mountPage()
+  await flushPromises()
+  const items = wrapper.findAll('.order')
+  expect(items.map(item => item.find('.status-badge').text())).toEqual(['排队中', '未取得名额', '状态暂不可查'])
+  expect(items[1].text()).toContain('排队等待已超时')
+  expect(wrapper.find('.history-more button').exists()).toBe(true)
+  wrapper.unmount()
+})

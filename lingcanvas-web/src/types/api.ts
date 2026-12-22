@@ -57,6 +57,7 @@ export interface ApiCampaign {
   startAt: string
   endAt: string
   available: number
+  admissionAvailable?: boolean
 }
 
 export interface CampaignCursor {
@@ -64,7 +65,7 @@ export interface CampaignCursor {
   afterCampaignId: string
 }
 
-export type CampaignPhase = 'UPCOMING' | 'ACTIVE' | 'SOLD_OUT'
+export type CampaignPhase = 'UPCOMING' | 'ACTIVE' | 'SOLD_OUT' | 'PAUSED'
 
 export interface CampaignViewModel extends ApiCampaign {
   title: string
@@ -111,7 +112,7 @@ export interface ApiPurchaseAccepted {
   purchaseNo: string
 }
 
-export type OrderStatus = 'ACCEPTED' | 'PENDING_PAYMENT' | 'CLOSING' | 'PAID' | 'CLOSED'
+export type OrderStatus = 'QUEUED' | 'REJECTED' | 'ACCEPTED' | 'PENDING_PAYMENT' | 'CLOSING' | 'PAID' | 'CLOSED'
 export type FulfillmentStatus = 'NONE' | 'PENDING' | 'GRANTED'
 
 export interface ApiPurchaseStatus {
@@ -120,6 +121,7 @@ export interface ApiPurchaseStatus {
   orderNo: string | null
   orderStatus: OrderStatus | string
   fulfillmentStatus: FulfillmentStatus | string
+  rejectionCode?: string | null
   expireAt: string | null
   amountFen: number
   credits: number
@@ -138,6 +140,7 @@ export interface ApiPurchaseHistoryItem {
   createdAt: string
   expireAt: string | null
   lookupStatus: 'AVAILABLE' | 'UNAVAILABLE'
+  rejectionCode?: string | null
 }
 
 export interface ApiPurchaseHistoryPage {
@@ -248,6 +251,7 @@ export type VisibilityStatus = 'PRIVATE' | 'PUBLIC'
 
 export interface ApiAssetSharing {
   assetId: string
+  directPublish?: boolean
   version: number
   auditStatus: AuditStatus
   publicReason?: string
