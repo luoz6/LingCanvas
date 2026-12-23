@@ -14,7 +14,7 @@ spring:
           metadata:
             signed-login: true
           predicates:
-            - Path=/lingcanvas/user/user/login,/lingcanvas/user/user/register/phone
+            - Path=/lingcanvas/user/user/login,/lingcanvas/user/user/register/phone,/lingcanvas/user/user/register/email/code,/lingcanvas/user/user/register/email,/lingcanvas/user/user/captcha/get,/lingcanvas/user/user/captcha/verify
             - Method=POST
           filters:
             - StripPrefix=2
@@ -103,6 +103,27 @@ spring:
           predicates:
             - Path=/api/purchases/{requestId}
             - Method=GET
+        - id: ai-payment-channels
+          uri: http://order:16102
+          metadata:
+            ai-access: public
+          predicates:
+            - Path=/api/payments/channels
+            - Method=GET
+        - id: ai-payment-sync
+          uri: http://order:16102
+          metadata:
+            ai-access: user
+          predicates:
+            - Path=/api/orders/{orderNo}/payments/sync
+            - Method=POST
+        - id: ai-alipay-notify
+          uri: http://pay:16103
+          metadata:
+            ai-access: public
+          predicates:
+            - Path=/api/payments/alipay/notify
+            - Method=POST
         - id: ai-payments
           uri: http://order:16102
           metadata:

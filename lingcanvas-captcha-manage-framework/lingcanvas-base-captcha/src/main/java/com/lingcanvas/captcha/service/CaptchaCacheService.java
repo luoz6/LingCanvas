@@ -58,4 +58,27 @@ public interface CaptchaCacheService {
 		return 0L;
 	};
 
+	/**
+	 * 原子读取并删除一次性验证码挑战，避免并发重放。
+	 */
+	default String getAndDelete(String key) {
+		if (!exists(key)) {
+			return null;
+		}
+		String value = get(key);
+		delete(key);
+		return value;
+	}
+
+	/**
+	 * 原子消费一次性二次校验凭证，返回 true 当且仅当本次调用成功消费了存在的键。
+	 */
+	default boolean consume(String key) {
+		if (!exists(key)) {
+			return false;
+		}
+		delete(key);
+		return true;
+	}
+
 }

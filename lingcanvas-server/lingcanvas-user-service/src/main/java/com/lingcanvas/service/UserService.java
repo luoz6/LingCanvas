@@ -120,6 +120,44 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         insertAccount(user);
     }
 
+    public void ensureEmailAvailable(String rawEmail) {
+        String email = rawEmail == null ? "" : rawEmail.trim().toLowerCase(java.util.Locale.ROOT);
+        LambdaQueryWrapper<UserEmail> queryWrapper = Wrappers.lambdaQuery(UserEmail.class)
+                .eq(UserEmail::getEmail, email);
+        if (Objects.nonNull(userEmailMapper.selectOne(queryWrapper))) {
+            throw new LingCanvasFrameException(BaseCode.USER_EXIST);
+        }
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public Long registerByEmail(String rawEmail, String password) {
+        if (requestCounter.onRequest()) {
+            throw new LingCanvasFrameException(BaseCode.USER_REGISTER_FREQUENCY);
+        }
+        String email = rawEmail == null ? "" : rawEmail.trim().toLowerCase(java.util.Locale.ROOT);
+        ensureEmailAvailable(email);
+        User user = new User();
+        int at = email.indexOf('@');
+        user.setName(at > 0 ? email.substring(0, Math.min(at, 32)) : email);
+        user.setEmail(email);
+        user.setEmailStatus(1);
+        user.setMobile(null);
+        user.setPassword(PASSWORD_PREFIX + PASSWORDS.encode(password));
+        user.setId(uidGenerator.getUid());
+        userMapper.insert(user);
+        UserEmail userEmail = new UserEmail();
+        userEmail.setId(uidGenerator.getUid());
+        userEmail.setUserId(user.getId());
+        userEmail.setEmail(email);
+        try {
+            userEmailMapper.insert(userEmail);
+        } catch (DuplicateKeyException duplicate) {
+            throw new LingCanvasFrameException(BaseCode.USER_EXIST);
+        }
+        redisCache.del(RedisKeyBuild.createRedisKey(RedisKeyManage.LOGIN_USER_EMAIL_ERROR, email));
+        return user.getId();
+    }
+
     @Transactional(rollbackFor = Exception.class)
     @ServiceLock(lockType= LockType.Write,name = REGISTER_USER_LOCK,keys = {"#userRegisterDto.mobile"})
     public Boolean register(UserRegisterDto userRegisterDto) {
@@ -183,7 +221,9 @@ public class UserService extends ServiceImpl<UserMapper, User> {
         UserLoginVo userLoginVo = new UserLoginVo();
         String code = userLoginDto.getCode();
         String mobile = userLoginDto.getMobile();
-        String email = userLoginDto.getEmail();
+        String email = StringUtil.isNotEmpty(userLoginDto.getEmail())
+                ? userLoginDto.getEmail().trim().toLowerCase(java.util.Locale.ROOT)
+                : userLoginDto.getEmail();
         String password = userLoginDto.getPassword();
         if (StringUtil.isEmpty(mobile) && StringUtil.isEmpty(email)) {
             throw new LingCanvasFrameException(BaseCode.USER_MOBILE_AND_EMAIL_NOT_EXIST);
@@ -226,11 +266,17 @@ public class UserService extends ServiceImpl<UserMapper, User> {
                 var key = RedisKeyBuild.createRedisKey(RedisKeyManage.LOGIN_USER_MOBILE_ERROR, mobile);
                 redisCache.incrBy(key, 1);
                 redisCache.expire(key, 1, TimeUnit.MINUTES);
+            } else if (StringUtil.isNotEmpty(email)) {
+                var key = RedisKeyBuild.createRedisKey(RedisKeyManage.LOGIN_USER_EMAIL_ERROR, email);
+                redisCache.incrBy(key, 1);
+                redisCache.expire(key, 1, TimeUnit.MINUTES);
             }
             throw new LingCanvasFrameException(BaseCode.NAME_PASSWORD_ERROR);
         }
         if (StringUtil.isNotEmpty(mobile)) {
             redisCache.del(RedisKeyBuild.createRedisKey(RedisKeyManage.LOGIN_USER_MOBILE_ERROR, mobile));
+        } else if (StringUtil.isNotEmpty(email)) {
+            redisCache.del(RedisKeyBuild.createRedisKey(RedisKeyManage.LOGIN_USER_EMAIL_ERROR, email));
         }
         user.setPassword(null);
         redisCache.set(RedisKeyBuild.createRedisKey(RedisKeyManage.USER_LOGIN,code,user.getId()),user,

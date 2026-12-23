@@ -1,6 +1,14 @@
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
-import { loginViaBff, registerViaBff, type PhoneCredentials } from '@/api/auth'
+import {
+  loginViaBff,
+  registerEmailViaBff,
+  registerViaBff,
+  sendEmailCodeViaBff,
+  type EmailRegisterCredentials,
+  type LoginCredentials,
+  type PhoneCredentials
+} from '@/api/auth'
 import { ApiError, configureHttpAuth } from '@/api/http'
 import type { AuthSession } from '@/types/api'
 import { formatApiErrorMessage } from '@/utils/errorMap'
@@ -14,12 +22,16 @@ import { useBatchDraftStore } from './batchDraft'
 
 const SESSION_STORAGE_KEY = 'lingcanvas.session.v1'
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const MOBILE_RE = /^1[0-9]{10}$/
+
 function loadStoredSession(): AuthSession | null {
   try {
     const raw = sessionStorage.getItem(SESSION_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<AuthSession>
-    if (parsed.code && parsed.token && parsed.userId && parsed.mobile && /^1[0-9]{10}$/.test(parsed.mobile)) {
+    if (parsed.code && parsed.token && parsed.userId && parsed.mobile
+      && (MOBILE_RE.test(parsed.mobile) || EMAIL_RE.test(parsed.mobile))) {
       return {
         userId: String(parsed.userId),
         code: String(parsed.code),
@@ -83,7 +95,7 @@ export const useAuthStore = defineStore('auth', () => {
     saveStoredSession(null)
     // Preserve draft on 401 session expiration per spec Section 5
     clearUserStores(false)
-    uiStore.openLoginModal('登录已过期，重新登录后可继续。你的画面描述已保留。')
+    uiStore.openLoginModal('登录已过期，重新登录后可继续。你的画面描述已保留。', undefined, { keepRoute: true })
   }
 
   // Reloads interrupt the HTTP response. Restore original request keys for manual
@@ -166,13 +178,92 @@ export const useAuthStore = defineStore('auth', () => {
     switchToLogin?: boolean
   }
 
+  async function requestEmailCode(
+    rawEmail: string,
+    captchaVerification: string
+  ): Promise<{ ok: boolean; cooldownSeconds?: number; error?: string; switchToLogin?: boolean }> {
+    const email = rawEmail.trim().toLowerCase()
+    const verification = captchaVerification.trim()
+    if (!EMAIL_RE.test(email)) return { ok: false, error: '请输入有效的电子邮箱地址（支持 QQ / 163 / Gmail 等）。' }
+    if (!verification) return { ok: false, error: '请先完成滑块人机验证。' }
+    try {
+      const res = await sendEmailCodeViaBff(email, verification)
+      return { ok: true, cooldownSeconds: res.cooldownSeconds ?? 60 }
+    } catch (err) {
+      return {
+        ok: false,
+        switchToLogin: err instanceof ApiError && err.code === 'USER_EXIST',
+        error: formatApiErrorMessage(err, '验证码发送失败，请稍后重试。')
+      }
+    }
+  }
+
+  async function registerWithEmail(params: EmailRegisterCredentials): Promise<AuthResult> {
+    const email = params.email.trim().toLowerCase()
+    const verifyCode = params.verifyCode.trim()
+    const { password } = params
+    if (!EMAIL_RE.test(email)) return { ok: false, error: '请输入有效的电子邮箱地址。' }
+    if (!/^[0-9]{6}$/.test(verifyCode)) return { ok: false, error: '请输入 6 位数字验证码。' }
+    if (!password.trim() || password.length < 8 || password.length > 128) {
+      return { ok: false, error: '请设置 8 至 128 位密码。' }
+    }
+    try {
+      const result = await registerEmailViaBff({ email, verifyCode, password })
+      if (!result.registered) return { ok: false, error: '注册失败，请稍后再试。' }
+    } catch (err) {
+      return {
+        ok: false,
+        switchToLogin: err instanceof ApiError && err.code === 'USER_EXIST',
+        error: formatApiErrorMessage(err, '注册失败，请检查验证码是否正确。')
+      }
+    }
+    try {
+      const res = await loginViaBff({ account: email, password })
+      applyAuthenticatedSession({
+        userId: String(res.userId),
+        code: res.code,
+        token: res.token,
+        mobile: email,
+        maskedLabel: maskMobile(email)
+      })
+      uiStore.pushToast('注册成功，已自动赠送 30 点新手体验算力', 'success')
+      return { ok: true }
+    } catch {
+      return { ok: false, switchToLogin: true, error: '注册成功，自动登录失败，请使用刚设置的密码登录。' }
+    }
+  }
+
+  async function loginWithAccount(params: LoginCredentials): Promise<AuthResult> {
+    const email = (params.email ?? params.account ?? '').trim().toLowerCase()
+    const { password } = params
+    if (!EMAIL_RE.test(email)) {
+      return { ok: false, error: '请输入有效的电子邮箱地址。' }
+    }
+    if (!password.trim()) return { ok: false, error: '请输入密码。' }
+    try {
+      const res = await loginViaBff({ account: email, password })
+      applyAuthenticatedSession({
+        userId: String(res.userId),
+        code: res.code,
+        token: res.token,
+        mobile: email,
+        maskedLabel: maskMobile(email)
+      })
+      return { ok: true }
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'INVALID_CREDENTIALS') {
+        return { ok: false, error: '邮箱或密码不正确。' }
+      }
+      return { ok: false, error: formatApiErrorMessage(err, '登录失败，请稍后再试。') }
+    }
+  }
+
   async function authenticate(params: PhoneCredentials, register: boolean): Promise<AuthResult> {
     const mobile = params.mobile.trim()
     const { password } = params
-    if (!/^1[0-9]{10}$/.test(mobile)) return { ok: false, error: '请输入 11 位手机号。' }
-    if (!password.trim()) return { ok: false, error: '请输入密码。' }
-    if (register && (password.length < 8 || password.length > 128)) {
-      return { ok: false, error: '请设置 8 至 128 位密码。' }
+    if (!MOBILE_RE.test(mobile)) return { ok: false, error: '请输入 11 位手机号。' }
+    if (!password.trim() || (register && (password.length < 8 || password.length > 128))) {
+      return { ok: false, error: register ? '请设置 8 至 128 位密码。' : '请输入密码。' }
     }
     if (register) {
       try {
@@ -198,14 +289,21 @@ export const useAuthStore = defineStore('auth', () => {
       return { ok: true }
     } catch (err) {
       if (register) {
-        return { ok: false, switchToLogin: true, error: '注册成功，自动登录失败，请使用刚设置的密码登录。' }
+        return {
+          ok: false,
+          switchToLogin: true,
+          error: '注册成功，自动登录失败，请使用刚设置的密码登录。'
+        }
       }
       return { ok: false, error: formatApiErrorMessage(err, '登录失败，请稍后再试。') }
     }
   }
 
-  function loginWithPassword(params: PhoneCredentials) {
-    return authenticate(params, false)
+  function loginWithPassword(params: PhoneCredentials | LoginCredentials) {
+    if ('account' in params || 'email' in params || typeof params.mobile !== 'string') {
+      return loginWithAccount(params)
+    }
+    return authenticate({ mobile: params.mobile, password: params.password }, false)
   }
 
   function registerWithPassword(params: PhoneCredentials) {
@@ -226,6 +324,9 @@ export const useAuthStore = defineStore('auth', () => {
     session,
     isLoggedIn,
     init,
+    requestEmailCode,
+    registerWithEmail,
+    loginWithAccount,
     loginWithPassword,
     registerWithPassword,
     logout

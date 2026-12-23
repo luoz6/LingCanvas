@@ -277,8 +277,14 @@ public class RequestValidationFilter implements GlobalFilter, Ordered {
                 throw new LingCanvasFrameException(BaseCode.ONLY_SIGNATURE_ACCESS_IS_ALLOWED);
             }
             SignedLogin login = SignedLogin.parse(originalBody);
-            login.verify(channelDataService.getChannelDataByCode(login.code()).getSignPublicKey(),
-                    request.getPath().value().endsWith("/register/phone"));
+            String reqPath = request.getPath().value();
+            String expectedOp = reqPath.endsWith("/register/phone") ? "register"
+                    : reqPath.endsWith("/register/email/code") ? "send_email_code"
+                    : reqPath.endsWith("/register/email") ? "register_email"
+                    : reqPath.endsWith("/captcha/get") ? "captcha_get"
+                    : reqPath.endsWith("/captcha/verify") ? "captcha_verify"
+                    : null;
+            login.verifyOperation(channelDataService.getChannelDataByCode(login.code()).getSignPublicKey(), expectedOp);
             apiRestrictService.apiRestrict(null, request.getPath().value(), request);
             return new HashMap<>(Map.of(REQUEST_BODY, login.body(), CODE, login.code()));
         }

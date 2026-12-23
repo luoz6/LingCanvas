@@ -40,7 +40,7 @@ aj:
   captcha:
     cache-type: redis
     type: default
-    water-mark: \u6211\u7684\u6C34\u5370
+    water-mark: \u7075\u7ED8 LingCanvas
     slip-offset: 5
     aes-status: true
     interference-options: 2

@@ -43,7 +43,12 @@ const CODE_MESSAGES: Record<string, string> = {
   ASSET_NOT_PUBLISHABLE: '作品当前状态不支持发布，请确认审核状态。',
   ASSET_NOT_PUBLISHED: '作品当前已为私有状态，无需重复撤回。',
 
-  AUTH_RATE_LIMIT: '尝试次数过多，请稍后再试。'
+  AUTH_RATE_LIMIT: '尝试次数过多，请稍后再试。',
+  CAPTCHA_REQUIRED: '请先完成滑块人机验证。',
+  CAPTCHA_INVALID: '人机验证已失效，请重新完成滑块验证。',
+  CAPTCHA_FAILED: '拼图未对齐，请重试。',
+  CAPTCHA_EXPIRED: '验证码已失效，请刷新后重试。',
+  CAPTCHA_UNAVAILABLE: '人机验证暂不可用，请稍后重试。'
 }
 
 export function purchaseRejectionMessage(code?: string | null): string {

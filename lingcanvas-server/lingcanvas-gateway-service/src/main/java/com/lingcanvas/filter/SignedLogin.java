@@ -30,13 +30,20 @@ record SignedLogin(String code, String field, String body, String signature) {
     }
 
     void verify(String signPublicKey, boolean registering) {
+        verifyOperation(signPublicKey, registering ? "register" : null);
+    }
+
+    void verifyOperation(String signPublicKey, String expectedOperation) {
         // The shared verifier removes the signature from its input.
         var params = new HashMap<>(Map.of(CODE, code, field, body, "sign", signature));
         JsonNode payload = object(body);
+        boolean operationOk = expectedOperation == null
+                ? !payload.has("operation")
+                : expectedOperation.equals(payload.path("operation").textValue());
         if (signPublicKey == null || signPublicKey.isBlank()
                 || !RsaSignTool.verifyRsaSign256(params, signPublicKey)
                 || !code.equals(text(payload, CODE))
-                || (registering ? !"register".equals(payload.path("operation").textValue()) : payload.has("operation"))) {
+                || !operationOk) {
             throw invalid();
         }
     }

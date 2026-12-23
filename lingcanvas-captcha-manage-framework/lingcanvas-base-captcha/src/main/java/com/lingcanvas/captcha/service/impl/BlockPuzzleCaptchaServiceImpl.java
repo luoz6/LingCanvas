@@ -88,14 +88,12 @@ public class BlockPuzzleCaptchaServiceImpl extends AbstractCaptchaService {
         if(!validatedReq(r)){
             return r;
         }
-        //取坐标信息
+        // 原子取出并立即删除坐标信息（一次性有效，防止并发重放猜测）
         String codeKey = String.format(REDIS_CAPTCHA_KEY, captchaVO.getToken());
-        if (!CaptchaServiceFactory.getCache(cacheType).exists(codeKey)) {
+        String s = CaptchaServiceFactory.getCache(cacheType).getAndDelete(codeKey);
+        if (StringUtils.isBlank(s)) {
             return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_INVALID);
         }
-        String s = CaptchaServiceFactory.getCache(cacheType).get(codeKey);
-        //验证码只用一次，即刻失效
-        CaptchaServiceFactory.getCache(cacheType).delete(codeKey);
         PointVO point;
         PointVO point1;
         String pointJson;
@@ -145,11 +143,10 @@ public class BlockPuzzleCaptchaServiceImpl extends AbstractCaptchaService {
         }
         try {
             String codeKey = String.format(REDIS_SECOND_CAPTCHA_KEY, captchaVO.getCaptchaVerification());
-            if (!CaptchaServiceFactory.getCache(cacheType).exists(codeKey)) {
+            // 二次校验原子消费，即刻失效（防并发重放）
+            if (!CaptchaServiceFactory.getCache(cacheType).consume(codeKey)) {
                 return ResponseModel.errorMsg(RepCodeEnum.API_CAPTCHA_INVALID);
             }
-            //二次校验取值后，即刻失效
-            CaptchaServiceFactory.getCache(cacheType).delete(codeKey);
         } catch (Exception e) {
             logger.error("验证码坐标解析失败", e);
             return ResponseModel.errorMsg(e.getMessage());
