@@ -102,8 +102,21 @@ public final class Trade {
         }
     }
     public record OrderClosed(String orderNo, String purchaseNo, String reservationId) {}
-    public record PaymentRequest(String orderNo, long amountFen, Instant expireAt) {}
-    public record Payment(String orderNo, String paymentNo, String status) {}
+    public record PaymentRequest(String orderNo, long amountFen, Instant expireAt,
+                                 @JsonInclude(JsonInclude.Include.NON_NULL) String channel) {
+        public PaymentRequest(String orderNo, long amountFen, Instant expireAt) {
+            this(orderNo, amountFen, expireAt, null);
+        }
+    }
+    public record Payment(String orderNo, String paymentNo, String status,
+                          @JsonInclude(JsonInclude.Include.NON_NULL) String channel,
+                          @JsonInclude(JsonInclude.Include.NON_NULL) String payAction,
+                          @JsonInclude(JsonInclude.Include.NON_NULL) String payPayload) {
+        public Payment(String orderNo, String paymentNo, String status) {
+            this(orderNo, paymentNo, status, null, null, null);
+        }
+    }
+    public record PaymentChannels(boolean mockEnabled, boolean alipaySandboxEnabled, String defaultChannel) {}
     public record Confirmed(String orderNo, String paymentNo, String channelTradeNo, long amountFen) {}
     public record Paid(String orderNo, String userId, String reservationId, long credits,
                        @JsonInclude(JsonInclude.Include.NON_NULL) String purchaseNo) {

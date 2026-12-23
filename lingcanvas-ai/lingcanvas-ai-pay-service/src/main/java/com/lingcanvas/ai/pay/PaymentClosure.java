@@ -8,24 +8,30 @@ import org.apache.rocketmq.client.apis.ClientException;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import static com.lingcanvas.ai.trade.Trade.*;
 
-/** Only the local simulator can decide a payment from these rows alone. */
+/** Serializes payment closure across MOCK and ALIPAY_SANDBOX channels. */
 @Configuration(proxyBeanMethods = false)
-@ConditionalOnProperty(name = "AI_MOCK_PAYMENT", havingValue = "true")
 class PaymentClosure {
     private static final Logger LOG = LoggerFactory.getLogger(PaymentClosure.class);
     private final JdbcTemplate db;
     private final TradeMessages messages;
+    private final AlipayPaymentService alipay;
 
     PaymentClosure(JdbcTemplate db, TradeMessages messages) {
+        this(db, messages, null);
+    }
+
+    @Autowired
+    PaymentClosure(JdbcTemplate db, TradeMessages messages, AlipayPaymentService alipay) {
         this.db = db;
         this.messages = messages;
+        this.alipay = alipay;
     }
 
     @Bean(destroyMethod = "close")
@@ -33,7 +39,7 @@ class PaymentClosure {
         return messages.listen("pay-close", CLOSE_REQUEST, CloseRequest.class, this::close);
     }
 
-    private record Locked(String state, String number, String trade, Instant closedAt) {}
+    private record Locked(String state, String number, String trade, Instant closedAt, String channel) {}
 
     // The payment PK serializes this with the mock payment transaction, including first insertion.
     void close(CloseRequest request, String trace) {
@@ -45,14 +51,14 @@ class PaymentClosure {
                 ON DUPLICATE KEY UPDATE order_no=order_no
                 """, order,request.amountFen(),deadline,request.early(),deadline);
         var row = db.queryForObject("""
-                SELECT status,payment_no,channel_trade_no,closed_at FROM payment
+                SELECT status,payment_no,channel_trade_no,closed_at,channel FROM payment
                  WHERE order_no=? AND amount_fen=? AND expire_at=? AND (? OR expire_at<=UTC_TIMESTAMP(3))
-                   AND (channel='MOCK' OR (channel IS NULL AND payment_no IS NULL AND status='CLOSED'))
+                   AND (channel IN ('MOCK','ALIPAY_SANDBOX') OR (channel IS NULL AND payment_no IS NULL AND status='CLOSED'))
                  FOR UPDATE
                 """, (r,n) -> {
             var closed = r.getObject(4,LocalDateTime.class);
             return new Locked(r.getString(1),r.getString(2),r.getString(3),
-                    closed == null ? null : closed.toInstant(ZoneOffset.UTC));
+                    closed == null ? null : closed.toInstant(ZoneOffset.UTC), r.getString(5));
         },order,request.amountFen(),deadline,request.early());
         switch (row.state()) {
             case "PAID" -> {
@@ -76,12 +82,20 @@ class PaymentClosure {
                                 closed.isBefore(request.expireAt())),null);
             }
             case "PAYING", "UNKNOWN", "CLOSING" -> {
-                // No authoritative result. A subsequent check can only use a confirmed terminal state.
-                db.update("""
-                        UPDATE payment SET status='CLOSING',next_check_at=UTC_TIMESTAMP(3)+INTERVAL 60 SECOND,
-                               version=version+1 WHERE order_no=?
-                        """,order);
-                LOG.warn("Payment needs reconciliation for order {}",order);
+                if (AlipaySandboxClient.CHANNEL.equals(row.channel()) && alipay != null) {
+                    db.update("""
+                            UPDATE payment SET status='CLOSING',next_check_at=UTC_TIMESTAMP(3),version=version+1
+                             WHERE order_no=?
+                            """, order);
+                    LOG.info("Scheduled Alipay reconciliation/close for order {}", order);
+                } else {
+                    // No authoritative result. A subsequent check can only use a confirmed terminal state.
+                    db.update("""
+                            UPDATE payment SET status='CLOSING',next_check_at=UTC_TIMESTAMP(3)+INTERVAL 60 SECOND,
+                                   version=version+1 WHERE order_no=?
+                            """,order);
+                    LOG.warn("Payment needs reconciliation for order {}",order);
+                }
             }
             default -> throw new IllegalStateException("Unsupported payment state");
         }

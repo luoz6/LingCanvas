@@ -40,6 +40,19 @@ class CampaignOrders {
         return result.getBody().hasOrder();
     }
 
+    record BatchOrders(Map<String, OrderView> orders) {}
+
+    BatchOrders lookupBatch(List<String> purchaseNos) {
+        if (purchaseNos == null || purchaseNos.isEmpty()) return new BatchOrders(Map.of());
+        var result = order.post().uri("/internal/orders/batch-lookup")
+                .body(Map.of("purchaseNos", purchaseNos)).retrieve()
+                .toEntity(new ParameterizedTypeReference<Map<String, OrderView>>() {});
+        if (result.getStatusCode().value() != 200 || result.getBody() == null) {
+            throw new ResponseStatusException(SERVICE_UNAVAILABLE, "ORDER_STATUS_UNAVAILABLE");
+        }
+        return new BatchOrders(result.getBody());
+    }
+
     Map<String, OrderSummary> lookupPage(List<String> purchaseNos, long user) {
         var result = order.post().uri("/internal/orders/by-purchases").header(USER, Long.toString(user))
                 .body(Map.of("purchaseNos", purchaseNos)).retrieve()

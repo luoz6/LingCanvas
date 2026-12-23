@@ -27,7 +27,7 @@ class CampaignDbBudget {
                      @Value("${ai.outbox.db-operations:1}") int relayReads,
                      @Value("${AI_CAMPAIGN_DB_WAIT_MS:100}") long waitMs) {
         boolean expanded = pool >= 16;
-        int background = expanded ? 2 : 1;
+        int background = pool >= 24 ? 4 : expanded ? 2 : 1;
         if (pool < 5 || replayReads < 1 || replayReads > background || relayReads < 1
                 || relayReads > background || waitMs < 0) {
             throw new IllegalArgumentException("Campaign database budgets exceed the configured pool");
@@ -36,14 +36,16 @@ class CampaignDbBudget {
         this.waitMs = waitMs;
         // The five-connection pool reserves detail, terminal, Relay and pressure separately.
         // Cold replay and purchase writes use the remaining foreground connection in turn.
-        int admissionLimit = expanded ? Math.min(4,pool-9-replayReads-relayReads) : 1;
+        // Larger pools scale T1 admission concurrency to unlock InnoDB Group Commit.
+        int admissionLimit = expanded ? Math.max(4, Math.min(12, pool - 8 - replayReads - relayReads)) : 1;
+        int confirmLimit = expanded ? Math.min(6, Math.max(3, pool / 4)) : 1;
         var admission = new Semaphore(admissionLimit, true);
         replay = pool==5 ? admission : new Semaphore(replayReads,true);
-        permits = Map.of(Work.ADMISSION, admission, Work.DETAIL, new Semaphore(1, true),
-                Work.CATALOG, expanded ? new Semaphore(1, true) : admission,
+        permits = Map.of(Work.ADMISSION, admission, Work.DETAIL, new Semaphore(expanded ? 2 : 1, true),
+                Work.CATALOG, expanded ? new Semaphore(2, true) : admission,
                 Work.TERMINAL, new Semaphore(background, true),
-                Work.QUEUE, expanded ? new Semaphore(1,true) : admission,
-                Work.CONFIRM, expanded ? new Semaphore(3,true) : admission,
+                Work.QUEUE, expanded ? new Semaphore(background,true) : admission,
+                Work.CONFIRM, expanded ? new Semaphore(confirmLimit,true) : admission,
                 Work.PRESSURE, new Semaphore(1,true));
     }
 

@@ -58,7 +58,10 @@ class CreationTaskController {
     }
     record Accepted(String requestId, String taskId, String status, long costCredits) {}
     record Asset(String assetId, int imageIndex, String mediaType) {}
-    record TaskView(String taskId, String status, long costCredits, Instant createdAt, List<Asset> assets) {}
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record TaskView(String taskId, String status, long costCredits, Instant createdAt, List<Asset> assets,
+                    String batchId, String style, String styleLabel, TaskFailure reason,
+                    String templateId, String templateTitle, String appTitle, String subjectSummary) {}
     private record Saved(String taskId, byte[] hash, long credits, String status) {
         Accepted replay(String requestId, byte[] requested) {
             if (!MessageDigest.isEqual(hash, requested))
@@ -154,17 +157,40 @@ class CreationTaskController {
     }
 
     private List<TaskView> views(long user, Long task) {
-        // The local model delivers one image per task.
+        // The local model delivers one image per task. Single join avoids per-card detail lookups.
         return db.query("""
-                SELECT t.task_id,t.status,t.cost_credits,t.created_at,a.asset_id
-                  FROM creation_task t LEFT JOIN asset a
+                SELECT t.task_id,t.status,t.cost_credits,t.created_at,t.failure_code,a.asset_id,
+                       i.batch_id,i.style_key,s.label AS style_label,
+                       b.template_id,b.fields_json,v.title AS template_title,v.app_id
+                  FROM creation_task t
+                  LEFT JOIN asset a
                     ON a.task_id=t.task_id AND a.owner_id=t.user_id AND a.image_index=0
+                  LEFT JOIN creation_batch_item i ON i.task_id=t.task_id
+                  LEFT JOIN creation_batch b ON b.batch_id=i.batch_id AND b.user_id=t.user_id
+                  LEFT JOIN creation_template v ON v.template_id=b.template_id AND v.version=b.template_version
+                  LEFT JOIN JSON_TABLE(v.styles_json, '$[*]' COLUMNS (
+                      style_key VARCHAR(48) PATH '$.key', label VARCHAR(80) PATH '$.label'
+                  )) s ON s.style_key=i.style_key
                  WHERE t.user_id=? AND (? IS NULL OR t.task_id=?)
                  ORDER BY t.created_at DESC,t.task_id DESC LIMIT 50
-                """, (r, i) -> new TaskView(r.getString(1), r.getString(2), r.getLong(3),
-                r.getObject(4, LocalDateTime.class).toInstant(ZoneOffset.UTC),
-                r.getString(5) == null ? List.of() : List.of(new Asset(r.getString(5), 0, "image/png"))),
-                user, task, task);
+                """, (r, i) -> {
+            String status = r.getString("status");
+            String assetId = r.getString("asset_id");
+            return new TaskView(
+                    r.getString("task_id"),
+                    status,
+                    r.getLong("cost_credits"),
+                    r.getObject("created_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
+                    assetId == null ? List.of() : List.of(new Asset(assetId, 0, "image/png")),
+                    r.getString("batch_id"),
+                    r.getString("style_key"),
+                    r.getString("style_label"),
+                    TaskFailure.forTask(status, r.getString("failure_code")),
+                    r.getString("template_id"),
+                    r.getString("template_title"),
+                    CreationTitles.appTitle(r.getObject("app_id", Long.class)),
+                    CreationTitles.subjectSummary(r.getString("fields_json")));
+        }, user, task, task);
     }
 
     @PostMapping("/api/tasks/{taskId}/cancel")

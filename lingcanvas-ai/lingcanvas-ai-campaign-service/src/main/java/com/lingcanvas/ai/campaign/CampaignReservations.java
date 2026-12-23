@@ -132,10 +132,29 @@ class CampaignReservations {
     private void recordReservation(long campaign,long number,long purchase,long user,LocalDateTime createBy) {
         db.update("""
                 INSERT INTO campaign_reservation(reservation_id,purchase_no,campaign_id,user_id,status,create_by,next_check_at)
-                VALUES (?,?,?,?,'RESERVED',?,LEAST(?,UTC_TIMESTAMP(3)+INTERVAL 15 SECOND))
+                VALUES (?,?,?,?,'RESERVED',?,LEAST(?,UTC_TIMESTAMP(3)+INTERVAL 3 SECOND))
                 """,number,purchase,campaign,user,createBy,createBy);
         recordStock(campaign,number,"RESERVE",-1);
     }
+
+    void recordReservationsBatch(long campaign, java.util.List<BatchReservation> items) {
+        if (items.isEmpty()) return;
+        var resRows = new java.util.ArrayList<Object[]>(items.size());
+        var flowRows = new java.util.ArrayList<Object[]>(items.size());
+        for (var item : items) {
+            resRows.add(new Object[]{item.reservation(), item.purchase(), campaign, item.user(), item.createBy(), item.createBy()});
+            flowRows.add(new Object[]{id(newId()), campaign, item.reservation(), "RESERVE", -1});
+        }
+        db.batchUpdate("""
+                INSERT INTO campaign_reservation(reservation_id,purchase_no,campaign_id,user_id,status,create_by,next_check_at)
+                VALUES (?,?,?,?,'RESERVED',?,LEAST(?,UTC_TIMESTAMP(3)+INTERVAL 3 SECOND))
+                """, resRows);
+        db.batchUpdate("""
+                INSERT INTO campaign_stock_flow(flow_id,campaign_id,reservation_id,operation,delta) VALUES (?,?,?,?,?)
+                """, flowRows);
+    }
+
+    record BatchReservation(long reservation, long purchase, long user, LocalDateTime createBy) {}
 
     void recordStock(long campaign,long number,String operation,int delta) {
         requireOne(db.update("""

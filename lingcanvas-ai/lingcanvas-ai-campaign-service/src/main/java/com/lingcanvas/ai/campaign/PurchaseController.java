@@ -118,14 +118,25 @@ class PurchaseController {
         String mode = flash ? "MYSQL" : "NORMAL";
         String outcome = "error";
         try {
-            var prior = replay.find(identity);
-            if (prior.isPresent()) {
-                Accepted result = accepted(identity,hash,prior.get());
+            var cached = replay.findCached(identity);
+            if (cached.isPresent()) {
+                Accepted result = accepted(identity,hash,cached.get());
                 outcome = "accepted";
                 return result;
             }
             var route = flash ? runtime.cachedAdmission(campaignId,budget) : null;
             if (route != null) mode = route.mode().name();
+            // For an open REDIS_MQ campaign, reserve.lua checks same-campaign idempotency atomically
+            // and T1 UNIQUE(user_id, request_id) catches cross-campaign replays without a cold DB read.
+            boolean fastRedisPath = route != null && route.mode() == CampaignRuntime.Mode.REDIS_MQ && route.open();
+            if (!fastRedisPath) {
+                var prior = replay.find(identity);
+                if (prior.isPresent()) {
+                    Accepted result = accepted(identity,hash,prior.get());
+                    outcome = "accepted";
+                    return result;
+                }
+            }
             Accepted result = accept(identity, request, packageId, route, hash, mode);
             outcome = "accepted";
             return result;

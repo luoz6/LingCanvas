@@ -27,9 +27,11 @@ class CreationBatches {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record Item(int index, String taskId, String style, String status, long costCredits, String assetId,
                 TaskFailure reason, String styleLabel) {}
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     record Detail(String batchId, Instant createdAt, String status, int total, int succeeded, int failed,
                   int cancelled, int pending, long totalCredits, long frozenCredits, long consumedCredits,
-                  long releasedCredits, List<Item> items) {}
+                  long releasedCredits, List<Item> items, String templateId, String templateTitle,
+                  String appTitle, String subjectSummary) {}
 
     @JsonPropertyOrder({"templateId", "templateVersion", "modelId", "fields", "styles", "sourceTaskId", "pricingVersion", "previewHash",
             "routingPolicy", "capabilityVersion"})
@@ -128,7 +130,8 @@ class CreationBatches {
 
     Detail detail(long user, String batchId) {
         return db.query("""
-                SELECT b.created_at,b.total_credits,i.item_index,i.task_id,i.style_key,t.status,t.cost_credits,
+                SELECT b.created_at,b.total_credits,b.template_id,b.fields_json,v.title AS template_title,v.app_id,
+                       i.item_index,i.task_id,i.style_key,t.status,t.cost_credits,
                        t.failure_code,a.asset_id,s.label AS style_label
                   FROM creation_batch b JOIN creation_batch_item i ON i.batch_id=b.batch_id
                   JOIN creation_task t ON t.task_id=i.task_id AND t.user_id=b.user_id
@@ -142,6 +145,10 @@ class CreationBatches {
             if (!result.next()) throw notFound();
             Instant createdAt = result.getObject("created_at", LocalDateTime.class).toInstant(ZoneOffset.UTC);
             long totalCredits = result.getLong("total_credits");
+            String templateId = result.getString("template_id");
+            String templateTitle = result.getString("template_title");
+            String appTitle = CreationTitles.appTitle(result.getObject("app_id", Long.class));
+            String subjectSummary = CreationTitles.subjectSummary(result.getString("fields_json"));
             var items = new ArrayList<Item>();
             int succeeded = 0, failed = 0, cancelled = 0, queued = 0;
             boolean verifying = false;
@@ -165,7 +172,8 @@ class CreationBatches {
             int pending = total - succeeded - failed - cancelled;
             String status = status(total, queued, verifying, pending, succeeded, cancelled);
             return new Detail(batchId, createdAt, status, total, succeeded, failed, cancelled, pending,
-                    totalCredits, totalCredits - consumed - released, consumed, released, List.copyOf(items));
+                    totalCredits, totalCredits - consumed - released, consumed, released, List.copyOf(items),
+                    templateId, templateTitle, appTitle, subjectSummary);
         }, user, id(batchId));
     }
 

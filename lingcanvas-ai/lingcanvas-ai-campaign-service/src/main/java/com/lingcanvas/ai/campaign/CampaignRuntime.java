@@ -116,6 +116,15 @@ class CampaignRuntime {
         });
     }
 
+    void releaseQueueSlots(Route route, List<Long> reservations, java.util.Map<Integer, Integer> bucketCounts, int unbucketedCount) {
+        if (pressure!=null) pressure.releaseBatch(route.campaign(),route.epoch(),bucketCounts,unbucketedCount);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() {
+                for (long reservation : reservations) completed.put(reservation,true);
+            }
+        });
+    }
+
     boolean recentlyCompleted(long reservation) {
         return completed.getIfPresent(reservation)!=null;
     }

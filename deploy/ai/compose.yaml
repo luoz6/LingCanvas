@@ -2,6 +2,12 @@ name: lingcanvas-ai-v0
 services:
   mysql:
     image: mysql:8.0
+    command:
+      - "--innodb-buffer-pool-size=512M"
+      - "--innodb-log-file-size=256M"
+      - "--innodb-io-capacity=2000"
+      - "--innodb-io-capacity-max=4000"
+      - "--max-connections=300"
     environment:
       MYSQL_ROOT_PASSWORD: ${AI_DB_PASSWORD:?Run scripts/ai/Start-Infrastructure.ps1 first}
       TZ: UTC
@@ -97,6 +103,12 @@ services:
       interval: 4s
       timeout: 3s
       retries: 30
+  mailpit:
+    image: axllent/mailpit:latest
+    ports: ["127.0.0.1:18025:8025"]
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
   base-data:
     profiles: [auth]
     healthcheck:
@@ -150,6 +162,16 @@ services:
       SPRING_DATASOURCE_USERNAME: ai_auth
       SPRING_DATASOURCE_PASSWORD: ${AI_AUTH_PASSWORD}
       SPRING_APPLICATION_JSON: '{"spring.cloud.openfeign.client.config.lingcanvas-base-data-service.url":"http://base-data:6083"}'
+      AI_MAIL_HOST: ${AI_MAIL_HOST:-mailpit}
+      AI_MAIL_PORT: ${AI_MAIL_PORT:-1025}
+      AI_MAIL_USERNAME: ${AI_MAIL_USERNAME:-}
+      AI_MAIL_PASSWORD: ${AI_MAIL_PASSWORD:-}
+      AI_MAIL_FROM: ${AI_MAIL_FROM:-no-reply@lingcanvas.local}
+      AI_MAIL_SSL: ${AI_MAIL_SSL:-false}
+      AI_MAIL_STARTTLS: ${AI_MAIL_STARTTLS:-false}
+      AI_CREATION_URL: http://creation:16104
+      AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
+      AI_WELCOME_CREDITS: ${AI_WELCOME_CREDITS:-30}
   gateway:
     profiles: [auth]
     healthcheck:
@@ -158,7 +180,7 @@ services:
       timeout: 5s
       retries: 30
     image: maven:3.9.11-eclipse-temurin-17
-    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    command: java -XX:ActiveProcessorCount=4 -Xms64m -Xmx512m -jar /app.jar
     volumes:
       - ../../lingcanvas-server/lingcanvas-gateway-service/target/lingcanvas-gateway-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
     depends_on: [redis, base-data, user]
@@ -175,8 +197,8 @@ services:
       MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: health
       MANAGEMENT_ENDPOINT_HEALTH_SHOWDETAILS: never
       SPRING_APPLICATION_JSON: '{"spring.cloud.openfeign.client.config.lingcanvas-base-data-service.url":"http://base-data:6083"}'
-      AI_GATEWAY_PURCHASE_QPS: ${AI_GATEWAY_PURCHASE_QPS:-200}
-      AI_GATEWAY_STATUS_QPS: ${AI_GATEWAY_STATUS_QPS:-100}
+      AI_GATEWAY_PURCHASE_QPS: ${AI_GATEWAY_PURCHASE_QPS:-300}
+      AI_GATEWAY_STATUS_QPS: ${AI_GATEWAY_STATUS_QPS:-300}
       AI_GATEWAY_PAYMENT_QPS: ${AI_GATEWAY_PAYMENT_QPS:-100}
       AI_GATEWAY_CANCEL_QPS: ${AI_GATEWAY_CANCEL_QPS:-100}
       AI_GATEWAY_SHARED_ASSET_QPS: ${AI_GATEWAY_SHARED_ASSET_QPS:-10}
@@ -189,7 +211,7 @@ services:
       timeout: 5s
       retries: 30
     image: maven:3.9.11-eclipse-temurin-17
-    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    command: java -XX:ActiveProcessorCount=4 -Xms64m -Xmx512m -jar /app.jar
     volumes:
       - ../../lingcanvas-ai/lingcanvas-ai-campaign-service/target/lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
     depends_on: [mysql, proxy, campaign-redis, redis]
@@ -208,16 +230,16 @@ services:
       SPRING_DATA_REDIS_TIMEOUT: 500ms
       SPRING_DATA_REDIS_CONNECT_TIMEOUT: 500ms
       MANAGEMENT_HEALTH_REDIS_ENABLED: "false"
-      AI_CAMPAIGN_RATE: ${AI_CAMPAIGN_RATE:-50}
-      AI_CAMPAIGN_BURST: ${AI_CAMPAIGN_BURST:-100}
-      AI_CAMPAIGN_REPLAY_READS: ${AI_CAMPAIGN_REPLAY_READS:-1}
+      AI_CAMPAIGN_RATE: ${AI_CAMPAIGN_RATE:-200}
+      AI_CAMPAIGN_BURST: ${AI_CAMPAIGN_BURST:-400}
+      AI_CAMPAIGN_REPLAY_READS: ${AI_CAMPAIGN_REPLAY_READS:-2}
       AI_CAMPAIGN_REPLAY_WAIT_MS: ${AI_CAMPAIGN_REPLAY_WAIT_MS:-100}
       AI_CAMPAIGN_REPLAY_SHARED_WAIT_MS: ${AI_CAMPAIGN_REPLAY_SHARED_WAIT_MS:-300}
       AI_CAMPAIGN_REPLAY_QUERY_TIMEOUT_SECONDS: ${AI_CAMPAIGN_REPLAY_QUERY_TIMEOUT_SECONDS:-1}
       AI_CAMPAIGN_DB_CONNECT_TIMEOUT_MS: ${AI_CAMPAIGN_DB_CONNECT_TIMEOUT_MS:-1000}
       AI_CAMPAIGN_DB_SOCKET_TIMEOUT_MS: ${AI_CAMPAIGN_DB_SOCKET_TIMEOUT_MS:-5000}
-      AI_CAMPAIGN_DB_POOL_SIZE: ${AI_CAMPAIGN_DB_POOL_SIZE:-5}
-      AI_CAMPAIGN_DB_WAIT_MS: ${AI_CAMPAIGN_DB_WAIT_MS:-100}
+      AI_CAMPAIGN_DB_POOL_SIZE: ${AI_CAMPAIGN_DB_POOL_SIZE:-24}
+      AI_CAMPAIGN_DB_WAIT_MS: ${AI_CAMPAIGN_DB_WAIT_MS:-200}
       AI_CAMPAIGN_QUEUE_TEST_ENABLED: ${AI_CAMPAIGN_QUEUE_TEST_ENABLED:-false}
       AI_CAMPAIGN_QUEUE_TEST_KEY: ${AI_CAMPAIGN_QUEUE_TEST_KEY:-}
       AI_CAMPAIGN_OPS_KEY: ${AI_CAMPAIGN_OPS_KEY:-}
@@ -225,25 +247,25 @@ services:
       AI_CAMPAIGN_REBUILD_LEASE_SECONDS: ${AI_CAMPAIGN_REBUILD_LEASE_SECONDS:-30}
       AI_CAMPAIGN_REBUILD_FREEZE_SECONDS: ${AI_CAMPAIGN_REBUILD_FREEZE_SECONDS:-8}
       AI_CAMPAIGN_ADMISSION_BUCKETS: ${AI_CAMPAIGN_ADMISSION_BUCKETS:-16}
-      AI_CAMPAIGN_ADMISSION_MAX_QUEUED: ${AI_CAMPAIGN_ADMISSION_MAX_QUEUED:-256}
+      AI_CAMPAIGN_ADMISSION_MAX_QUEUED: ${AI_CAMPAIGN_ADMISSION_MAX_QUEUED:-1024}
       AI_CAMPAIGN_ADMISSION_SCAN_MS: ${AI_CAMPAIGN_ADMISSION_SCAN_MS:-10000}
       AI_CAMPAIGN_MAX_HOLDS: ${AI_CAMPAIGN_MAX_HOLDS:-10000}
-      AI_CAMPAIGN_CONFIRM_PER_ACTIVITY: ${AI_CAMPAIGN_CONFIRM_PER_ACTIVITY:-1}
-      AI_CAMPAIGN_CONFIRM_WAIT_MS: ${AI_CAMPAIGN_CONFIRM_WAIT_MS:-200}
+      AI_CAMPAIGN_CONFIRM_PER_ACTIVITY: ${AI_CAMPAIGN_CONFIRM_PER_ACTIVITY:-2}
+      AI_CAMPAIGN_CONFIRM_WAIT_MS: ${AI_CAMPAIGN_CONFIRM_WAIT_MS:-300}
       AI_CAMPAIGN_RUNTIME_CACHE_MS: ${AI_CAMPAIGN_RUNTIME_CACHE_MS:-500}
       AI_CAMPAIGN_QUEUE_BATCH_SIZE: ${AI_CAMPAIGN_QUEUE_BATCH_SIZE:-64}
       AI_CAMPAIGN_QUEUE_MAX_BATCHES: ${AI_CAMPAIGN_QUEUE_MAX_BATCHES:-8}
       AI_CAMPAIGN_QUEUE_SCAN_MS: ${AI_CAMPAIGN_QUEUE_SCAN_MS:-500}
       AI_CAMPAIGN_PROJECTION_WORKERS: ${AI_CAMPAIGN_PROJECTION_WORKERS:-2}
-      AI_CAMPAIGN_PROJECTION_BATCH_SIZE: ${AI_CAMPAIGN_PROJECTION_BATCH_SIZE:-32}
+      AI_CAMPAIGN_PROJECTION_BATCH_SIZE: ${AI_CAMPAIGN_PROJECTION_BATCH_SIZE:-64}
       AI_CAMPAIGN_PROJECTION_MAX_BATCHES: ${AI_CAMPAIGN_PROJECTION_MAX_BATCHES:-8}
       AI_CAMPAIGN_PROJECTION_SCAN_MS: ${AI_CAMPAIGN_PROJECTION_SCAN_MS:-500}
       AI_CAMPAIGN_PROJECTION_BLOCK_AFTER_SECONDS: ${AI_CAMPAIGN_PROJECTION_BLOCK_AFTER_SECONDS:-30}
       AI_MQ_THREADS_CAMPAIGN_CONFIRM: ${AI_MQ_THREADS_CAMPAIGN_CONFIRM:-3}
-      AI_CAMPAIGN_OUTBOX_BATCH: ${AI_CAMPAIGN_OUTBOX_BATCH:-8}
-      AI_CAMPAIGN_OUTBOX_SENDERS: ${AI_CAMPAIGN_OUTBOX_SENDERS:-1}
-      AI_CAMPAIGN_OUTBOX_DB_OPERATIONS: ${AI_CAMPAIGN_OUTBOX_DB_OPERATIONS:-1}
-      AI_CAMPAIGN_OUTBOX_SCAN_MS: ${AI_CAMPAIGN_OUTBOX_SCAN_MS:-2000}
+      AI_CAMPAIGN_OUTBOX_BATCH: ${AI_CAMPAIGN_OUTBOX_BATCH:-32}
+      AI_CAMPAIGN_OUTBOX_SENDERS: ${AI_CAMPAIGN_OUTBOX_SENDERS:-4}
+      AI_CAMPAIGN_OUTBOX_DB_OPERATIONS: ${AI_CAMPAIGN_OUTBOX_DB_OPERATIONS:-2}
+      AI_CAMPAIGN_OUTBOX_SCAN_MS: ${AI_CAMPAIGN_OUTBOX_SCAN_MS:-200}
       AI_MQ_THREADS_CAMPAIGN_SOLD: ${AI_MQ_THREADS_CAMPAIGN_SOLD:-1}
       AI_MQ_THREADS_CAMPAIGN_RELEASE: ${AI_MQ_THREADS_CAMPAIGN_RELEASE:-1}
       AI_CAMPAIGN_LIST_READS: ${AI_CAMPAIGN_LIST_READS:-1}
@@ -256,15 +278,16 @@ services:
       timeout: 5s
       retries: 30
     image: maven:3.9.11-eclipse-temurin-17
-    command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
+    command: java -XX:ActiveProcessorCount=4 -Xms64m -Xmx512m -jar /app.jar
     volumes:
       - ../../lingcanvas-ai/lingcanvas-ai-order-service/target/lingcanvas-ai-order-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
     depends_on: [mysql, proxy]
     ports: ["127.0.0.1:16102:16102"]
     environment:
-      AI_ORDER_OUTBOX_SENDERS: ${AI_ORDER_OUTBOX_SENDERS:-1}
-      AI_ORDER_OUTBOX_DB_OPERATIONS: ${AI_ORDER_OUTBOX_DB_OPERATIONS:-1}
-      AI_MQ_THREADS_ORDER_CREATE: ${AI_MQ_THREADS_ORDER_CREATE:-0}
+      AI_ORDER_DB_POOL_SIZE: ${AI_ORDER_DB_POOL_SIZE:-16}
+      AI_ORDER_OUTBOX_SENDERS: ${AI_ORDER_OUTBOX_SENDERS:-4}
+      AI_ORDER_OUTBOX_DB_OPERATIONS: ${AI_ORDER_OUTBOX_DB_OPERATIONS:-2}
+      AI_MQ_THREADS_ORDER_CREATE: ${AI_MQ_THREADS_ORDER_CREATE:-16}
       AI_MYSQL: mysql:3306
       AI_BIND: 0.0.0.0
       AI_MQ_ENDPOINTS: proxy:8081
@@ -292,7 +315,14 @@ services:
       AI_MQ_ENDPOINTS: proxy:8081
       AI_SERVICE_PASSWORD: ${AI_PAY_PASSWORD}
       AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
-      AI_MOCK_PAYMENT: "true"
+      AI_MOCK_PAYMENT: ${AI_MOCK_PAYMENT:-true}
+      AI_PAYMENT_CHANNEL: ${AI_PAYMENT_CHANNEL:-MOCK}
+      AI_ALIPAY_GATEWAY: ${AI_ALIPAY_GATEWAY:-https://openapi-sandbox.dl.alipaydev.com/gateway.do}
+      AI_ALIPAY_APP_ID: ${AI_ALIPAY_APP_ID:-}
+      AI_ALIPAY_PRIVATE_KEY: ${AI_ALIPAY_PRIVATE_KEY:-}
+      AI_ALIPAY_PUBLIC_KEY: ${AI_ALIPAY_PUBLIC_KEY:-}
+      AI_ALIPAY_RETURN_URL: ${AI_ALIPAY_RETURN_URL:-}
+      AI_ALIPAY_NOTIFY_URL: ${AI_ALIPAY_NOTIFY_URL:-}
   creation:
     profiles: [ai]
     healthcheck:
@@ -304,6 +334,7 @@ services:
     command: java -XX:ActiveProcessorCount=2 -Xms64m -Xmx384m -jar /app.jar
     volumes:
       - wan-receipts:/wan-receipts
+      - ../../lingcanvas-web/public:/studio-assets:ro
       - ../../lingcanvas-ai/lingcanvas-ai-creation-service/target/lingcanvas-ai-creation-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
     depends_on:
       mysql:
@@ -321,11 +352,16 @@ services:
       AI_CATALOG_CACHE_ENABLED: ${AI_CATALOG_CACHE_ENABLED:-false}
       AI_INTERNAL_KEY: ${AI_INTERNAL_KEY}
       AI_OBJECT_ENDPOINT: http://object-store:9000
+      AI_STUDIO_ASSETS_DIR: /studio-assets
+      AI_BANANA_ENABLED: ${AI_BANANA_ENABLED:-false}
+      AI_BANANA_BASE_URL: ${AI_BANANA_BASE_URL:-https://generativelanguage.googleapis.com}
+      AI_BANANA_API_KEY: ${AI_BANANA_API_KEY:-}
+      AI_BANANA_MODEL: ${AI_BANANA_MODEL:-gemini-2.5-flash-image}
       AI_WAN_RECEIPT_DIR: /wan-receipts
       AI_WAN_REVIEW_KEY: ${AI_WAN_REVIEW_KEY:-}
       AI_ASSET_REVIEW_KEY: ${AI_ASSET_REVIEW_KEY:-}
       AI_COMMUNITY_ENABLED: ${AI_COMMUNITY_ENABLED:-false}
-      AI_DIRECT_PUBLISH_ENABLED: ${AI_DIRECT_PUBLISH_ENABLED:-false}
+      AI_DIRECT_PUBLISH_ENABLED: ${AI_DIRECT_PUBLISH_ENABLED:-true}
       AI_COMMUNITY_RANK_ENABLED: ${AI_COMMUNITY_RANK_ENABLED:-true}
       AI_INBOX_STREAM_ENABLED: ${AI_INBOX_STREAM_ENABLED:-false}
       AI_REDIS_HOST: redis

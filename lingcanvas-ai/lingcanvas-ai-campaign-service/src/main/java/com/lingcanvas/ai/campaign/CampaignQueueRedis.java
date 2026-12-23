@@ -168,6 +168,46 @@ class CampaignQueueRedis {
         return available;
     }
 
+    record BatchApply(CampaignRuntime.Route route, Projection projection) {}
+
+    List<Result> applyBatch(List<BatchApply> items) {
+        if (items.isEmpty()) return List.of();
+        if (items.size() == 1) {
+            var single = items.get(0);
+            return List.of(apply(single.route(), single.projection()));
+        }
+        byte[] script = APPLY.getScriptAsString().getBytes(StandardCharsets.UTF_8);
+        List<Object> raw = redis.executePipelined((RedisCallback<Object>) connection -> {
+            for (var item : items) {
+                var k = keys(item.route());
+                var arguments = new ArrayList<String>(k.size() + 5);
+                arguments.addAll(k);
+                arguments.add(epoch(item.route()));
+                arguments.add(Long.toString(item.projection().reservation()));
+                arguments.add(item.projection().target());
+                arguments.add(item.projection().purchase() == null ? "" : item.projection().purchase().toString());
+                arguments.add(item.projection().user() == null ? "" : item.projection().user().toString());
+                byte[][] bytes = arguments.stream().map(v -> v.getBytes(StandardCharsets.UTF_8)).toArray(byte[][]::new);
+                connection.scriptingCommands().eval(script, ReturnType.VALUE, k.size(), bytes);
+            }
+            return null;
+        });
+        var results = new ArrayList<Result>(items.size());
+        for (int i = 0; i < items.size(); i++) {
+            Object value = i < raw.size() ? raw.get(i) : null;
+            if (value instanceof String s) {
+                try {
+                    results.add(Result.valueOf(s));
+                } catch (IllegalArgumentException unknown) {
+                    results.add(Result.NOT_READY);
+                }
+            } else {
+                results.add(Result.NOT_READY);
+            }
+        }
+        return results;
+    }
+
     Result apply(CampaignRuntime.Route route,Projection projection) {
         return run(APPLY,keys(route),epoch(route),Long.toString(projection.reservation()),projection.target(),
                 projection.purchase()==null ? "" : projection.purchase().toString(),

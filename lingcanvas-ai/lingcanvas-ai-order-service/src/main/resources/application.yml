@@ -9,7 +9,7 @@ spring:
     username: ai_order
     password: ${AI_SERVICE_PASSWORD}
     hikari:
-      maximum-pool-size: 5
+      maximum-pool-size: ${AI_ORDER_DB_POOL_SIZE:16}
 management:
   endpoints:
     web:

@@ -15,6 +15,7 @@ import org.apache.rocketmq.client.apis.ClientServiceProvider;
 import org.apache.rocketmq.client.apis.consumer.FilterExpression;
 import org.apache.rocketmq.client.apis.consumer.MessageListener;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.apache.rocketmq.client.apis.consumer.SimpleConsumer;
 import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.producer.Producer;
 
@@ -82,6 +83,13 @@ public final class RocketTransport implements AutoCloseable {
                 .setMessageListener(listener);
         if (threads > 0) builder.setConsumptionThreadCount(threads);
         return builder.build();
+    }
+
+    public SimpleConsumer simpleSubscribe(String group, Map<String, FilterExpression> topics,
+                                          Duration awaitDuration) throws ClientException {
+        return provider.newSimpleConsumerBuilder().setClientConfiguration(config)
+                .setConsumerGroup(group).setSubscriptionExpressions(topics)
+                .setAwaitDuration(awaitDuration).build();
     }
 
     @Override

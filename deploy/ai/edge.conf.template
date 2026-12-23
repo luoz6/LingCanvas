@@ -32,14 +32,14 @@ server {
     location = /actuator { return 404; }
     location ^~ /actuator/ { return 404; }
 
-    location ~ ^/bff/auth/(login|register)$ {
+    location ~ ^/bff/auth/(login|register|email/code|captcha/get|captcha/verify)$ {
         client_max_body_size 64k;
         include /etc/nginx/proxy-headers.conf;
         proxy_pass http://$auth$request_uri;
     }
     location /bff/ { return 404; }
 
-    location ~ ^/lingcanvas/user/user/(login|register/phone)$ {
+    location ~ ^/lingcanvas/user/user/(login|register/phone|register/email/code|register/email|captcha/get|captcha/verify)$ {
         include /etc/nginx/proxy-headers.conf;
         proxy_pass http://$gateway$request_uri;
     }

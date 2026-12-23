@@ -137,6 +137,27 @@ class CampaignPressure {
                 """,campaign,epoch)!=1) throw new QueueCountMismatch();
     }
 
+    void releaseBatch(long campaign, long epoch, java.util.Map<Integer, Integer> bucketCounts, int unbucketedCount) {
+        if (unbucketedCount > 0) {
+            if (db.update("""
+                    UPDATE campaign_admission_control SET queued=queued-? WHERE campaign_id=? AND epoch=? AND queued>=?
+                    """, unbucketedCount, campaign, epoch, unbucketedCount) != 1) throw new QueueCountMismatch();
+        }
+        if (bucketCounts != null && !bucketCounts.isEmpty()) {
+            // Update in sorted bucket_no order to prevent lock-order deadlocks.
+            var sortedBuckets = new ArrayList<>(bucketCounts.keySet());
+            java.util.Collections.sort(sortedBuckets);
+            for (int bucket : sortedBuckets) {
+                int count = bucketCounts.get(bucket);
+                if (count <= 0) continue;
+                if (db.update("""
+                        UPDATE campaign_queue_bucket SET queued=queued-?
+                         WHERE campaign_id=? AND epoch=? AND bucket_no=? AND queued>=?
+                        """, count, campaign, epoch, bucket, count) != 1) throw new QueueCountMismatch();
+            }
+        }
+    }
+
     // The caller locks the current runtime row exclusively before inspecting or changing the counter.
     boolean reconcileCount(long campaign,long epoch,String operator,String reason) {
         record Count(Long epoch,Integer queued,int actual,int buckets) {}

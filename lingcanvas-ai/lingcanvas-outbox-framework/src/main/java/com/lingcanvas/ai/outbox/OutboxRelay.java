@@ -130,7 +130,7 @@ public final class OutboxRelay implements AutoCloseable {
                     wake.acquire();
                     // Coalesce commit notifications only on idle purchase workers. A backlog
                     // drains without this delay and the reserved CORE worker never sleeps here.
-                    if (purchaseBatch>1 && !reserved && slots.size()>1) Thread.sleep(40);
+                    if (purchaseBatch>1 && !reserved && slots.size()>1) Thread.sleep(10);
                     signalled.set(false);
                     drain();
                 }

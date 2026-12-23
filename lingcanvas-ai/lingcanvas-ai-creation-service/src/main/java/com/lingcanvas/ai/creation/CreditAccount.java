@@ -7,10 +7,12 @@ import java.time.ZoneOffset;
 import java.util.List;
 import org.apache.rocketmq.client.apis.ClientException;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 
 import static com.lingcanvas.ai.trade.Trade.*;
@@ -20,11 +22,45 @@ class CreditAccount {
     private final JdbcTemplate db;
     private final TradeMessages messages;
     private final GrantReceipts receipts;
+    private final TransactionTemplate tx;
 
     CreditAccount(JdbcTemplate db, TradeMessages messages, GrantReceipts receipts) {
+        this(db, messages, receipts, null);
+    }
+
+    @Autowired
+    CreditAccount(JdbcTemplate db, TradeMessages messages, GrantReceipts receipts, TransactionTemplate tx) {
         this.db = db;
         this.messages = messages;
         this.receipts = receipts;
+        this.tx = tx;
+    }
+
+    record WelcomeGrant(String userId, long credits) {}
+    record WelcomeResult(boolean granted, long credits) {}
+
+    @PostMapping("/internal/credits/welcome")
+    WelcomeResult grantWelcome(@RequestBody WelcomeGrant input) {
+        long user = id(input.userId());
+        if (input.credits() <= 0 || input.credits() > 500) throw new IllegalArgumentException("Invalid welcome credits");
+        Boolean awarded = tx.execute(status -> {
+            db.update("INSERT INTO credit_account(user_id) VALUES (?) ON DUPLICATE KEY UPDATE user_id=user_id", user);
+            try {
+                db.update("""
+                        INSERT INTO credit_ledger(ledger_id,user_id,biz_type,biz_id,action,delta_available,delta_frozen,delta_consumed)
+                        VALUES (?,?,'WELCOME',?,'GRANT',?,0,0)
+                        """, id(newId()), user, user, input.credits());
+            } catch (DuplicateKeyException alreadyGranted) {
+                return false;
+            }
+            int changed = db.update("""
+                    UPDATE credit_account SET available=available+?,granted=granted+? WHERE user_id=?
+                    """, input.credits(), input.credits(), user);
+            if (changed != 1) throw new IllegalStateException("Welcome account update failed");
+            InboxNotice.insert(db, user, InboxNotice.Kind.CREDIT_GRANTED, "welcome-" + user, user);
+            return true;
+        });
+        return new WelcomeResult(Boolean.TRUE.equals(awarded), input.credits());
     }
 
     record Balance(long available, long frozen, long granted, long consumed) {}

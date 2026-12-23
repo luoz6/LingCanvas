@@ -54,6 +54,24 @@ public record TradeMessages(RocketTransport transport, LocalEvents events, Objec
         if (!biz.equals(text(payload, key))) throw new IllegalArgumentException("Mismatched bizId");
     }
 
+    public record Parsed<T>(String eventId, String traceId, T payload) {}
+
+    public <T> Parsed<T> parse(String topic, Class<T> type,
+                               org.apache.rocketmq.client.apis.message.MessageView message) throws IOException {
+        ObjectReader reader = json.readerFor(JsonNode.class)
+                .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        var buffer = message.getBody();
+        byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(bytes);
+        JsonNode envelope = reader.readTree(bytes);
+        validate(topic, envelope);
+        String eventId = envelope.get("eventId").textValue();
+        String trace = envelope.get("traceId").textValue();
+        T value = json.treeToValue(envelope.get("payload"), type);
+        return new Parsed<>(eventId, trace, value);
+    }
+
     public <T> PushConsumer listen(String group, String topic, Class<T> type,
                                    BiConsumer<T, String> apply) throws ClientException {
         return listen(group,topic,type,Runnable::run,apply);

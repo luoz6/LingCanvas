@@ -98,7 +98,7 @@ class ReservationRecovery {
                 .mapToLong(due -> due.age(now)).reduce(oldestDueSeconds.get(),Math::max);
     }
 
-    @Scheduled(fixedDelayString="${ai.campaign.recovery-ms:2000}",scheduler="reservationScheduler")
+    @Scheduled(fixedDelayString="${ai.campaign.recovery-ms:1000}",scheduler="reservationScheduler")
     void scan() {
         try {
             scanDue();
@@ -111,10 +111,9 @@ class ReservationRecovery {
         rescheduleDeferred();
         for (int batch=0;batch<MAX_BATCHES_PER_SCAN;batch++) {
             var due=budget.runWithPermit(CampaignDbBudget.Work.TERMINAL,this::claim);
+            if (due.isEmpty()) break;
             due.forEach(row -> inFlight.put(row.reservation(),row));
-            CompletableFuture.allOf(due.stream()
-                    .map(row->CompletableFuture.runAsync(()->check(row),lookups))
-                    .toArray(CompletableFuture[]::new)).join();
+            reconcileWave(due);
             if (due.size()<RecoveryScheduling.BATCH_SIZE) break;
         }
         budget.terminal(() -> db.query("""
@@ -124,6 +123,138 @@ class ReservationRecovery {
             dueCount.set(rs.getLong(1));
             oldestDueSeconds.set(Math.max(0,rs.getLong(2)));
         }));
+    }
+
+    private record PendingBind(Due due, OrderView view) {}
+
+    private void reconcileWave(List<Due> due) {
+        CampaignOrders.BatchOrders batchOrders = null;
+        if (due.size() > 1) {
+            try {
+                var purchaseNos = due.stream().map(Due::purchase).distinct().toList();
+                batchOrders = lookupTime.record(() -> orders.lookupBatch(purchaseNos));
+            } catch (RuntimeException unavailable) {
+                LoggerFactory.getLogger(ReservationRecovery.class)
+                        .warn("Batch order lookup deferred ({})", unavailable.getClass().getSimpleName());
+                for (var row : due) inFlight.remove(row.reservation(), row);
+                return;
+            }
+        }
+        if (batchOrders == null) {
+            // Single item or unit test where only single lookup() is stubbed.
+            CompletableFuture.allOf(due.stream()
+                    .map(row -> CompletableFuture.runAsync(() -> check(row), lookups))
+                    .toArray(CompletableFuture[]::new)).join();
+            return;
+        }
+        var found = batchOrders.orders();
+        var pureBindings = new ArrayList<PendingBind>(due.size());
+        var individual = new ArrayList<Due>();
+        for (var row : due) {
+            var view = found.get(row.purchase());
+            if (view != null
+                    && Long.toString(row.reservation()).equals(view.reservationId())
+                    && ("PENDING_PAYMENT".equals(view.orderStatus()) || "CLOSING".equals(view.orderStatus()))) {
+                pureBindings.add(new PendingBind(row, view));
+            } else {
+                individual.add(row);
+            }
+        }
+        if (!pureBindings.isEmpty()) {
+            try {
+                budget.terminal(() -> tx.executeWithoutResult(s -> bindBatch(pureBindings)));
+                completedChecks.increment(pureBindings.size());
+            } catch (RejectedExecutionException busy) {
+                budgetRejected.increment();
+                for (var b : pureBindings) {
+                    if (!deferred.offer(b.due())) retryOverflow.increment();
+                }
+            } catch (RuntimeException retryLater) {
+                LoggerFactory.getLogger(ReservationRecovery.class)
+                        .warn("Batch reservation bind deferred ({})", retryLater.getClass().getSimpleName());
+            } finally {
+                for (var b : pureBindings) inFlight.remove(b.due().reservation(), b.due());
+            }
+        }
+        if (!individual.isEmpty()) {
+            CompletableFuture.allOf(individual.stream()
+                    .map(row -> CompletableFuture.runAsync(() -> checkWithView(row, found.get(row.purchase())), lookups))
+                    .toArray(CompletableFuture[]::new)).join();
+        }
+    }
+
+    private void bindBatch(List<PendingBind> bindings) {
+        // Lock runtimes in stable campaign order before locking reservations.
+        var frozen = new java.util.HashSet<Long>();
+        bindings.stream().map(b -> b.due().campaign()).distinct().sorted().forEach(campaign -> {
+            if (runtime.share(campaign).freezeTerminal()) frozen.add(campaign);
+        });
+        var eligible = bindings.stream().filter(b -> !frozen.contains(b.due().campaign())).toList();
+        if (eligible.isEmpty()) return;
+        String placeholders = String.join(",", java.util.Collections.nCopies(eligible.size(), "?"));
+        Object[] resIds = eligible.stream().map(b -> b.due().reservation()).toArray();
+        record Meta(long res, long campaign, long user, long purchase, long credits, long amount,
+                    String status, Long orderNo, Long unverified) {}
+        var metaMap = new java.util.HashMap<Long, Meta>(eligible.size() * 2);
+        db.query("""
+                SELECT r.reservation_id,r.campaign_id,r.user_id,r.purchase_no,
+                       p.snapshot->>'$.credits',p.snapshot->>'$.amountFen',
+                       r.status,r.order_no,r.unverified_order_no
+                  FROM campaign_reservation r JOIN purchase_request p ON p.purchase_no=r.purchase_no
+                 WHERE r.reservation_id IN (""" + placeholders + ") ORDER BY r.reservation_id FOR UPDATE",
+                rs -> {
+                    var m = new Meta(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4),
+                            rs.getLong(5), rs.getLong(6), rs.getString(7),
+                            rs.getObject(8, Long.class), rs.getObject(9, Long.class));
+                    metaMap.put(m.res(), m);
+                }, resIds);
+        var updates = new ArrayList<Object[]>(eligible.size());
+        for (var b : eligible) {
+            var m = metaMap.get(b.due().reservation());
+            var v = b.view();
+            long orderNo = id(v.orderNo());
+            if (m == null) {
+                events.exception(b.due().reservation(), orderNo, "UNKNOWN_RESERVATION");
+                continue;
+            }
+            if (m.purchase() != id(b.due().purchase()) || m.user() != b.due().user()
+                    || m.credits() != v.credits() || m.amount() != v.amountFen()) {
+                events.exception(m.res(), orderNo, "ORDER_SNAPSHOT_MISMATCH");
+                continue;
+            }
+            if (m.orderNo() != null) {
+                if (!java.util.Objects.equals(m.orderNo(), orderNo)) {
+                    events.exception(m.res(), orderNo, "ORDER_NUMBER_MISMATCH");
+                }
+                continue;
+            }
+            if (!"RESERVED".equals(m.status())) continue;
+            if (m.unverified() != null && !java.util.Objects.equals(m.unverified(), orderNo)) {
+                events.exception(m.res(), m.unverified(), "ORDER_NUMBER_MISMATCH");
+            }
+            updates.add(new Object[]{orderNo, m.res()});
+        }
+        if (!updates.isEmpty()) {
+            db.batchUpdate("""
+                    UPDATE campaign_reservation SET order_no=?,unverified_order_no=NULL
+                     WHERE reservation_id=? AND order_no IS NULL
+                    """, updates);
+        }
+    }
+
+    private void checkWithView(Due due, OrderView view) {
+        try {
+            applyView(due, view);
+            completedChecks.increment();
+        } catch (RejectedExecutionException busy) {
+            budgetRejected.increment();
+            if (!deferred.offer(due)) retryOverflow.increment();
+        } catch (RuntimeException retryLater) {
+            LoggerFactory.getLogger(ReservationRecovery.class).warn("Reservation {} is still pending ({})",
+                    due.reservation(), retryLater.getClass().getSimpleName());
+        } finally {
+            inFlight.remove(due.reservation(), due);
+        }
     }
 
     private void check(Due due) {
@@ -220,6 +351,10 @@ class ReservationRecovery {
 
     private void reconcile(Due due) {
         var view=lookupTime.record(()->orders.lookup(due.purchase(),due.user()));
+        applyView(due, view);
+    }
+
+    private void applyView(Due due, OrderView view) {
         if (view==null) {
             budget.terminal(() -> tx.executeWithoutResult(s->missing(due)));
             return;

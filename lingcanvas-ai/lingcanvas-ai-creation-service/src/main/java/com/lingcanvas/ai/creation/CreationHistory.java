@@ -33,9 +33,11 @@ class CreationHistory {
     record Asset(String assetId, String taskId, String batchId, Instant createdAt, String mediaType) implements Entry {
         @Override public String id() { return assetId; }
     }
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     record Batch(String batchId, Instant createdAt, String status, int total, int succeeded, int failed,
                  int cancelled, int pending, long totalCredits, long frozenCredits, long consumedCredits,
-                 long releasedCredits) implements Entry {
+                 long releasedCredits, String templateId, String templateTitle, String appTitle,
+                 String subjectSummary) implements Entry {
         @Override public String id() { return batchId; }
     }
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -71,12 +73,13 @@ class CreationHistory {
         var after = position(user, "batches:v1", cursor, limit);
         var items = db.query("""
                 WITH page AS (
-                    SELECT batch_id,created_at,item_count,total_credits
+                    SELECT batch_id,created_at,item_count,total_credits,template_id,template_version,fields_json
                       FROM creation_batch
                      WHERE user_id=? AND (created_at<? OR (created_at=? AND batch_id<?))
                      ORDER BY created_at DESC,batch_id DESC LIMIT ?
                 )
-                SELECT b.batch_id,b.created_at,b.item_count,b.total_credits,
+                SELECT b.batch_id,b.created_at,b.item_count,b.total_credits,b.template_id,b.fields_json,
+                       v.title AS template_title,v.app_id,
                        SUM(t.status='QUEUED') queued,SUM(t.status='UNKNOWN') verifying,
                        SUM(t.status='SUCCEEDED') succeeded,SUM(t.status='FAILED') failed,
                        SUM(t.status='CANCELLED') cancelled,
@@ -84,7 +87,8 @@ class CreationHistory {
                        SUM(IF(t.status IN ('FAILED','CANCELLED'),t.cost_credits,0)) released
                   FROM page b JOIN creation_batch_item i ON i.batch_id=b.batch_id
                   JOIN creation_task t ON t.task_id=i.task_id AND t.user_id=?
-                 GROUP BY b.batch_id,b.created_at,b.item_count,b.total_credits
+                  LEFT JOIN creation_template v ON v.template_id=b.template_id AND v.version=b.template_version
+                 GROUP BY b.batch_id,b.created_at,b.item_count,b.total_credits,b.template_id,b.fields_json,v.title,v.app_id
                  ORDER BY b.created_at DESC,b.batch_id DESC
                 """, (r,n) -> {
             int total = r.getInt("item_count");
@@ -93,7 +97,10 @@ class CreationHistory {
             long totalCredits = r.getLong("total_credits"), consumed = r.getLong("consumed"), released = r.getLong("released");
             var status = CreationBatches.status(total, r.getInt("queued"), r.getInt("verifying") > 0, pending, succeeded, cancelled);
             return new Batch(r.getString("batch_id"), r.getObject("created_at", LocalDateTime.class).toInstant(ZoneOffset.UTC),
-                    status, total, succeeded, failed, cancelled, pending, totalCredits, totalCredits - consumed - released, consumed, released);
+                    status, total, succeeded, failed, cancelled, pending, totalCredits, totalCredits - consumed - released, consumed, released,
+                    r.getString("template_id"), r.getString("template_title"),
+                    CreationTitles.appTitle(r.getObject("app_id", Long.class)),
+                    CreationTitles.subjectSummary(r.getString("fields_json")));
         }, user, after.at(), after.at(), after.id(), limit + 1, user);
         return page(user, "batches:v1", items, limit);
     }

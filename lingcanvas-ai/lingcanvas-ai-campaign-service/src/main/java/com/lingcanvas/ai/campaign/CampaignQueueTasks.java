@@ -2,7 +2,12 @@ package com.lingcanvas.ai.campaign;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
@@ -48,7 +53,7 @@ class CampaignQueueTasks {
             throw new IllegalArgumentException("Invalid campaign projection worker configuration");
         }
         this.db = db;
-        this.claimSize = Math.min(8,batchSize);
+        this.claimSize = Math.min(32,batchSize);
         this.tx = new TransactionTemplate(transaction.getTransactionManager());
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -62,16 +67,37 @@ class CampaignQueueTasks {
         this.workPerScan = batchSize*batches;
     }
 
-    long append(CampaignRuntime.Route route,long reservation,String target) {
+    void appendNoLookup(CampaignRuntime.Route route, long reservation, String target) {
         db.update("""
                 INSERT INTO campaign_projection_task(task_id,campaign_id,epoch,reservation_id,target)
                 VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE task_id=task_id
-                """,id(newId()),route.campaign(),route.epoch(),reservation,target);
+                """, id(newId()), route.campaign(), route.epoch(), reservation, target);
+        wakeAfterCommit();
+    }
+
+    void appendBatch(CampaignRuntime.Route route, List<Long> reservations, String target) {
+        if (reservations.isEmpty()) return;
+        var rows = new ArrayList<Object[]>(reservations.size());
+        for (long reservation : reservations) {
+            rows.add(new Object[]{id(newId()), route.campaign(), route.epoch(), reservation, target});
+        }
+        db.batchUpdate("""
+                INSERT INTO campaign_projection_task(task_id,campaign_id,epoch,reservation_id,target)
+                VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE task_id=task_id
+                """, rows);
+        wakeAfterCommit();
+    }
+
+    private void wakeAfterCommit() {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCommit() { wake(); }
             });
         }
+    }
+
+    long append(CampaignRuntime.Route route,long reservation,String target) {
+        appendNoLookup(route, reservation, target);
         return db.queryForObject("""
                 SELECT task_id FROM campaign_projection_task WHERE epoch=? AND reservation_id=? AND target=?
                 """,Long.class,route.epoch(),reservation,target);
@@ -255,21 +281,75 @@ class CampaignQueueTasks {
     private int processBatch(Long taskId,int limit) {
         var wave = budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> tx.execute(status -> claim(taskId,limit)));
         if (wave.isEmpty()) return 0;
-        var results=new ArrayList<Result>(wave.size());
-        // Redis is outside both transactions. Recheck coverage per task because a rebuild
-        // may have committed since this wave was claimed.
+        // Batch-check rebuild coverage once per distinct (campaign, epoch) instead of per task.
+        record Scope(long campaign, long epoch) {}
+        Set<Scope> coveredScopes = budget.runWithPermit(CampaignDbBudget.Work.QUEUE, () -> {
+            var scopes = wave.stream().map(c -> new Scope(c.task().campaign(), c.task().epoch())).distinct().toList();
+            var covered = new HashSet<Scope>();
+            for (var scope : scopes) {
+                if (isCovered(scope.campaign(), scope.epoch())) covered.add(scope);
+            }
+            return covered;
+        });
+        var results = new ArrayList<Result>(wave.size());
+        var readyToApply = new ArrayList<Claimed>(wave.size());
+        var batchCalls = new ArrayList<CampaignQueueRedis.BatchApply>(wave.size());
         for (var claimed : wave) {
-            var task=claimed.task();
-            if (budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> covered(task))) continue;
-            var route=new CampaignRuntime.Route(task.campaign(),CampaignRuntime.Mode.REDIS_MQ,task.epoch(),"OPEN");
-            String error=apply(claimed,route);
-            if (error!=null) meters.counter("ai.campaign.projection.retry","reason",error).increment();
-            results.add(new Result(task,error));
+            var task = claimed.task();
+            if (coveredScopes.contains(new Scope(task.campaign(), task.epoch()))) continue;
+            var route = new CampaignRuntime.Route(task.campaign(), CampaignRuntime.Mode.REDIS_MQ, task.epoch(), "OPEN");
+            if (claimed.stockMismatch() || claimed.projection() == null) {
+                String error = apply(claimed, route);
+                if (error != null) meters.counter("ai.campaign.projection.retry", "reason", error).increment();
+                results.add(new Result(task, error));
+                continue;
+            }
+            readyToApply.add(claimed);
+            batchCalls.add(new CampaignQueueRedis.BatchApply(route, claimed.projection()));
+        }
+        if (!readyToApply.isEmpty()) {
+            List<CampaignQueueRedis.Result> outcomes = null;
+            try {
+                outcomes = redis.applyBatch(batchCalls);
+            } catch (DataAccessException failure) {
+                // Pause once per distinct route if pipeline failed.
+                var paused = new HashSet<Scope>();
+                for (int i = 0; i < readyToApply.size(); i++) {
+                    var task = readyToApply.get(i).task();
+                    var route = batchCalls.get(i).route();
+                    if (paused.add(new Scope(task.campaign(), task.epoch()))) {
+                        projectionFault(route, task, "REDIS_UNAVAILABLE");
+                    }
+                    meters.counter("ai.campaign.projection.retry", "reason", "REDIS_UNAVAILABLE").increment();
+                    results.add(new Result(task, "REDIS_UNAVAILABLE"));
+                }
+            }
+            if (outcomes != null) {
+                for (int i = 0; i < readyToApply.size(); i++) {
+                    var task = readyToApply.get(i).task();
+                    var route = batchCalls.get(i).route();
+                    var outcome = outcomes.get(i);
+                    String error = outcome == CampaignQueueRedis.Result.OK ? null : projectionFault(route, task, outcome.name());
+                    if (error != null) meters.counter("ai.campaign.projection.retry", "reason", error).increment();
+                    results.add(new Result(task, error));
+                }
+            }
         }
         if (results.isEmpty()) return wave.size();
         try {
             budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> tx.execute(status -> {
-                for (var result : results) finish(result.task(),result.error());
+                var batchArgs = new ArrayList<Object[]>(results.size());
+                for (var result : results) {
+                    var task = result.task();
+                    String error = result.error();
+                    int delay = "DB_BUDGET_BUSY".equals(error) ? 1 : Math.min(60, 1 << Math.min(6, task.attempts()));
+                    batchArgs.add(new Object[]{error == null ? "DONE" : "PENDING", error, delay, task.id(), task.version()});
+                }
+                db.batchUpdate("""
+                        UPDATE campaign_projection_task SET state=?,lease_until=NULL,last_error=?,
+                               next_check_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3))
+                         WHERE task_id=? AND state='RUNNING' AND lease_version=? AND lease_until>UTC_TIMESTAMP(3)
+                        """, batchArgs);
                 return null;
             }));
         } catch (RejectedExecutionException busy) {
@@ -340,29 +420,34 @@ class CampaignQueueTasks {
                             r.getLong(6)+1,r.getInt(7)+1),args);
             if (!rows.isEmpty()) break;
         }
-        var wave=new ArrayList<Claimed>(rows.size());
+        if (rows.isEmpty()) return List.of();
+        var updateArgs = new ArrayList<Object[]>(rows.size());
         for (var result : rows) {
-            CampaignReservations.requireOne(db.update("""
-                    UPDATE campaign_projection_task SET state='RUNNING',lease_version=?,attempts=?,
-                           lease_until=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND,
-                           next_check_at=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND WHERE task_id=?
-                    """,result.version(),result.attempts(),result.id()));
-            wave.add(readBusiness(result));
+            updateArgs.add(new Object[]{result.version(), result.attempts(), result.id()});
         }
-        return wave;
+        int[] updated = db.batchUpdate("""
+                UPDATE campaign_projection_task SET state='RUNNING',lease_version=?,attempts=?,
+                       lease_until=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND,
+                       next_check_at=UTC_TIMESTAMP(3)+INTERVAL 15 SECOND WHERE task_id=?
+                """, updateArgs);
+        for (int count : updated) CampaignReservations.requireOne(count);
+        return readBusinessBatch(rows);
     }
 
-    private boolean covered(Task task) {
+    private boolean isCovered(long campaign, long epoch) {
         return Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM campaign_rebuild_attempt WHERE campaign_id=? AND state='COMMITTED' AND source_epoch>=?)
-                """,Boolean.class,task.campaign(),task.epoch()));
+                """,Boolean.class,campaign,epoch));
     }
 
-    private Claimed readBusiness(Task task) {
-        record Proof(Long purchase,Long user,String intent,String reason,Long durablePurchase,boolean ownerMatches,
+    private List<Claimed> readBusinessBatch(List<Task> tasks) {
+        record Proof(long taskId,Long purchase,Long user,String intent,String reason,Long durablePurchase,boolean ownerMatches,
                      Long formalPurchase,boolean formalOwnerMatches,String formalState,String guard) {}
-        var proof = db.queryForObject("""
-                SELECT i.purchase_no,i.user_id,i.state,i.reason,p.purchase_no,
+        String placeholders = String.join(",", Collections.nCopies(tasks.size(), "?"));
+        Object[] ids = tasks.stream().map(Task::id).toArray();
+        Map<Long, Proof> proofs = new HashMap<>(tasks.size() * 2);
+        db.query("""
+                SELECT t.task_id,i.purchase_no,i.user_id,i.state,i.reason,p.purchase_no,
                        p.purchase_no=i.purchase_no AND p.user_id=i.user_id AND p.admission_mode='REDIS_MQ',
                        r.purchase_no,r.purchase_no=i.purchase_no AND r.user_id=i.user_id,r.status,g.decision
                   FROM campaign_projection_task t
@@ -371,22 +456,34 @@ class CampaignQueueTasks {
                   LEFT JOIN campaign_reservation r ON r.reservation_id=t.reservation_id AND r.campaign_id=t.campaign_id
                   LEFT JOIN campaign_hold_guard g ON g.reservation_id=t.reservation_id AND g.campaign_id=t.campaign_id
                     AND g.epoch=t.epoch
-                 WHERE t.task_id=?
-                """,(r,i) -> new Proof(r.getObject(1,Long.class),r.getObject(2,Long.class),r.getString(3),r.getString(4),
-                r.getObject(5,Long.class),r.getBoolean(6),r.getObject(7,Long.class),r.getBoolean(8),r.getString(9),r.getString(10)),
-                task.id());
-        boolean valid = proof.ownerMatches() && switch (task.target()) {
-            case "QUEUED" -> true;
-            case "CONFIRMED" -> "CONFIRMED".equals(proof.intent()) && proof.formalOwnerMatches();
-            case "SOLD" -> proof.formalOwnerMatches() && "SOLD".equals(proof.formalState());
-            case "RELEASED" -> ("REJECTED".equals(proof.intent()) && proof.formalPurchase()==null)
-                    || (proof.formalOwnerMatches() && "RELEASED".equals(proof.formalState()));
-            default -> false;
-        };
-        boolean orphan = proof.purchase()==null && proof.durablePurchase()==null && proof.formalPurchase()==null
-                && "ABORTED".equals(proof.guard()) && "RELEASED".equals(task.target());
-        var projection = valid || orphan
-                ? new CampaignQueueRedis.Projection(task.reservation(),task.target(),proof.purchase(),proof.user()) : null;
-        return new Claimed(task,projection,"CAMPAIGN_SOLD_OUT".equals(proof.reason()));
+                 WHERE t.task_id IN (""" + placeholders + ")",
+                r -> {
+                    var proof = new Proof(r.getLong(1), r.getObject(2, Long.class), r.getObject(3, Long.class),
+                            r.getString(4), r.getString(5), r.getObject(6, Long.class), r.getBoolean(7),
+                            r.getObject(8, Long.class), r.getBoolean(9), r.getString(10), r.getString(11));
+                    proofs.put(proof.taskId(), proof);
+                }, ids);
+        var wave = new ArrayList<Claimed>(tasks.size());
+        for (var task : tasks) {
+            var proof = proofs.get(task.id());
+            if (proof == null) {
+                wave.add(new Claimed(task, null, false));
+                continue;
+            }
+            boolean valid = proof.ownerMatches() && switch (task.target()) {
+                case "QUEUED" -> true;
+                case "CONFIRMED" -> "CONFIRMED".equals(proof.intent()) && proof.formalOwnerMatches();
+                case "SOLD" -> proof.formalOwnerMatches() && "SOLD".equals(proof.formalState());
+                case "RELEASED" -> ("REJECTED".equals(proof.intent()) && proof.formalPurchase()==null)
+                        || (proof.formalOwnerMatches() && "RELEASED".equals(proof.formalState()));
+                default -> false;
+            };
+            boolean orphan = proof.purchase()==null && proof.durablePurchase()==null && proof.formalPurchase()==null
+                    && "ABORTED".equals(proof.guard()) && "RELEASED".equals(task.target());
+            var projection = valid || orphan
+                    ? new CampaignQueueRedis.Projection(task.reservation(),task.target(),proof.purchase(),proof.user()) : null;
+            wave.add(new Claimed(task,projection,"CAMPAIGN_SOLD_OUT".equals(proof.reason())));
+        }
+        return wave;
     }
 }

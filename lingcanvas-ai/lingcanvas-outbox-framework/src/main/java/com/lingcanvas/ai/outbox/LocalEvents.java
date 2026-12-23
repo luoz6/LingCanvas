@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -15,6 +17,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 public final class LocalEvents {
     public record Envelope(String eventId, int schemaVersion, String bizId, String occurredAt,
                            String traceId, Object payload) {}
+    public record BatchItem(String bizId, String traceId, Object payload, Instant deliverAt) {}
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
@@ -51,6 +54,40 @@ public final class LocalEvents {
             }
         });
         return id;
+    }
+
+    /** Batch-append multiple events inside the caller's active local JDBC transaction. */
+    public List<String> appendBatch(String topic, List<BatchItem> items) {
+        if (items == null || items.isEmpty()) return List.of();
+        if (!TransactionSynchronizationManager.isActualTransactionActive()
+                || !TransactionSynchronizationManager.isSynchronizationActive()
+                || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())) {
+            throw new IllegalStateException("Outbox requires a local JDBC transaction");
+        }
+        var ids = new ArrayList<String>(items.size());
+        var rows = new ArrayList<Object[]>(items.size());
+        String occurred = Instant.now().toString();
+        for (var item : items) {
+            String id = UUID.randomUUID().toString();
+            var event = new Envelope(id, 1, item.bizId(), occurred, item.traceId(), item.payload());
+            try {
+                rows.add(new Object[]{
+                        id, topic, item.bizId(), mapper.writeValueAsString(event),
+                        item.deliverAt() == null ? null : LocalDateTime.ofInstant(item.deliverAt(), ZoneOffset.UTC)
+                });
+            } catch (JsonProcessingException e) {
+                throw new IllegalArgumentException("Invalid event payload", e);
+            }
+            ids.add(id);
+        }
+        jdbc.batchUpdate("INSERT INTO outbox_event(event_id,topic,biz_id,payload,deliver_at) VALUES (?,?,?,?,?)", rows);
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                relay.wake();
+            }
+        });
+        return ids;
     }
 
     /** Handler must use this service's database. Acknowledge MQ only after this method returns. */

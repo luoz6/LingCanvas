@@ -64,6 +64,15 @@ class PurchaseReplay {
         this.queryTimeoutSeconds = queryTimeoutSeconds;
     }
 
+    Optional<Committed> findCached(Key key) {
+        Committed hit = committed.getIfPresent(key);
+        if (hit != null) {
+            meters.counter("ai.campaign.replay.cache.hits").increment();
+            return Optional.of(hit);
+        }
+        return Optional.empty();
+    }
+
     Optional<Committed> find(Key key) {
         Committed hit = committed.getIfPresent(key);
         if (hit != null) {

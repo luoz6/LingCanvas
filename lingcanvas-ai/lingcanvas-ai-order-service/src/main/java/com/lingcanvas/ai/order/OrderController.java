@@ -67,11 +67,55 @@ class OrderController {
         return items;
     }
 
+    @PostMapping("/internal/orders/batch-lookup")
+    Map<String, OrderView> batchLookup(@RequestBody PurchaseNumbers input) {
+        var numbers = input.purchaseNos();
+        if (numbers == null || numbers.isEmpty() || numbers.size() > 64
+                || numbers.stream().anyMatch(number -> Objects.isNull(number) || !number.isTextual())) {
+            throw new IllegalArgumentException("Invalid purchase numbers");
+        }
+        var ids = numbers.stream().map(number -> id(number.textValue())).distinct().toList();
+        Map<String, OrderView> items = new HashMap<>(ids.size() * 2);
+        new NamedParameterJdbcTemplate(db).query("""
+                SELECT purchase_no,order_no,status,fulfillment_status,expire_at,amount_fen,credits,reservation_id
+                  FROM orders WHERE purchase_no IN (:ids)
+                """, Map.of("ids", ids), row -> {
+            var expiry = row.getObject("expire_at", LocalDateTime.class);
+            items.put(row.getString("purchase_no"), new OrderView(
+                    row.getString("order_no"), row.getString("status"), row.getString("fulfillment_status"),
+                    expiry == null ? null : expiry.toInstant(ZoneOffset.UTC),
+                    row.getLong("amount_fen"), row.getLong("credits"), row.getString("reservation_id")));
+        });
+        return items;
+    }
+
+    @GetMapping("/api/payments/channels")
+    PaymentChannels channels() {
+        return pay.get().uri("/internal/payments/channels").retrieve().body(PaymentChannels.class);
+    }
+
+    @PostMapping("/api/orders/{orderNo}/payments/sync")
+    Payment syncPayment(@RequestHeader(USER) long user, @PathVariable("orderNo") String no) {
+        Integer owned = db.queryForObject("SELECT COUNT(*) FROM orders WHERE order_no=? AND user_id=?",
+                Integer.class, id(no), user);
+        if (owned == null || owned != 1) throw new ResponseStatusException(NOT_FOUND, "ORDER_NOT_FOUND");
+        return pay.post().uri("/internal/payments/{no}/sync", no).retrieve().body(Payment.class);
+    }
+
+    Payment submit(long user, String no, String body) {
+        return submit(user, no, null, body);
+    }
+
     @PostMapping("/api/orders/{orderNo}/payments")
     Payment submit(@RequestHeader(USER) long user, @PathVariable("orderNo") String no,
+                   @RequestParam(value = "channel", required = false) String channel,
                    @RequestBody(required = false) String body) {
         if (body != null && !body.isBlank() && !"{}".equals(body.trim())) {
             throw new ResponseStatusException(BAD_REQUEST, "PAYMENT_BODY_NOT_ALLOWED");
+        }
+        String chosenChannel = channel == null || channel.isBlank() ? null : channel.trim().toUpperCase();
+        if (chosenChannel != null && !"MOCK".equals(chosenChannel) && !"ALIPAY_SANDBOX".equals(chosenChannel)) {
+            throw new ResponseStatusException(BAD_REQUEST, "UNSUPPORTED_PAYMENT_CHANNEL");
         }
         Payable target = db.query("""
                 SELECT amount_fen,expire_at,status,expire_at>UTC_TIMESTAMP(3) FROM orders
@@ -81,7 +125,8 @@ class OrderController {
             if (!"PAID".equals(state) && !"PENDING_PAYMENT".equals(state) && !"CLOSING".equals(state)) {
                 throw new ResponseStatusException(CONFLICT, "ORDER_NOT_PAYABLE");
             }
-            var request = new PaymentRequest(no, r.getLong(1), r.getObject(2, LocalDateTime.class).toInstant(ZoneOffset.UTC));
+            var request = new PaymentRequest(no, r.getLong(1),
+                    r.getObject(2, LocalDateTime.class).toInstant(ZoneOffset.UTC), chosenChannel);
             return new Payable(request, "PAID".equals(state), "CLOSING".equals(state) || !r.getBoolean(4));
         }, id(no), user).stream().findFirst().orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "ORDER_NOT_FOUND"));
         // Payment may have committed before expiry while its confirmation is still in transit.

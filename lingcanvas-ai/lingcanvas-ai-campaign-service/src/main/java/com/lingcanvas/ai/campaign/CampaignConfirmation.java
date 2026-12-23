@@ -1,27 +1,45 @@
 package com.lingcanvas.ai.campaign;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.lingcanvas.ai.outbox.LocalEvents;
 import com.lingcanvas.ai.trade.TradeMessages;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.io.IOException;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.rocketmq.client.apis.ClientException;
-import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.apache.rocketmq.client.apis.consumer.FilterExpression;
+import org.apache.rocketmq.client.apis.consumer.SimpleConsumer;
+import org.apache.rocketmq.client.apis.message.MessageView;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.retry.support.RetryTemplate;
 import org.springframework.transaction.TransactionDefinition;
-import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import static com.lingcanvas.ai.campaign.CampaignReservations.requireOne;
 import static com.lingcanvas.ai.trade.Trade.*;
@@ -29,8 +47,13 @@ import static com.lingcanvas.ai.trade.Trade.*;
 @Configuration(proxyBeanMethods=false)
 class CampaignConfirmation {
     static final String GROUP = "campaign-confirm";
+    private static final int BATCH_PULL_SIZE = 32;
     private static final Logger LOG = LoggerFactory.getLogger(CampaignConfirmation.class);
+    private static final RetryTemplate LOCK_RETRY = RetryTemplate.builder().maxAttempts(3)
+            .uniformRandomBackoff(15, 60).retryOn(PessimisticLockingFailureException.class).build();
+
     private final JdbcTemplate db;
+    private final TransactionTemplate outerTx;
     private final TransactionTemplate stockTx;
     private final TradeMessages messages;
     private final CampaignRuntime runtime;
@@ -49,14 +72,20 @@ class CampaignConfirmation {
         ActivityPermit(int permits) { semaphore = new Semaphore(permits,true); }
     }
 
+    private static final class FallbackToSingle extends RuntimeException {
+        FallbackToSingle() { super(null, null, false, false); }
+    }
+
     CampaignConfirmation(JdbcTemplate db,TransactionTemplate tx,TradeMessages messages,CampaignRuntime runtime,
                          CampaignReservations reservations,CampaignQueueTasks tasks,CampaignDbBudget budget,
                          MeterRegistry meters,@Value("${AI_CAMPAIGN_CONFIRM_PER_ACTIVITY:1}") int perActivity,
                          @Value("${AI_CAMPAIGN_CONFIRM_WAIT_MS:200}") long waitMs) {
-        if (perActivity < 1 || perActivity > 3 || waitMs < 0 || waitMs > 1000) {
+        if (perActivity < 1 || perActivity > 6 || waitMs < 0 || waitMs > 1000) {
             throw new IllegalArgumentException("Invalid Campaign confirmation concurrency");
         }
         this.db=db;
+        this.outerTx=new TransactionTemplate(tx.getTransactionManager());
+        this.outerTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.stockTx=new TransactionTemplate(tx.getTransactionManager());
         this.stockTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
         this.messages=messages;
@@ -70,22 +99,142 @@ class CampaignConfirmation {
     }
 
     @Bean(destroyMethod="close")
-    PushConsumer campaignConfirmationConsumer() throws ClientException {
-        return messages.listen(GROUP,CAMPAIGN_CONFIRM,CampaignConfirm.class,this::withBudget,this::confirm,
-                message -> {
-                    meters.counter("ai.campaign.confirm.deliveries").increment();
-                    if (message.getDeliveryAttempt()>1) meters.counter("ai.campaign.confirm.redeliveries").increment();
-                    long born=message.getBornTimestamp();
-                    long elapsed=System.currentTimeMillis()-born;
-                    if (born>0 && elapsed>=0) {
-                        meters.timer("ai.campaign.confirm.delivery.age").record(elapsed,TimeUnit.MILLISECONDS);
-                    }
-                });
+    AutoCloseable campaignConfirmationConsumer() throws ClientException {
+        SimpleConsumer consumer = messages.transport().simpleSubscribe(
+                GROUP, Map.of(CAMPAIGN_CONFIRM, FilterExpression.SUB_ALL), Duration.ofSeconds(10));
+        int workers = Math.max(2, perActivity);
+        AtomicInteger seq = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
+            Thread t = new Thread(r, "campaign-confirm-batch-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+        var runner = new BatchRunner(consumer, pool);
+        for (int i = 0; i < workers; i++) pool.execute(runner);
+        return runner;
     }
 
-    void withBudget(CampaignConfirm event,Runnable work) {
+    private record BatchMessage(MessageView view, String eventId, String traceId, CampaignConfirm event) {}
+
+    private final class BatchRunner implements Runnable, AutoCloseable {
+        private final SimpleConsumer consumer;
+        private final ExecutorService pool;
+        private volatile boolean closed;
+
+        BatchRunner(SimpleConsumer consumer, ExecutorService pool) {
+            this.consumer = consumer;
+            this.pool = pool;
+        }
+
+        @Override
+        public void run() {
+            while (!closed) {
+                List<MessageView> views;
+                try {
+                    views = consumer.receive(BATCH_PULL_SIZE, Duration.ofSeconds(15));
+                } catch (ClientException failure) {
+                    if (!closed) {
+                        LOG.warn("Campaign confirm receive error ({})", failure.getClass().getSimpleName());
+                        sleepQuietly(200);
+                    }
+                    continue;
+                } catch (RuntimeException failure) {
+                    if (!closed) {
+                        LOG.warn("Campaign confirm receive unexpected error", failure);
+                        sleepQuietly(200);
+                    }
+                    continue;
+                }
+                if (views == null || views.isEmpty()) continue;
+
+                var byCampaign = new LinkedHashMap<Long, List<BatchMessage>>();
+                for (MessageView view : views) {
+                    meters.counter("ai.campaign.confirm.deliveries").increment();
+                    if (view.getDeliveryAttempt() > 1) meters.counter("ai.campaign.confirm.redeliveries").increment();
+                    long born = view.getBornTimestamp();
+                    long elapsed = System.currentTimeMillis() - born;
+                    if (born > 0 && elapsed >= 0) {
+                        meters.timer("ai.campaign.confirm.delivery.age").record(elapsed, TimeUnit.MILLISECONDS);
+                    }
+                    try {
+                        var parsed = messages.parse(CAMPAIGN_CONFIRM, CampaignConfirm.class, view);
+                        long campaign = id(parsed.payload().campaignId());
+                        byCampaign.computeIfAbsent(campaign, k -> new ArrayList<>())
+                                .add(new BatchMessage(view, parsed.eventId(), parsed.traceId(), parsed.payload()));
+                    } catch (IOException | IllegalArgumentException invalid) {
+                        LOG.error("Rejected trade event topic={} message={} type={}", CAMPAIGN_CONFIRM,
+                                view.getMessageId(), invalid.getClass().getSimpleName());
+                    }
+                }
+                for (var entry : byCampaign.entrySet()) {
+                    if (closed) break;
+                    processCampaignGroup(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+
+        private void processCampaignGroup(long campaign, List<BatchMessage> group) {
+            if (group.size() == 1) {
+                processSingleMessage(group.get(0));
+                return;
+            }
+            try {
+                withActivityBudget(campaign, group.get(0).event(), () ->
+                        LOCK_RETRY.execute(ctx -> {
+                            outerTx.executeWithoutResult(status -> confirmBatch(campaign, group));
+                            return null;
+                        }));
+                for (var item : group) ackAsync(item.view());
+            } catch (FallbackToSingle fallback) {
+                for (var item : group) processSingleMessage(item);
+            } catch (RejectedExecutionException busy) {
+                // Leave unacked so RocketMQ redelivers after invisible duration.
+            } catch (Exception failure) {
+                LOG.error("Batch confirmation failed campaign={} size={}", campaign, group.size(), failure);
+            }
+        }
+
+        private void processSingleMessage(BatchMessage item) {
+            try {
+                LOCK_RETRY.execute(ctx -> {
+                    withBudget(item.event(), () ->
+                            messages.events().consumeOnce(GROUP, item.eventId(), () -> confirm(item.event(), item.traceId())));
+                    return null;
+                });
+                ackAsync(item.view());
+            } catch (RejectedExecutionException busy) {
+                // Redeliver later.
+            } catch (Exception failure) {
+                LOG.error("Single confirmation failed message={}", item.view().getMessageId(), failure);
+            }
+        }
+
+        private void ackAsync(MessageView view) {
+            consumer.ackAsync(view).whenComplete((ignored, err) -> {
+                if (err != null && !closed) {
+                    LOG.warn("Ack failed for confirm message={} ({})", view.getMessageId(), err.getClass().getSimpleName());
+                }
+            });
+        }
+
+        private void sleepQuietly(long ms) {
+            try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+
+        @Override
+        public void close() throws IOException {
+            closed = true;
+            pool.shutdownNow();
+            consumer.close();
+        }
+    }
+
+    void withBudget(CampaignConfirm event, Runnable work) {
+        withActivityBudget(id(event.campaignId()), event, work);
+    }
+
+    private void withActivityBudget(long campaign, CampaignConfirm sampleEvent, Runnable work) {
         meters.counter("ai.campaign.confirm.attempts").increment();
-        long campaign=id(event.campaignId());
         var permit=processing.compute(campaign,(key,current) -> {
             var entry=current==null ? new ActivityPermit(perActivity) : current;
             entry.references++;
@@ -114,7 +263,7 @@ class CampaignConfirmation {
         } catch (CampaignPressure.QueueCountMismatch mismatch) {
             // The failed consumer transaction has rolled back. Keep the message eligible for retry.
             try {
-                tasks.repairQueueCount(campaign,id(event.epoch()));
+                tasks.repairQueueCount(campaign,id(sampleEvent.epoch()));
             } catch (RuntimeException deferred) {
                 mismatch.addSuppressed(deferred);
             }
@@ -125,18 +274,286 @@ class CampaignConfirmation {
         }
     }
 
-    private record Intent(long purchase,long campaign,long user,long epoch,String state,LocalDateTime acceptedAt,
+    private record Intent(long reservation,long purchase,long campaign,long user,long epoch,String state,LocalDateTime acceptedAt,
                           LocalDateTime confirmBy,LocalDateTime createBy,Integer bucket) {}
-    private record Purchase(long user,long reservation,long product,String snapshot,String mode,String type) {}
+    private record Purchase(long purchaseNo,long user,long reservation,long product,String snapshot,String mode,String type) {}
+    private record ReadyItem(BatchMessage message, Intent intent, Snapshot snapshot) {}
+
+    /**
+     * Micro-batch confirmation for multiple intents of the same campaign in ONE MySQL transaction
+     * and ONE `UPDATE campaign SET available = available - M` hotspot write.
+     * Any edge case (stock < M, duplicate user, mixed package versions, or expiry mid-lock)
+     * throws FallbackToSingle to roll back cleanly and process individually.
+     */
+    private void confirmBatch(long campaign, List<BatchMessage> group) {
+        // 1. Deduplicate identical eventIds within the same pull batch.
+        var uniqueByEvent = new LinkedHashMap<String, BatchMessage>(group.size() * 2);
+        for (var item : group) uniqueByEvent.putIfAbsent(item.eventId(), item);
+        var uniqueList = new ArrayList<>(uniqueByEvent.values());
+
+        // 2. Check and record consumed_event in batch.
+        String evPlaceholders = String.join(",", Collections.nCopies(uniqueList.size(), "?"));
+        var evArgs = new ArrayList<Object>(uniqueList.size() + 1);
+        evArgs.add(GROUP);
+        for (var item : uniqueList) evArgs.add(item.eventId());
+        var alreadyConsumed = new HashSet<>(db.queryForList(
+                "SELECT event_id FROM consumed_event WHERE consumer_group=? AND event_id IN (" + evPlaceholders + ")",
+                String.class, evArgs.toArray()));
+        var fresh = new ArrayList<BatchMessage>(uniqueList.size());
+        var insertConsumed = new ArrayList<Object[]>(uniqueList.size());
+        for (var item : uniqueList) {
+            if (!alreadyConsumed.contains(item.eventId())) {
+                fresh.add(item);
+                insertConsumed.add(new Object[]{GROUP, item.eventId()});
+            }
+        }
+        if (fresh.isEmpty()) return;
+        int[] consumedInserted = db.batchUpdate(
+                "INSERT IGNORE INTO consumed_event(consumer_group,event_id) VALUES (?,?)", insertConsumed);
+        var active = new ArrayList<BatchMessage>(fresh.size());
+        for (int i = 0; i < fresh.size(); i++) {
+            if (consumedInserted[i] == 1) active.add(fresh.get(i));
+        }
+        if (active.isEmpty()) return;
+
+        // 3. Lock campaign_runtime ONCE in share mode.
+        var route = runtime.share(campaign);
+        if (route.mode() != CampaignRuntime.Mode.REDIS_MQ
+                || "REBUILDING".equals(route.state()) || "PREPARING".equals(route.state())) {
+            throw new RejectedExecutionException("Campaign confirmation is fenced by runtime");
+        }
+
+        // 4. Lock all campaign_intent rows in deterministic reservation_id order.
+        var resIds = active.stream().map(m -> id(m.event().reservationId())).distinct().sorted().toList();
+        String resPlaceholders = String.join(",", Collections.nCopies(resIds.size(), "?"));
+        var intentArgs = new ArrayList<Object>(resIds.size() + 1);
+        intentArgs.add(campaign);
+        intentArgs.addAll(resIds);
+        var intents = new HashMap<Long, Intent>(resIds.size() * 2);
+        db.query("""
+                SELECT reservation_id,purchase_no,campaign_id,user_id,epoch,state,accepted_at,confirm_by,create_by,queue_bucket
+                  FROM campaign_intent WHERE campaign_id=? AND reservation_id IN (""" + resPlaceholders + ") ORDER BY reservation_id FOR UPDATE",
+                r -> {
+                    var intent = new Intent(r.getLong(1), r.getLong(2), r.getLong(3), r.getLong(4), r.getLong(5),
+                            r.getString(6), r.getObject(7, LocalDateTime.class), r.getObject(8, LocalDateTime.class),
+                            r.getObject(9, LocalDateTime.class), r.getObject(10, Integer.class));
+                    intents.put(intent.reservation(), intent);
+                }, intentArgs.toArray());
+
+        var now = db.queryForObject("SELECT UTC_TIMESTAMP(3)", LocalDateTime.class);
+
+        // 5. Batch-read purchase_request rows.
+        var purchaseIds = active.stream().map(m -> id(m.event().purchaseNo())).distinct().toList();
+        String purPlaceholders = String.join(",", Collections.nCopies(purchaseIds.size(), "?"));
+        var purchases = new HashMap<Long, Purchase>(purchaseIds.size() * 2);
+        db.query("""
+                SELECT purchase_no,user_id,reservation_id,package_id,snapshot,admission_mode,order_type
+                  FROM purchase_request WHERE purchase_no IN (""" + purPlaceholders + ")",
+                r -> {
+                    var p = new Purchase(r.getLong(1), r.getLong(2), r.getLong(3), r.getLong(4),
+                            r.getString(5), r.getString(6), r.getString(7));
+                    purchases.put(p.purchaseNo(), p);
+                }, purchaseIds.toArray());
+
+        // 6. Validate and partition into ready vs expired vs skipped.
+        var ready = new ArrayList<ReadyItem>(active.size());
+        var expired = new ArrayList<Intent>();
+        var seenUsers = new HashSet<Long>();
+        Long commonPkgId = null;
+        Long commonPkgVer = null;
+        Long commonPrice = null;
+        Long commonCredits = null;
+        LocalDateTime minAcceptedAt = null;
+        LocalDateTime maxAcceptedAt = null;
+        LocalDateTime minConfirmBy = null;
+
+        for (var msg : active) {
+            long reservation = id(msg.event().reservationId());
+            var intent = intents.get(reservation);
+            if (intent == null || intent.purchase() != id(msg.event().purchaseNo())
+                    || intent.epoch() != id(msg.event().epoch())) {
+                throw new FallbackToSingle();
+            }
+            if (!"QUEUED".equals(intent.state())) continue;
+            if (route.epoch() != intent.epoch()) {
+                throw new RejectedExecutionException("Campaign confirmation is fenced by runtime");
+            }
+            if (!now.isBefore(intent.confirmBy())) {
+                expired.add(intent);
+                continue;
+            }
+            if (!seenUsers.add(intent.user())) {
+                // Same user twice in one batch -> handle via single-item path for exact refusal codes.
+                throw new FallbackToSingle();
+            }
+            var purchase = purchases.get(intent.purchase());
+            if (purchase == null || purchase.user() != intent.user() || purchase.reservation() != reservation
+                    || !"REDIS_MQ".equals(purchase.mode()) || !"SECKILL".equals(purchase.type())) {
+                throw new FallbackToSingle();
+            }
+            Snapshot snapshot;
+            try {
+                snapshot = messages.json().readValue(purchase.snapshot(), Snapshot.class);
+            } catch (JsonProcessingException invalid) {
+                throw new FallbackToSingle();
+            }
+            if (snapshot == null || id(snapshot.packageId()) != purchase.product()
+                    || !msg.event().campaignId().equals(snapshot.campaignId())) {
+                throw new FallbackToSingle();
+            }
+            long pkgId = id(snapshot.packageId());
+            if (commonPkgId == null) {
+                commonPkgId = pkgId;
+                commonPkgVer = snapshot.packageVersion();
+                commonPrice = snapshot.amountFen();
+                commonCredits = snapshot.credits();
+                minAcceptedAt = intent.acceptedAt();
+                maxAcceptedAt = intent.acceptedAt();
+                minConfirmBy = intent.confirmBy();
+            } else {
+                if (commonPkgId != pkgId || commonPkgVer != snapshot.packageVersion()
+                        || commonPrice != snapshot.amountFen() || commonCredits != snapshot.credits()) {
+                    throw new FallbackToSingle();
+                }
+                if (intent.acceptedAt().isBefore(minAcceptedAt)) minAcceptedAt = intent.acceptedAt();
+                if (intent.acceptedAt().isAfter(maxAcceptedAt)) maxAcceptedAt = intent.acceptedAt();
+                if (intent.confirmBy().isBefore(minConfirmBy)) minConfirmBy = intent.confirmBy();
+            }
+            ready.add(new ReadyItem(msg, intent, snapshot));
+        }
+
+        // Reject expired items cleanly.
+        for (var exp : expired) {
+            tasks.reject(route, exp.reservation(), "QUEUE_EXPIRED");
+        }
+        if (ready.isEmpty()) return;
+
+        // Sort ready items by user_id to enforce strict lock ordering on campaign_user_quota.
+        ready.sort(Comparator.comparingLong(item -> item.intent().user()));
+
+        // 7. Verify credit_package ONCE.
+        record Product(String status, long version, long credits) {}
+        var packageRows = db.query("SELECT status,version,credits FROM credit_package WHERE package_id=? FOR SHARE",
+                (r, i) -> new Product(r.getString(1), r.getLong(2), r.getLong(3)), commonPkgId);
+        if (packageRows.isEmpty() || !"ACTIVE".equals(packageRows.get(0).status())
+                || packageRows.get(0).version() != commonPkgVer || packageRows.get(0).credits() != commonCredits) {
+            throw new FallbackToSingle();
+        }
+
+        // 8. Batch claim user quotas in sorted user_id order.
+        var stockTimer = Timer.start(meters);
+        try {
+            var quotaInsert = new ArrayList<Object[]>(ready.size());
+            var userIds = new ArrayList<Long>(ready.size());
+            for (var item : ready) {
+                quotaInsert.add(new Object[]{campaign, item.intent().user(), item.intent().reservation()});
+                userIds.add(item.intent().user());
+            }
+            db.batchUpdate("""
+                    INSERT INTO campaign_user_quota(campaign_id,user_id,reservation_id,status)
+                    VALUES (?,?,?,'RESERVED') ON DUPLICATE KEY UPDATE version=version
+                    """, quotaInsert);
+            String userPlaceholders = String.join(",", Collections.nCopies(userIds.size(), "?"));
+            var quotaArgs = new ArrayList<Object>(userIds.size() + 1);
+            quotaArgs.add(campaign);
+            quotaArgs.addAll(userIds);
+            record Quota(long user, long reservation, String status) {}
+            var quotaMap = new HashMap<Long, Quota>(userIds.size() * 2);
+            db.query("""
+                    SELECT user_id,reservation_id,status FROM campaign_user_quota
+                     WHERE campaign_id=? AND user_id IN (""" + userPlaceholders + ") ORDER BY user_id FOR UPDATE",
+                    r -> { quotaMap.put(r.getLong(1), new Quota(r.getLong(1), r.getLong(2), r.getString(3))); },
+                    quotaArgs.toArray());
+            var rebuyUpdates = new ArrayList<Object[]>();
+            for (var item : ready) {
+                var q = quotaMap.get(item.intent().user());
+                if (q == null) throw new FallbackToSingle();
+                if (q.reservation() != item.intent().reservation()) {
+                    if (!"RELEASED".equals(q.status())) throw new FallbackToSingle();
+                    rebuyUpdates.add(new Object[]{item.intent().reservation(), campaign, item.intent().user(), q.reservation()});
+                }
+            }
+            if (!rebuyUpdates.isEmpty()) {
+                int[] rebuyChanged = db.batchUpdate("""
+                        UPDATE campaign_user_quota SET reservation_id=?,status='RESERVED',version=version+1
+                         WHERE campaign_id=? AND user_id=? AND reservation_id=? AND status='RELEASED'
+                        """, rebuyUpdates);
+                for (int c : rebuyChanged) if (c != 1) throw new FallbackToSingle();
+            }
+
+            // 9. SINGLE hotspot row update for the entire batch of M orders!
+            int count = ready.size();
+            int changed = db.update("""
+                    UPDATE campaign SET available=available-?
+                     WHERE campaign_id=? AND package_id=? AND package_version=? AND price_fen=?
+                       AND status='ACTIVE' AND start_at<=? AND end_at>? AND UTC_TIMESTAMP(3)<? AND available>=?
+                    """, count, campaign, commonPkgId, commonPkgVer, commonPrice,
+                    minAcceptedAt, maxAcceptedAt, minConfirmBy, count);
+            if (changed != 1 || Boolean.TRUE.equals(db.queryForObject("SELECT UTC_TIMESTAMP(3)>=?", Boolean.class, minConfirmBy))) {
+                throw new FallbackToSingle();
+            }
+
+            // 10. Batch-insert campaign_reservation + campaign_stock_flow.
+            var batchRes = new ArrayList<CampaignReservations.BatchReservation>(count);
+            for (var item : ready) {
+                batchRes.add(new CampaignReservations.BatchReservation(
+                        item.intent().reservation(), item.intent().purchase(), item.intent().user(), item.intent().createBy()));
+            }
+            reservations.recordReservationsBatch(campaign, batchRes);
+        } finally {
+            stockTimer.stop(meters.timer("ai.campaign.confirm.stock"));
+        }
+
+        // 11. Batch-update campaign_intent -> CONFIRMED, projection tasks, Outbox CREATE, and queue buckets.
+        var intentConfirmArgs = new ArrayList<Object[]>(ready.size());
+        var confirmedResIds = new ArrayList<Long>(ready.size());
+        var createEvents = new ArrayList<LocalEvents.BatchItem>(ready.size());
+        var bucketCounts = new HashMap<Integer, Integer>();
+        int unbucketed = 0;
+        for (var item : ready) {
+            var intent = item.intent();
+            intentConfirmArgs.add(new Object[]{intent.reservation()});
+            confirmedResIds.add(intent.reservation());
+            createEvents.add(new LocalEvents.BatchItem(
+                    item.message().event().purchaseNo(),
+                    item.message().traceId(),
+                    new Create(item.message().event().purchaseNo(), Long.toString(intent.user()), "SECKILL",
+                            item.snapshot(), item.message().event().reservationId(),
+                            intent.createBy().toInstant(ZoneOffset.UTC)),
+                    null));
+            if (intent.bucket() == null) unbucketed++;
+            else bucketCounts.merge(intent.bucket(), 1, Integer::sum);
+        }
+        int[] intentUpdated = db.batchUpdate("""
+                UPDATE campaign_intent SET state='CONFIRMED',next_check_at=NULL
+                 WHERE reservation_id=? AND state='QUEUED'
+                """, intentConfirmArgs);
+        for (int c : intentUpdated) requireOne(c);
+
+        tasks.appendBatch(route, confirmedResIds, "CONFIRMED");
+        messages.events().appendBatch(CREATE, createEvents);
+        runtime.releaseQueueSlots(route, confirmedResIds, bucketCounts, unbucketed);
+
+        int committedCount = ready.size();
+        TransactionSynchronizationManager.registerSynchronization(
+                new TransactionSynchronization() {
+                    private long beforeCommit;
+                    @Override public void beforeCompletion() { beforeCommit = System.nanoTime(); }
+                    @Override public void afterCommit() {
+                        meters.timer("ai.campaign.confirm.commit").record(System.nanoTime() - beforeCommit, TimeUnit.NANOSECONDS);
+                        meters.counter("ai.campaign.confirm.committed").increment(committedCount);
+                    }
+                });
+    }
 
     void confirm(CampaignConfirm event,String trace) {
         long campaign=id(event.campaignId()),reservation=id(event.reservationId());
         var route=runtime.share(campaign);
         var intent=db.query("""
-                SELECT purchase_no,campaign_id,user_id,epoch,state,accepted_at,confirm_by,create_by,queue_bucket
+                SELECT reservation_id,purchase_no,campaign_id,user_id,epoch,state,accepted_at,confirm_by,create_by,queue_bucket
                   FROM campaign_intent WHERE reservation_id=? AND campaign_id=? FOR UPDATE
-                """,(r,i) -> new Intent(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getString(5),
-                r.getObject(6,LocalDateTime.class),r.getObject(7,LocalDateTime.class),r.getObject(8,LocalDateTime.class),r.getObject(9,Integer.class)),
+                """,(r,i) -> new Intent(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getLong(5),r.getString(6),
+                r.getObject(7,LocalDateTime.class),r.getObject(8,LocalDateTime.class),r.getObject(9,LocalDateTime.class),r.getObject(10,Integer.class)),
                 reservation,campaign).stream().findFirst().orElseThrow(() -> mismatch(event));
         if (intent.purchase()!=id(event.purchaseNo()) || intent.epoch()!=id(event.epoch())) throw mismatch(event);
         if (!"QUEUED".equals(intent.state())) return;
@@ -169,7 +586,7 @@ class CampaignConfirmation {
                 UPDATE campaign_intent SET state='CONFIRMED',next_check_at=NULL
                  WHERE reservation_id=? AND state='QUEUED'
                 """,reservation));
-        tasks.append(route,reservation,"CONFIRMED");
+        tasks.appendNoLookup(route,reservation,"CONFIRMED");
         messages.events().append(CREATE,event.purchaseNo(),trace,new Create(event.purchaseNo(),Long.toString(intent.user()),
                 "SECKILL",snapshot,event.reservationId(),intent.createBy().toInstant(ZoneOffset.UTC)),null);
         runtime.releaseQueueSlot(route,reservation,intent.bucket());
@@ -186,9 +603,9 @@ class CampaignConfirmation {
 
     private Snapshot readSnapshot(CampaignConfirm event,Intent intent,long reservation) {
         var purchase=db.query("""
-                SELECT user_id,reservation_id,package_id,snapshot,admission_mode,order_type
+                SELECT purchase_no,user_id,reservation_id,package_id,snapshot,admission_mode,order_type
                   FROM purchase_request WHERE purchase_no=?
-                """,(r,i) -> new Purchase(r.getLong(1),r.getLong(2),r.getLong(3),r.getString(4),r.getString(5),r.getString(6)),
+                """,(r,i) -> new Purchase(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getString(5),r.getString(6),r.getString(7)),
                 intent.purchase()).stream().findFirst().orElseThrow(() -> mismatch(event));
         if (purchase.user()!=intent.user() || purchase.reservation()!=reservation
                 || !"REDIS_MQ".equals(purchase.mode()) || !"SECKILL".equals(purchase.type())) throw mismatch(event);

@@ -11,7 +11,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 @Configuration(proxyBeanMethods=false)
 class RecoveryScheduling {
-    static final int BATCH_SIZE = 16;
+    static final int BATCH_SIZE = 64;
 
     @Bean
     ThreadPoolTaskScheduler taskScheduler() {
