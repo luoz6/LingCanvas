@@ -54,7 +54,13 @@ onScopeDispose(() => request?.abort())
       <h2>创作模板</h2>
       <RouterLink to="/templates" class="gallery-link">查看全部 <PhArrowRight :size="16" /></RouterLink>
     </header>
-    <div v-if="loading" class="panel gallery-state" role="status">正在加载创作模板…</div>
+    <div v-if="loading" class="skeleton-grid" role="status" aria-label="正在加载创作模板">
+      <div v-for="n in 8" :key="n" class="skeleton-card">
+        <span class="skeleton skeleton-card-media" />
+        <span class="skeleton skeleton-card-line" />
+        <span class="skeleton skeleton-card-line short" />
+      </div>
+    </div>
     <div v-else-if="error" class="notice-banner danger gallery-state" role="alert">
       <span>{{ error }}</span>
       <button class="btn btn-secondary btn-sm" type="button" @click="load">重新加载</button>
@@ -80,7 +86,7 @@ onScopeDispose(() => request?.abort())
           :to="{ path: '/create', query: { templateId: t.templateId } }">
           <div class="template-media">
             <img :src="t.cover" :alt="t.example.description" loading="lazy" />
-            <span class="count"><PhStack :size="15" />{{ t.styles.length }} 种风格</span>
+            <span class="count"><PhStack :size="13" />{{ t.styles.length }} 种风格</span>
           </div>
           <div class="template-copy">
             <h3>{{ t.title }} <PhArrowRight :size="19" weight="bold" /></h3>
@@ -90,7 +96,6 @@ onScopeDispose(() => request?.abort())
       </div>
       <div class="footnote">
         <span>共 {{ filtered.length }} 个模板 · {{ filtered.reduce((sum,t) => sum+t.styles.length,0) }} 种风格</span>
-        <span>封面为风格参考图<span v-if="demoPrice != null"> · 演示模型 {{ demoPrice }} 点/张</span></span>
       </div>
     </template>
   </section>
@@ -107,25 +112,47 @@ onScopeDispose(() => request?.abort())
 .filters,.search,.count,.gallery-link { display:flex; align-items:center; gap:8px; }
 .filters { flex-wrap:wrap; }
 .filters button {
-  border:0; background:#edeef5; color:var(--text-secondary); font-size:14px;
-  min-height:40px; padding:0 18px; border-radius:24px;
+  border: 1px solid transparent;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 550;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
 }
-.filters button:hover { color:var(--brand-primary); }
-.filters button[aria-pressed=true] { background:#292845; color:white; }
-.search { background:white; border:1px solid var(--border-subtle); color:var(--text-muted); border-radius:12px; padding:0 13px; }
-.search:focus-within { border-color:var(--brand-primary); }
-.search input { background:none; border:none; outline:none; color:var(--text-primary); height:40px; font-size:14px; width:100%; min-width:0; }
-.gallery-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:20px; }
-.template-card { overflow:hidden; transition: border-color .18s, box-shadow .18s; }
-.template-card:hover,.template-card:focus-visible { border-color:var(--brand-soft-border); box-shadow:var(--shadow-card-hover); }
-.template-media { position:relative; aspect-ratio:1.54; overflow:hidden; background:var(--bg-muted); }
-.template-media img { width:100%; height:100%; object-fit:cover; display:block; }
-@media (prefers-reduced-motion:no-preference) {
-  .template-media img { transition:transform .35s ease; }
-  .template-card:hover img { transform:scale(1.045); }
+.filters button:hover { color: var(--text-primary); background: var(--bg-muted); }
+.filters button[aria-pressed=true] { background: var(--brand-primary); border-color: var(--brand-primary); color: var(--brand-on-primary); font-weight: 600; }
+.search { background: var(--bg-subtle); border: 1px solid var(--border-default); color: var(--text-muted); border-radius: var(--radius-pill); padding: 0 14px; }
+.search:focus-within { background: var(--bg-surface); border-color: var(--brand-primary); box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08); }
+.search input { background: none; border: none; outline: none; color: var(--text-primary); height: 36px; font-size: 13.5px; width: 100%; min-width: 0; }
+.gallery-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px; }
+.template-card {
+  overflow: hidden;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
 }
-.count { position:absolute; bottom:12px; left:14px; padding:4px 10px; gap:5px; border-radius:16px;
-  background:rgb(18 15 39 / 70%); color:white; font-size:12px; backdrop-filter:blur(6px); }
+.template-card:hover, .template-card:focus-visible {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-card-hover);
+  transform: translateY(-2px);
+}
+.template-media { position: relative; aspect-ratio: 1.45; overflow: hidden; background: var(--bg-subtle); }
+.template-media img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.count {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  padding: 4px 10px;
+  gap: 5px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(24, 24, 27, 0.08);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
 .template-copy { padding:14px 16px 17px; }
 .template-copy h3 { font-size:18px; margin:0; }
 .template-copy svg,.template-card:hover h3 { color:var(--brand-primary); }

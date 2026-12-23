@@ -36,7 +36,11 @@ async function fixture() {
     { path: '/purchases/:requestId', name: 'purchase-progress', component: empty }
   ] })
   await router.push('/credits/orders')
-  return { credits, signIn, mountPage: () => mount(PurchaseHistoryView, { global: { plugins: [pinia, router] } }) }
+  return {
+    credits,
+    signIn,
+    mountPage: () => mount(PurchaseHistoryView, { global: { plugins: [pinia, router], stubs: { Teleport: true } } })
+  }
 }
 
 afterEach(() => {
@@ -105,4 +109,47 @@ it('keeps local queue and rejection results visible when an order lookup is unav
   expect(items[1].text()).toContain('排队等待已超时')
   expect(wrapper.find('.history-more button').exists()).toBe(true)
   wrapper.unmount()
+})
+
+it('allows cancelling a pending-payment order directly from purchase history with confirmation', async () => {
+  const { mountPage } = await fixture()
+  const pendingItem = row('77', {
+    orderNo: '6445703492770711998',
+    orderType: 'SECKILL',
+    orderStatus: 'PENDING_PAYMENT',
+    amountFen: 590,
+    credits: 100
+  })
+  const closedItem = { ...pendingItem, orderStatus: 'CLOSED' as const }
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = String(input)
+    if (url === '/api/orders/6445703492770711998/cancel' && init?.method === 'POST') {
+      return new Response('', { status: 204 })
+    }
+    if (url.startsWith('/api/campaigns')) {
+      return json([])
+    }
+    const cancelled = fetch.mock.calls.some(([u]) => String(u).includes('/cancel'))
+    return json({ items: [cancelled ? closedItem : pendingItem], nextCursor: null })
+  })
+
+  const wrapper = mountPage()
+  try {
+    await flushPromises()
+    expect(wrapper.get('.order-cancel-btn').text()).toBe('取消订单')
+    expect(wrapper.get('.order-progress').text()).toContain('去付款')
+
+    await wrapper.get('.order-cancel-btn').trigger('click')
+    expect(wrapper.text()).toContain('确认取消这笔待付款订单')
+
+    await wrapper.get('.confirm-foot .btn-danger').trigger('click')
+    await flushPromises()
+
+    expect(fetch.mock.calls.some(([u, init]) => String(u) === '/api/orders/6445703492770711998/cancel' && init?.method === 'POST')).toBe(true)
+    expect(wrapper.get('.status-badge').text()).toBe('已关闭')
+    expect(wrapper.find('.order-cancel-btn').exists()).toBe(false)
+    expect(wrapper.get('.order-progress').text()).toContain('查看购买进度')
+  } finally {
+    wrapper.unmount()
+  }
 })

@@ -90,6 +90,8 @@ export const useCreationStore = defineStore('creation', () => {
   let quoteRequestSeq = 0
   let tasksRequestSeq = 0
   let singleTaskSeq = 0
+  let tasksInFlight: Promise<ApiTaskView[]> | null = null
+  let tasksInFlightEpoch = -1
 
   // Adaptive polling
   let pollTimer: number | null = null
@@ -289,29 +291,51 @@ export const useCreationStore = defineStore('creation', () => {
 
   async function refreshTasks(): Promise<ApiTaskView[]> {
     const epoch = pollEpoch
+    if (tasksInFlight && tasksInFlightEpoch === epoch) {
+      return tasksInFlight
+    }
     const seq = ++tasksRequestSeq
     tasksLoading.value = tasks.value.length === 0
     tasksError.value = ''
-    try {
-      const list = await fetchTasks()
-      if (epoch !== pollEpoch || seq !== tasksRequestSeq) return tasks.value
-      mergeTasksWithNotifications(Array.isArray(list) ? list : [])
-      const selected = activeTaskDetail.value
-      if (selected && !isTerminalTaskStatus(selected.status) && !tasks.value.some(task => task.taskId === selected.taskId)) {
-        await refreshSingleTask(selected.taskId)
-      }
-      ensurePolling()
-      return tasks.value
-    } catch (err) {
-      if (epoch === pollEpoch && seq === tasksRequestSeq) {
-        tasksError.value = formatApiErrorMessage(err, '暂时无法读取任务记录。')
-      }
-      return tasks.value
-    } finally {
-      if (epoch === pollEpoch && seq === tasksRequestSeq) {
-        tasksLoading.value = false
+    const run = async (): Promise<ApiTaskView[]> => {
+      try {
+        const list = await fetchTasks()
+        if (epoch !== pollEpoch || seq !== tasksRequestSeq) return tasks.value
+        const deduped: ApiTaskView[] = []
+        const seen = new Set<string>()
+        for (const item of Array.isArray(list) ? list : []) {
+          if (item && !seen.has(item.taskId)) {
+            seen.add(item.taskId)
+            deduped.push(item)
+          }
+        }
+        mergeTasksWithNotifications(deduped)
+        const selected = activeTaskDetail.value
+        if (selected && !isTerminalTaskStatus(selected.status) && !tasks.value.some(task => task.taskId === selected.taskId)) {
+          await refreshSingleTask(selected.taskId)
+        }
+        ensurePolling()
+        return tasks.value
+      } catch (err) {
+        if (epoch === pollEpoch && seq === tasksRequestSeq) {
+          tasksError.value = formatApiErrorMessage(err, '暂时无法读取任务记录。')
+        }
+        return tasks.value
+      } finally {
+        if (epoch === pollEpoch && seq === tasksRequestSeq) {
+          tasksLoading.value = false
+        }
       }
     }
+    const pending = run().finally(() => {
+      if (tasksInFlight === pending) {
+        tasksInFlight = null
+        tasksInFlightEpoch = -1
+      }
+    })
+    tasksInFlight = pending
+    tasksInFlightEpoch = epoch
+    return pending
   }
 
   async function refreshSingleTask(taskId: string): Promise<ApiTaskView | null> {
@@ -581,6 +605,8 @@ export const useCreationStore = defineStore('creation', () => {
     tasksRequestSeq += 1
     singleTaskSeq += 1
     pollEpoch += 1
+    tasksInFlight = null
+    tasksInFlightEpoch = -1
     pollAttempt = 0
     stopPolling()
     quotesByModel.value = {}

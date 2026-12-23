@@ -1,74 +1,137 @@
-:root {
-  /* Core Quiet Studio Palette (aligned with ai-frontend-prototype.md) */
-  --bg-canvas: #F7F8FC;
-  --bg-surface: #FFFFFF;
-  --bg-subtle: #F9FAFB;
-  --bg-muted: #EFF2F6;
+/* ==========================================================================
+   LingCanvas Proposal 1 Design Tokens — Pristine Light Studio
+   Unified across all views:
+   - Surfaces: Pure White (#ffffff), Soft Page (#fafafa), Sidebar (#f7f7f8),
+               Micro-Dot Studio Canvas (#f3f4f6)
+   - Accent: Restrained Charcoal (#18181b) so user artworks hold visual focus
+   - Semantics: Muted Emerald, Blue, Amber, Coral strictly for status meaning
+   ========================================================================== */
 
-  --text-primary: #1D2037;
-  --text-secondary: #526071;
-  --text-muted: #687287;
+:root,
+:root.theme-light,
+.theme-light {
+  color-scheme: light;
 
-  --border-subtle: #E5E9F0;
-  --border-strong: #CFD7E3;
+  /* Light Studio Surfaces */
+  --bg-canvas: #ffffff;
+  --bg-page-subtle: #fafafa;
+  --bg-sidebar: #f7f7f8;
+  --bg-studio-canvas: #f3f4f6;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f4f5;
+  --bg-muted: #eceef1;
+  --bg-elevated: #ffffff;
+  --bg-rail: #ffffff;
 
-  --brand-primary: #5843D6;
-  --brand-hover: #4338B8;
-  --brand-active: #392FA1;
-  --brand-soft: #EEF0FD;
-  --brand-soft-border: #C8C1F9;
-  --brand-soft-text: #3B31A6;
+  /* Ink & Contrast (WCAG AA >= 4.5:1 on both #ffffff and #f7f7f8) */
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #64646e;
 
-  /* Muted Studio Semantic Tones */
-  --tone-success-bg: #ECF7F0;
-  --tone-success-border: #C5E7D2;
-  --tone-success-text: #1E6B42;
+  /* Crisp Hairline Borders */
+  --border-subtle: #eceef2;
+  --border-default: #e5e7eb;
+  --border-strong: #d4d4d8;
 
-  --tone-warning-bg: #FEF6E7;
-  --tone-warning-border: #F5DCAC;
-  --tone-warning-text: #925808;
+  /* Primary Charcoal Accent (Zero purple/neon bias; artwork stays hero) */
+  --brand-primary: #18181b;
+  --brand-hover: #27272a;
+  --brand-active: #09090b;
+  --brand-on-primary: #ffffff;
+  --brand-soft: #f4f4f5;
+  --brand-soft-border: #d4d4d8;
+  --brand-soft-text: #18181b;
 
-  --tone-danger-bg: #FDF0F0;
-  --tone-danger-border: #F4C9C9;
-  --tone-danger-text: #B4232A;
+  /* Floating Overlay Surfaces (used selectively over imagery/modals) */
+  --glass-bg: rgba(255, 255, 255, 0.9);
+  --glass-bg-strong: rgba(255, 255, 255, 0.97);
+  --glass-dark-bg: rgba(24, 24, 27, 0.78);
+  --glass-dark-border: rgba(255, 255, 255, 0.16);
+  --glass-border: rgba(24, 24, 27, 0.1);
+  --glass-border-subtle: rgba(24, 24, 27, 0.08);
+  --glass-blur: blur(14px) saturate(130%);
+  --glass-shadow: 0 18px 44px rgba(24, 24, 27, 0.12);
+  --glass-shadow-sm: 0 4px 16px rgba(24, 24, 27, 0.07);
 
-  --tone-info-bg: #EEF2FF;
-  --tone-info-border: #D4DCFF;
-  --tone-info-text: #3730A3;
+  /* Calibrated Semantic Status Tones (Light Surface) */
+  --tone-success-bg: #ecfdf5;
+  --tone-success-border: #a7f3d0;
+  --tone-success-text: #047857;
+
+  --tone-info-bg: #eff6ff;
+  --tone-info-border: #bfdbfe;
+  --tone-info-text: #1d4ed8;
+
+  --tone-warning-bg: #fffbeb;
+  --tone-warning-border: #fde68a;
+  --tone-warning-text: #b45309;
+
+  --tone-danger-bg: #fef2f2;
+  --tone-danger-border: #fecaca;
+  --tone-danger-text: #b91c1c;
+
+  /* Skeleton Shimmer */
+  --skeleton-base: #eceef2;
+  --skeleton-highlight: #f7f8fa;
 
   /* Typography */
-  --font-sans: 'PingFang SC', 'HarmonyOS Sans SC', 'Noto Sans SC', 'Hiragino Sans GB', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Segoe UI', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, monospace;
 
-  /* Spacing (8px base) */
+  /* Spacing (4px / 8px scale) */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
+  --space-7: 28px;
   --space-8: 32px;
   --space-10: 40px;
   --space-12: 48px;
 
   /* Shape Lock */
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 16px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
   --radius-pill: 9999px;
 
-  /* Layout */
-  --nav-height: 64px;
-  --mobile-tab-height: 60px;
+  /* Dual Shell Layout (Browse 216px Text Sidebar vs Studio 58px Slim Rail) */
+  --sidebar-width: 216px;
+  --rail-width: 58px;
+  --nav-height: 58px;
+  --mobile-tab-height: 62px;
   --container-max: 1280px;
 
-  /* Subtle diffused shadows only where elevation is meaningful */
-  --shadow-subtle: 0 1px 2px rgba(24, 32, 43, 0.04);
-  --shadow-card-hover: 0 6px 20px rgba(24, 32, 43, 0.06);
-  --shadow-modal: 0 20px 48px rgba(24, 32, 43, 0.14);
+  /* Semantic Z-Index Scale */
+  --z-sticky: 20;
+  --z-header: 40;
+  --z-rail: 50;
+  --z-mobile-nav: 60;
+  --z-backdrop: 100;
+  --z-modal: 110;
+  --z-drawer: 120;
+  --z-toast: 140;
 
-  /* Motion */
+  /* Subtle Physical Elevation */
+  --shadow-subtle: 0 1px 2px rgba(24, 24, 27, 0.04);
+  --shadow-card-hover: 0 8px 24px rgba(24, 24, 27, 0.07);
+  --shadow-stage: 0 20px 50px rgba(24, 24, 27, 0.11), 0 1px 3px rgba(24, 24, 27, 0.06);
+  --shadow-modal: 0 24px 64px rgba(24, 24, 27, 0.16);
+
+  /* Motion (Exponential ease-out, zero bounce) */
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --transition-fast: 150ms var(--ease-out);
   --transition-base: 220ms var(--ease-out);
+}
+
+@media (max-width: 960px) {
+  :root,
+  :root.theme-light,
+  .theme-light {
+    --sidebar-width: 0px;
+    --rail-width: 0px;
+    --nav-height: 54px;
+  }
 }

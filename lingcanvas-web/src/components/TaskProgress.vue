@@ -29,12 +29,62 @@ const index = computed(() => ({ QUEUED:0, SUBMITTING:1, RUNNING:1, DELIVERING:2,
 </template>
 
 <style scoped>
-.progress { font-size:13px; color:var(--text-secondary); }
-ol { display:flex; list-style:none; gap:4px; padding:0; margin:0 0 10px; }
-li { flex:1; text-align:center; border-top:4px solid #e6e6f0; padding-top:6px; }
-.reached { border-color:var(--brand-primary); color:var(--brand-primary); }
-[aria-current] { font-weight:700; }
-.summary { display:flex; flex-wrap:wrap; justify-content:space-between; gap:5px; }
-a { color:var(--brand-primary); }
-@media(max-width:420px) { .progress { font-size:12px; } }
+.progress {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+ol {
+  display: flex;
+  list-style: none;
+  gap: 6px;
+  padding: 0;
+  margin: 0 0 10px;
+}
+
+li {
+  flex: 1;
+  text-align: center;
+  border-top: 3px solid var(--border-default);
+  padding-top: 6px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.reached {
+  border-color: var(--brand-primary);
+  color: var(--text-primary);
+}
+
+[aria-current] {
+  font-weight: 700;
+}
+
+.summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+a {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 420px) {
+  .progress {
+    font-size: 12px;
+  }
+}
 </style>

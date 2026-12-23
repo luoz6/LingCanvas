@@ -1,4 +1,5 @@
 import type {
+  ApiPaymentChannels,
   ApiPaymentResult,
   ApiPurchaseAccepted,
   ApiPurchaseHistoryPage,
@@ -43,9 +44,22 @@ export function fetchPurchaseHistory(cursor: string | null, signal: AbortSignal)
   return requestJson<ApiPurchaseHistoryPage>(`/api/purchases${query}`, { auth: true, signal })
 }
 
-export function submitMockPayment(orderNo: string): Promise<ApiPaymentResult> {
-  // OrderController strictly rejects non-empty payment bodies
-  return requestJson<ApiPaymentResult>(`/api/orders/${encodeURIComponent(orderNo)}/payments`, {
+export function fetchPaymentChannels(): Promise<ApiPaymentChannels> {
+  return requestJson<ApiPaymentChannels>('/api/payments/channels')
+}
+
+export function submitMockPayment(orderNo: string, channel?: 'MOCK' | 'ALIPAY_SANDBOX'): Promise<ApiPaymentResult> {
+  // OrderController strictly rejects non-empty payment bodies; omit query for default MOCK channel.
+  const query = channel && channel !== 'MOCK' ? `?channel=${encodeURIComponent(channel)}` : ''
+  return requestJson<ApiPaymentResult>(`/api/orders/${encodeURIComponent(orderNo)}/payments${query}`, {
+    method: 'POST',
+    auth: true,
+    rawEmptyBody: true
+  })
+}
+
+export function syncOrderPayment(orderNo: string): Promise<ApiPaymentResult> {
+  return requestJson<ApiPaymentResult>(`/api/orders/${encodeURIComponent(orderNo)}/payments/sync`, {
     method: 'POST',
     auth: true,
     rawEmptyBody: true

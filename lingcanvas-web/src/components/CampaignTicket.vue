@@ -7,130 +7,327 @@ import { useCatalogStore } from '@/stores/catalog'
 
 const props = defineProps<{ offer: CampaignViewModel; compact?: boolean; overview?: boolean }>()
 defineEmits<{ buy: [offer: CampaignViewModel] }>()
+
 const catalog = useCatalogStore()
 const upcoming = computed(() => props.offer.phase === 'UPCOMING')
-const countdown = computed(() => formatCountdown(
-  Date.parse(upcoming.value ? props.offer.startAt : props.offer.endAt) - catalog.clockMs + 999))
+const countdown = computed(() =>
+  formatCountdown(Date.parse(upcoming.value ? props.offer.startAt : props.offer.endAt) - catalog.clockMs + 999)
+)
 const clockParts = computed(() => {
   const parts = countdown.value.split(':')
   return parts.length === 2 ? ['00', ...parts] : parts
+})
+const statusChip = computed(() => {
+  if (props.offer.phase === 'PAUSED') return '暂时繁忙'
+  if (props.offer.phase === 'SOLD_OUT') return '已售罄'
+  if (upcoming.value) return '下场预告'
+  return props.offer.originalPriceFen ? '限时特惠' : '限时抢购'
+})
+const displayTitle = computed(() => {
+  const cleaned = props.offer.title
+    .replace(/^限时.*?·\s*/, '')
+    .replace(new RegExp(`[（(]\\s*${props.offer.credits}\\s*点\\s*[）)]$`), '')
+    .trim()
+  return cleaned ? `${props.offer.credits} 点算力 · ${cleaned}` : `${props.offer.credits} 点算力特惠`
+})
+const stockSummary = computed(() => {
+  if (props.offer.phase === 'PAUSED') return '活动暂不可用，请稍后再试'
+  if (props.offer.phase === 'SOLD_OUT') return '本场名额已用完，可选择常规套餐'
+  if (upcoming.value) return '下一场尚未开始，可先选常规套餐'
+  return `每人限购 1 份 · 剩余 ${props.offer.available} 份`
 })
 </script>
 
 <template>
   <section class="ticket" :class="{ compact, overview }" aria-label="限时算力活动">
+    <div class="ticket-pattern" aria-hidden="true" />
+
     <div v-if="overview" class="pitch overview-copy">
-      <strong><PhLightning weight="fill" :size="26" />{{ offer.originalPriceFen ? '算力限时特惠' : '算力限时活动' }}</strong>
-      <span>每场每人限购 1 份，库存以实际下单为准。</span>
-    </div>
-    <div v-else class="pitch">
-      <strong class="offer-title">
-        <PhLightning weight="fill" :size="21" />
-        {{ upcoming ? '下场预告' : offer.originalPriceFen ? '限时特惠' : '限时抢购' }}
-        <span>{{ offer.credits }} 点算力</span>
+      <strong>
+        <PhLightning weight="fill" :size="19" aria-hidden="true" />
+        <span>{{ offer.originalPriceFen ? '算力限时特惠' : '算力限时活动' }}</span>
       </strong>
-      <div class="price-line tabular-nums">
-        <b>{{ formatFenToYuan(offer.priceFen) }}</b>
-        <template v-if="offer.originalPriceFen">
-          <s>{{ formatFenToYuan(offer.originalPriceFen) }}</s>
-          <strong>立省 {{ formatFenToYuan(offer.originalPriceFen - offer.priceFen) }}</strong>
-        </template>
+      <span>每人限购 1 份，名额以确认结果为准。</span>
+    </div>
+
+    <div v-else-if="compact" class="pitch">
+      <div class="ticket-main-row">
+        <span class="ticket-chip">{{ statusChip }}</span>
+        <strong class="offer-title">{{ displayTitle }}</strong>
+        <div class="price-line tabular-nums">
+          <b>{{ formatFenToYuan(offer.priceFen) }}</b>
+          <template v-if="offer.originalPriceFen">
+            <s>{{ formatFenToYuan(offer.originalPriceFen) }}</s>
+            <span class="save-badge">立省 {{ formatFenToYuan(offer.originalPriceFen - offer.priceFen) }}</span>
+          </template>
+        </div>
       </div>
     </div>
+
+    <div v-else class="pitch">
+      <div class="ticket-main-row">
+        <span class="ticket-chip">{{ statusChip }}</span>
+        <strong class="offer-title">{{ displayTitle }}</strong>
+      </div>
+      <div class="ticket-sub-row">
+        <div class="price-line tabular-nums">
+          <b>{{ formatFenToYuan(offer.priceFen) }}</b>
+          <template v-if="offer.originalPriceFen">
+            <s>{{ formatFenToYuan(offer.originalPriceFen) }}</s>
+            <span class="save-badge">立省 {{ formatFenToYuan(offer.originalPriceFen - offer.priceFen) }}</span>
+          </template>
+        </div>
+        <span class="sub-dot" aria-hidden="true">·</span>
+        <small class="stock-line">{{ stockSummary }}</small>
+      </div>
+    </div>
+
     <div v-if="overview" class="overview-clock">
       <span>{{ offer.credits }} 点套餐 · {{ upcoming ? '距开始' : '距结束' }}</span>
-      <time :aria-label="countdown">
+      <time :aria-label="countdown" class="mono tabular-nums">
         <template v-for="(part, index) in clockParts" :key="index">
           <span v-if="index">:</span><b>{{ part }}</b>
         </template>
       </time>
     </div>
-    <div v-else class="time">
-      <div>{{ upcoming ? '距开始' : '距结束' }} <time class="tabular-nums">{{ countdown }}</time></div>
-      <small>每人限购 1 份 · 剩余 {{ offer.available }} 份</small>
+
+    <div v-else class="time-col">
+      <div class="countdown-line">
+        <span>{{ upcoming ? '距开始' : '距结束' }}</span>
+        <time class="mono tabular-nums">{{ countdown }}</time>
+      </div>
     </div>
+
     <div v-if="!overview" class="action">
-      <RouterLink v-if="compact" class="btn" to="/credits?tab=campaigns">查看活动 <PhArrowRight weight="bold" /></RouterLink>
-      <button v-else type="button" class="btn" :disabled="upcoming || offer.phase !== 'ACTIVE'" @click="$emit('buy', offer)">
-        {{ offer.phase === 'PAUSED' ? '暂停受理' : upcoming ? '即将开抢' : '立即抢购' }}
+      <RouterLink v-if="compact" class="btn ticket-cta" to="/credits?tab=campaigns">
+        <span>查看活动</span>
+        <PhArrowRight weight="bold" :size="14" />
+      </RouterLink>
+      <button
+        v-else
+        type="button"
+        class="btn ticket-cta"
+        :disabled="upcoming || offer.phase !== 'ACTIVE'"
+        @click="$emit('buy', offer)"
+      >
+        {{ offer.phase === 'PAUSED' ? '暂停受理' : offer.phase === 'SOLD_OUT' ? '已售罄' : upcoming ? '即将开抢' : '立即抢购' }}
       </button>
     </div>
   </section>
 </template>
 
 <style scoped>
+/* Proposal 1 Screen 09: Sleek Aligned Charcoal Promotional Strip */
 .ticket {
-  background: linear-gradient(90deg,#242050 2%,#30255ca8 35%,#20194929 48%,#211c54ed 68%,#211c54 100%),
-    #252050 url('/inspiration/twilight.jpg') 75% 52% / cover;
-  overflow: hidden; display:flex; align-items:center; color:white; border-radius: 19px;
-  gap: 24px; padding: 0 30px; margin-bottom:22px;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 15px 20px;
+  margin-bottom: 16px;
+  border-radius: 14px;
+  color: #ffffff;
+  background: #18181b;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 4px 16px rgba(24, 24, 27, 0.09);
 }
-.pitch { flex:1; padding:21px 0; }
-.ticket:not(.compact) .pitch { min-height:123px; }
-.overview-copy { display:flex; flex-direction:column; justify-content:center; gap:6px; }
-.overview-copy strong { display:flex; align-items:center; gap:9px; font-size:26px; line-height:1.35; }
-.overview-copy svg { color:#ffdc80; }
-.overview-copy>span,.overview-clock>span { font-size:14px; color:#e6e0ff; }
-.overview-clock { display:flex; flex-direction:column; align-items:center; gap:8px; }
-.overview-clock time { display:flex; align-items:center; gap:7px; color:#ffdf93; font:600 22px/1 var(--font-mono); }
+
+.ticket-pattern {
+  display: none;
+}
+
+.pitch {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+
+.ticket-main-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ticket-sub-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sub-dot {
+  color: #52525b;
+  font-size: 12px;
+}
+
+.overview-copy {
+  gap: 4px;
+}
+
+.overview-copy strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.overview-copy > span,
+.overview-clock > span {
+  font-size: 12.5px;
+  color: #a1a1aa;
+}
+
+.overview-clock {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.overview-clock time {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
 .overview-clock b {
-  padding:8px; border-radius:8px;
-  background:#ffffff14; box-shadow:inset 0 0 0 1px #ffffff24;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
-.offer-title,.price-line,.time>div { display:flex; align-items:center; gap:10px; }
-.offer-title { font-size:18px; color:#ffdd87; }
-.offer-title span { color:white; }
-.price-line { margin-top:6px; flex-wrap:wrap; }
-.price-line b { font-size:35px; font-weight:700; line-height:1.3; }
-.price-line s { color:#ddd8f5; font-size:15px; }
-.price-line strong { color:#6a2605; background:#ffe1a7; padding:3px 9px; border-radius:6px; font-size:13px; }
-.time { font-size:14px; }
-.time time { font: bold 23px/1.3 ui-monospace, Consolas, monospace; color:#ffe0a0; }
-.time small { display:block; font-size:13px; margin-top:6px; color:#e6e0ff; }
-.action { position:relative; align-self:stretch; display:grid; align-items:center; padding-left:28px; border-left:1px dashed #ffffff60; }
-.action::before,.action::after { content:""; position:absolute; width:18px; height:18px; background:var(--bg-canvas); border-radius:50%; left:-10px; top:-9px; }
-.action::after { top:auto; bottom:-9px; }
-.action .btn { color:#452204; background:#ffda86; font-size:16px; font-weight:700; min-height:46px; min-width:148px; border:0; }
-.action .btn:hover:not(:disabled) { background:#ffe9b2; }
-.compact { background: #fff1d9; color:#542308; border:1px solid #ffe0ac; border-radius:15px; }
-.compact .pitch { display:flex; align-items:center; gap:24px; padding:14px 0; }
-.compact .offer-title,.compact .offer-title span,.compact .time time,.compact .price-line b { color:#922f08; }
-.compact .price-line { margin:0; }
-.compact .price-line b { font-size:25px; }
-.compact .price-line s,.compact .time small { color:#744d3c; }
-.compact .time time { font-size:18px; }
-.compact .time small,.compact .action::before,.compact .action::after { display:none; }
-.compact .action { border-color:#d9ac75; }
-.compact .btn { min-height:38px; min-width:118px; font-size:14px; }
-@media(max-width:980px) {
-  .ticket { gap:14px; padding-inline:20px; background-position: 60% center; }
-  .action { padding-left:16px; }
-  .compact .pitch { display:block; }
-  .compact .price-line { margin-top:5px; }
+
+.ticket-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #ecfdf5;
+  color: #065f46;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
 }
-@media(max-width:760px) {
-  .ticket { display:grid; grid-template-columns: 1fr auto; gap:12px 6px; padding:16px; background-size: auto 100%; background-position: 67% center; }
-  .ticket:not(.compact) { background-image:linear-gradient(25deg,#221d55 12%,#251e51c9 55%,#24205026),url('/inspiration/twilight.jpg'); }
-  .pitch { grid-column:1/-1; padding:0; }
-  .ticket:not(.compact) .pitch { min-height:68px; }
-  .ticket:not(.compact) .time,.overview-clock { min-height:49px; }
-  .overview-copy strong { font-size:21px; }
-  .overview-copy>span,.overview-clock>span { font-size:12px; }
-  .overview-clock { grid-column:1/-1; flex-direction:row; justify-content:space-between; gap:4px; }
-  .overview-clock time { font-size:17px; gap:3px; }
-  .overview-clock b { padding:7px 5px; }
-  .time time { font-size:18px; }
-  .time small { font-size:12px; }
-  .action { padding:0; border:0; }
-  .action::before,.action::after { display:none; }
-  .action .btn { min-width:0; font-size:14px; padding:0 13px; }
-  .offer-title { font-size:16px; gap:6px; }
-  .price-line b { font-size:28px; }
-  .compact .pitch { padding:0; }
-  .compact .action .btn { min-height:36px; }
+
+.offer-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: #ffffff;
+  white-space: nowrap;
 }
-@media(max-width:345px) {
-  .overview-clock time { font-size:15px; }
-  .overview-clock b { padding-inline:4px; }
+
+.price-line {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.price-line b {
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+}
+
+.price-line s {
+  font-size: 12.5px;
+  color: #a1a1aa;
+}
+
+.save-badge {
+  font-size: 12px;
+  font-weight: 600;
+  color: #6ee7b7;
+}
+
+.stock-line {
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+.time-col {
+  flex-shrink: 0;
+}
+
+.countdown-line {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: #a1a1aa;
+  white-space: nowrap;
+}
+
+.countdown-line time {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #ffffff;
+  letter-spacing: 0.02em;
+}
+
+.action {
+  flex-shrink: 0;
+}
+
+.ticket-cta {
+  background: #ffffff;
+  color: #18181b;
+  border: 0;
+  min-width: 96px;
+  min-height: 34px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  font-weight: 700;
+  border-radius: 9px;
+  transition: background-color var(--transition-fast);
+}
+
+.ticket-cta:hover:not(:disabled) {
+  background: #f4f4f5;
+}
+
+.ticket-cta:disabled {
+  background: rgba(255, 255, 255, 0.16);
+  color: #a1a1aa;
+}
+
+/* Compact Mode on Light Plaza */
+.ticket.compact {
+  padding: 12px 18px;
+  margin-bottom: 0;
+  border-radius: 13px;
+}
+
+.ticket.compact .price-line b {
+  font-size: 17px;
+}
+
+@media (max-width: 820px) {
+  .ticket {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px 16px;
+  }
+
+  .overview-clock {
+    justify-content: space-between;
+  }
+
+  .ticket-cta {
+    width: 100%;
+  }
 }
 </style>

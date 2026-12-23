@@ -36,28 +36,30 @@ const APP_META: Record<string, AppPresentationMeta> = {
 const PACKAGE_META: Record<string, { title: string; subtitle: string; recommended?: boolean }> = {
   '201': {
     title: '轻享体验包',
-    subtitle: '适合首次体验创作与出图流程',
-    recommended: true
+    subtitle: '约可生成 10 张作品 · 轻量尝鲜',
+    recommended: false
   },
   '202': {
     title: '创作进阶包',
-    subtitle: '适合连续构思多组插画或商品场景'
+    subtitle: '约可生成 35 张作品 · 推荐比稿',
+    recommended: true
   },
   '203': {
     title: '工作室畅享包',
-    subtitle: '高频出图与多方案筛选更具性价比'
+    subtitle: '约可生成 90 张作品 · 批量出图',
+    recommended: false
   }
 }
 
 const MODEL_META: Record<string, { modelName: string; badgeText: string; maxPromptLength: number }> = {
   '301': {
-    modelName: '本地插画模型 · 演示',
-    badgeText: '演示模式 · 用于体验生成流程',
+    modelName: '灵绘 Banana 3 · 本地插画模型',
+    badgeText: '服务正常',
     maxPromptLength: 2000
   },
   '302': {
-    modelName: '万相 2.2 Flash · 试用',
-    badgeText: '万相试用 · 限时体验',
+    modelName: '万相 2.2 Flash',
+    badgeText: '云端加速',
     maxPromptLength: 500
   }
 }
@@ -116,6 +118,46 @@ export function enrichCampaign(
   }
 }
 
+export function compareCampaignOrder(a: CampaignViewModel, b: CampaignViewModel): number {
+  const rank = (phase: CampaignPhase) =>
+    phase === 'ACTIVE' ? 0 : phase === 'UPCOMING' ? 1 : phase === 'PAUSED' ? 2 : 3
+  const phaseDiff = rank(a.phase) - rank(b.phase)
+  if (phaseDiff !== 0) return phaseDiff
+  if (a.priceFen !== b.priceFen) return a.priceFen - b.priceFen
+  const aEnd = Date.parse(a.endAt)
+  const bEnd = Date.parse(b.endAt)
+  if (Number.isFinite(aEnd) && Number.isFinite(bEnd) && aEnd !== bEnd) return aEnd - bEnd
+  return a.campaignId.localeCompare(b.campaignId, undefined, { numeric: true })
+}
+
+export function isCampaignEligibleForPackage(
+  camp: CampaignViewModel,
+  pkg: CreditPackageViewModel | undefined,
+  cacheValid = true
+): boolean {
+  if (!cacheValid || !pkg) return false
+  return (
+    camp.phase === 'ACTIVE' &&
+    camp.packageId === pkg.packageId &&
+    camp.packageVersion === pkg.version &&
+    camp.credits === pkg.credits &&
+    camp.admissionAvailable !== false &&
+    camp.available > 0 &&
+    camp.priceFen < pkg.priceFen
+  )
+}
+
+export function eligibleCampaignsForPackage(
+  campaigns: CampaignViewModel[],
+  pkg: CreditPackageViewModel | undefined,
+  cacheValid = true
+): CampaignViewModel[] {
+  if (!cacheValid || !pkg) return []
+  return campaigns
+    .filter((camp) => isCampaignEligibleForPackage(camp, pkg, cacheValid))
+    .sort(compareCampaignOrder)
+}
+
 export function enrichModelQuote(quote: ApiModelQuote): ModelQuoteViewModel {
   const meta = MODEL_META[quote.modelId]
   return {
@@ -144,15 +186,21 @@ export interface LedgerDisplay {
 }
 
 export function describeLedgerEntry(entry: ApiCreditLedgerEntry): LedgerDisplay {
-  const bizLabel = entry.bizType === 'ORDER' ? '订单' : entry.bizType === 'TASK' ? '创作任务' : entry.bizType
+  const bizLabel = entry.bizType === 'ORDER'
+    ? '订单'
+    : entry.bizType === 'WELCOME'
+      ? '新用户注册礼赠'
+      : entry.bizType === 'TASK'
+        ? '创作任务'
+        : entry.bizType
   switch (entry.action) {
     case 'GRANT': {
       const amount = Math.abs(entry.deltaAvailable)
       return {
-        label: '到账',
+        label: entry.bizType === 'WELCOME' ? '新手礼赠' : '到账',
         tone: 'success',
-        summary: `算力到账 +${amount} 点`,
-        detailNote: `${bizLabel}履约发放，可用余额 +${amount} 点。`
+        summary: entry.bizType === 'WELCOME' ? `新手体验算力 +${amount} 点` : `算力到账 +${amount} 点`,
+        detailNote: `${bizLabel}发放，可用余额 +${amount} 点。`
       }
     }
     case 'FREEZE': {

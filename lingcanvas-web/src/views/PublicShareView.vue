@@ -165,7 +165,7 @@ async function confirmRemoveFavorite(): Promise<void> {
       <h1>作品已不可用</h1>
       <p>该分享链接已失效或已被作者撤回。去应用广场看看，也可以用文字创作你自己的画面。</p>
       <div class="state-actions">
-        <RouterLink to="/" class="btn btn-primary btn-lg">前往应用广场</RouterLink>
+        <RouterLink to="/plaza" class="btn btn-primary btn-lg">前往应用广场</RouterLink>
         <RouterLink to="/create" class="btn btn-secondary btn-lg">进入灵绘创作</RouterLink>
       </div>
     </section>
@@ -186,7 +186,7 @@ async function confirmRemoveFavorite(): Promise<void> {
     <!-- 200: Active Public Artwork -->
     <section v-else class="share-canvas-wrap">
       <div class="share-frame panel">
-        <div class="share-image-stage">
+        <div class="share-image-stage studio-dot-canvas">
           <img
             v-if="imageObjectUrl"
             :src="imageObjectUrl"

@@ -8,7 +8,13 @@ import type {
   CampaignViewModel,
   CreditPackageViewModel
 } from '@/types/api'
-import { enrichApplication, enrichCampaign, enrichPackage } from '@/utils/catalogMeta'
+import {
+  compareCampaignOrder,
+  eligibleCampaignsForPackage,
+  enrichApplication,
+  enrichCampaign,
+  enrichPackage
+} from '@/utils/catalogMeta'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 
 export const useCatalogStore = defineStore('catalog', () => {
@@ -46,17 +52,29 @@ export const useCatalogStore = defineStore('catalog', () => {
       const enriched = enrichCampaign(camp, packagesById.value, now)
       if (enriched) list.push(enriched)
     }
-    return list
+    return list.sort(compareCampaignOrder)
   })
 
   const activeCampaignCount = computed(
     () => visibleCampaigns.value.filter((c) => c.phase === 'ACTIVE').length
   )
 
-  const featuredCampaign = computed<CampaignViewModel | null>(
-    () => campaignsError.value ? null : visibleCampaigns.value.find(c => c.phase === 'ACTIVE' && c.originalPriceFen !== null)
-      ?? visibleCampaigns.value.find(c => c.phase === 'ACTIVE') ?? null
-  )
+  function eligibleCampaignsFor(packageId: string): CampaignViewModel[] {
+    return eligibleCampaignsForPackage(
+      visibleCampaigns.value,
+      packagesById.value[packageId],
+      !campaignsError.value
+    )
+  }
+
+  const featuredCampaign = computed<CampaignViewModel | null>(() => {
+    if (campaignsError.value) return null
+    const matched = visibleCampaigns.value.filter((c) =>
+      eligibleCampaignsFor(c.packageId).some((item) => item.campaignId === c.campaignId)
+    )
+    if (matched.length > 0) return matched[0]
+    return visibleCampaigns.value.find((c) => c.phase === 'ACTIVE' && c.admissionAvailable !== false && c.available > 0) ?? null
+  })
 
   function refreshClock(): void {
     clockMs.value = Date.now()
@@ -149,6 +167,7 @@ export const useCatalogStore = defineStore('catalog', () => {
     visibleCampaigns,
     activeCampaignCount,
     featuredCampaign,
+    eligibleCampaignsFor,
     nextCampaignCursor,
     appsLoading,
     appsError,

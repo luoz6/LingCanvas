@@ -2,9 +2,11 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { PhArrowLeft, PhArrowRight, PhArrowsClockwise } from '@phosphor-icons/vue'
-import { fetchPurchaseHistory } from '@/api/purchases'
+import { cancelOrder, fetchPurchaseHistory } from '@/api/purchases'
+import ConfirmModal from '@/components/ConfirmModal.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useBatchDraftStore } from '@/stores/batchDraft'
+import { useCatalogStore } from '@/stores/catalog'
 import { useCreditsStore } from '@/stores/credits'
 import { useUiStore } from '@/stores/ui'
 import type { ApiPurchaseHistoryItem } from '@/types/api'
@@ -12,6 +14,7 @@ import { formatApiErrorMessage, purchaseRejectionMessage } from '@/utils/errorMa
 import { formatFenToYuan, formatLocalDateTime } from '@/utils/format'
 
 const auth = useAuthStore()
+const catalog = useCatalogStore()
 const credits = useCreditsStore()
 const ui = useUiStore()
 const draft = useBatchDraftStore()
@@ -23,6 +26,8 @@ const matching = computed(() => order.value ? items.value.filter(item => item.or
 const cursor = ref<string | null>(null)
 const loading = ref(false)
 const error = ref('')
+const cancelTarget = ref<ApiPurchaseHistoryItem | null>(null)
+const cancellingOrderNo = ref<string | null>(null)
 let request: AbortController | undefined
 
 const pending = computed(() => {
@@ -72,12 +77,46 @@ watch(() => auth.session, (session) => {
   cursor.value = null
   loading.value = false
   error.value = ''
+  cancelTarget.value = null
+  cancellingOrderNo.value = null
   if (session) void load()
 }, { immediate: true, flush: 'sync' })
 onBeforeUnmount(() => {
   request?.abort()
   request = undefined
 })
+
+function canCancelOrder(item: ApiPurchaseHistoryItem): boolean {
+  return item.lookupStatus !== 'UNAVAILABLE' && item.orderStatus === 'PENDING_PAYMENT' && Boolean(item.orderNo)
+}
+
+async function confirmCancelOrder(): Promise<void> {
+  const session = auth.session
+  const target = cancelTarget.value
+  const orderNo = target?.orderNo
+  if (!session || !target || !orderNo || cancellingOrderNo.value) return
+  cancellingOrderNo.value = orderNo
+  try {
+    await cancelOrder(orderNo)
+    if (auth.session !== session) return
+    credits.setOrderPaymentHint(orderNo, 'CANCEL_REQUESTED')
+    cancelTarget.value = null
+    ui.pushToast('已提交取消订单，正在刷新最新状态。', 'success')
+    if (target.orderType === 'SECKILL') {
+      void catalog.loadCampaigns()
+    }
+    await load()
+  } catch (err) {
+    if (auth.session !== session) return
+    cancelTarget.value = null
+    ui.pushToast(formatApiErrorMessage(err, '暂时无法取消该订单，请刷新查看最新状态。'), 'warning')
+    await load()
+  } finally {
+    if (cancellingOrderNo.value === orderNo) {
+      cancellingOrderNo.value = null
+    }
+  }
+}
 
 function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
   if (item.lookupStatus === 'UNAVAILABLE') return { label: '状态暂不可查', tone: 'warning' }
@@ -103,12 +142,9 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
       返回算力中心
     </RouterLink>
     <header class="page-header history-header">
-      <div>
-        <h1 class="page-title">购买记录</h1>
-        <p class="page-subtitle">查看此账号的套餐购买、活动订单和算力到账进度。</p>
-      </div>
-      <button v-if="auth.isLoggedIn" type="button" class="btn btn-secondary" :disabled="loading" @click="load()">
-        <PhArrowsClockwise :size="16" :class="{ 'icon-spin': loading }" aria-hidden="true" />
+      <h1 class="page-title">购买记录</h1>
+      <button v-if="auth.isLoggedIn" type="button" class="btn btn-secondary btn-sm" :disabled="loading" @click="load()">
+        <PhArrowsClockwise :size="15" :class="{ 'icon-spin': loading }" aria-hidden="true" />
         刷新记录
       </button>
     </header>
@@ -157,12 +193,25 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
           <p v-if="item.orderStatus === 'REJECTED'" class="order-rejection">{{ purchaseRejectionMessage(item.rejectionCode) }}</p>
           <div class="order-footer">
             <span class="order-amount tabular-nums">{{ formatFenToYuan(item.amountFen) }} <span>{{ item.credits }} 点</span></span>
-            <RouterLink
-              class="order-progress"
-              :to="{ name: 'purchase-progress', params: { requestId: item.requestId }, query: { from: 'orders', templateId } }"
-            >
-              查看购买进度 <PhArrowRight :size="15" aria-hidden="true" />
-            </RouterLink>
+            <div class="order-actions">
+              <button
+                v-if="canCancelOrder(item)"
+                type="button"
+                class="btn btn-secondary btn-sm order-cancel-btn"
+                :disabled="cancellingOrderNo === item.orderNo"
+                @click="cancelTarget = item"
+              >
+                {{ cancellingOrderNo === item.orderNo ? '取消中…' : '取消订单' }}
+              </button>
+              <RouterLink
+                class="order-progress"
+                :class="{ 'btn btn-primary btn-sm order-pay-btn': canCancelOrder(item) }"
+                :to="{ name: 'purchase-progress', params: { requestId: item.requestId }, query: { from: 'orders', templateId } }"
+              >
+                {{ canCancelOrder(item) ? '去付款' : '查看购买进度' }}
+                <PhArrowRight :size="14" aria-hidden="true" />
+              </RouterLink>
+            </div>
           </div>
         </li>
       </ul>
@@ -172,23 +221,38 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
         </button>
       </div>
     </template>
+
+    <ConfirmModal
+      :open="Boolean(cancelTarget)"
+      title="确认取消这笔待付款订单？"
+      :message="
+        cancelTarget?.orderType === 'SECKILL'
+          ? '取消后订单将关闭并释放本次限时活动占座名额。若你已在支付宝侧完成扣款，系统将自动核对不会重复扣费。'
+          : '取消后订单将关闭，如需算力可重新在算力中心下单。'
+      "
+      confirm-label="确认取消订单"
+      danger
+      :loading="Boolean(cancellingOrderNo)"
+      @confirm="confirmCancelOrder"
+      @cancel="cancelTarget = null"
+    />
   </main>
 </template>
 
 <style scoped>
 .history-page { max-width: 960px; }
-.back { margin-bottom: var(--space-3); padding-inline: 0.5rem; }
-.history-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 0.75rem; }
+.back { margin-bottom: var(--space-3); padding-inline: 0.5rem; color: var(--text-secondary); }
+.history-header { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .history-header button { flex: none; }
 .history-notice { margin-bottom: 1rem; flex-wrap: wrap; }
-.history-notice a, .order-progress { color: var(--brand-primary); font-weight: 600; }
-.history-notice a:hover, .order-progress:hover { text-decoration: underline; }
+.history-notice a, .order-progress:not(.order-pay-btn) { color: var(--text-primary); font-weight: 600; }
+.history-notice a:hover, .order-progress:not(.order-pay-btn):hover { text-decoration: underline; }
 .history-state { display: grid; justify-items: center; gap: 1rem; padding: 3rem 1rem; text-align: center; }
 .history-state h2 { font-size: 1.1rem; margin: 0; }
 .order-list { list-style: none; margin: 0; padding: 0 1.5rem; }
 .order { padding: 1.15rem 0; }
 .order + .order { border-top: 1px solid var(--border-subtle); }
-.order-heading, .order-footer { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.order-heading, .order-footer { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
 .order-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.25rem 0.75rem; }
 .order-title h2 { margin: 0; font-size: 1.05rem; }
 .order-title time, .order-facts dt, .order-amount span { color: var(--text-secondary); font-size: 0.8rem; }
@@ -199,7 +263,9 @@ function status(item: ApiPurchaseHistoryItem): { label: string; tone: string } {
 .order-rejection { color: var(--text-secondary); font-size: 0.875rem; }
 .order-amount { font-weight: 700; }
 .order-amount span { margin-inline-start: 0.4rem; font-weight: 500; }
-.order-progress { display: inline-flex; align-items: center; gap: 0.35rem; min-height: 2rem; font-size: 0.875rem; }
+.order-actions { display: inline-flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.order-progress { display: inline-flex; align-items: center; gap: 0.3rem; min-height: 2rem; font-size: 0.85rem; }
+.order-pay-btn { text-decoration: none; }
 .history-more { display: flex; justify-content: center; margin-top: 1.25rem; }
 @media (max-width: 560px) {
   .history-header { align-items: flex-start; flex-direction: column; }

@@ -165,14 +165,14 @@ onScopeDispose(() => { request?.abort(); personalRequest?.abort() })
 </template>
 
 <style scoped>
-.post-actions button[aria-pressed] { border: none; background: transparent; box-shadow: none; padding-inline: 8px; }
-.post-actions button[aria-pressed=true] { color: var(--brand-primary); }
-.post-actions button:first-child[aria-pressed=true] { color: #d62350; }
-.post-detail { display: grid; grid-template-columns: minmax(0,1.35fr) minmax(0,1fr); gap: clamp(18px,4vw,56px); margin-top: 16px; }
-.post-detail > :first-child { border-radius: var(--radius-md); }
+.post-actions button[aria-pressed] { border: 1px solid var(--border-default); background: var(--bg-surface); box-shadow: none; padding-inline: 12px; }
+.post-actions button[aria-pressed=true] { color: var(--text-primary); border-color: var(--brand-primary); }
+.post-actions button:first-child[aria-pressed=true] { color: #e11d48; border-color: rgba(225, 29, 72, 0.35); background: #fff1f2; }
+.post-detail { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: clamp(18px, 4vw, 52px); margin-top: 18px; }
+.post-detail > :first-child { border-radius: 16px; border: 1px solid rgba(24, 24, 27, 0.08); box-shadow: 0 18px 40px rgba(24, 24, 27, 0.1); }
 .post-caption { align-self: center; overflow-wrap: anywhere; }
 .post-caption p { color: var(--text-secondary); }
 .post-tags { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; margin: 16px 0; }
 .post-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
-@media (max-width: 720px) { .post-detail { grid-template-columns: minmax(0,1fr); } }
+@media (max-width: 720px) { .post-detail { grid-template-columns: minmax(0, 1fr); } }
 </style>

@@ -24,7 +24,7 @@ const uiStore = useUiStore()
   position: fixed;
   top: 76px;
   right: 20px;
-  z-index: 1200;
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -37,15 +37,25 @@ const uiStore = useUiStore()
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  padding: 11px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg-strong);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 500;
-  box-shadow: var(--shadow-modal);
-  animation: toast-in 180ms var(--ease-out);
+  font-weight: 550;
+  box-shadow: var(--shadow-modal), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  animation: toast-in 200ms var(--ease-out);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .toast-item {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: var(--bg-surface);
+  }
 }
 
 .toast-item.success {

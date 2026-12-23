@@ -70,6 +70,10 @@ export interface BatchDetail {
   frozenCredits: number
   consumedCredits: number
   releasedCredits: number
+  templateId?: string | null
+  templateTitle?: string | null
+  appTitle?: string | null
+  subjectSummary?: string | null
   items: { index: number; taskId: string; style: string; styleLabel?: string; status: string; costCredits: number; assetId?: string; reason?: string }[]
 }
 

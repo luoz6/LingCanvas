@@ -79,27 +79,86 @@ async function toggle(id: string) {
         <RouterLink :to="{ name: 'explore-post', params: { postId: post.postId }, query: likedOnly ? { from: 'likes' } : route.query }">
           <h2>{{ post.title }}</h2>
         </RouterLink>
-        <span>{{ post.alias }}</span>
+        <div class="caption-meta">
+          <span>{{ post.alias }}</span>
+          <span class="cat-tag">{{ post.category === 'PRODUCT' ? '商品' : '插画' }}</span>
+        </div>
       </div>
     </li>
   </ul>
 </template>
 
 <style scoped>
-.gallery-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 18px; list-style: none; padding: 0; }
-.gallery-card { position: relative; background: white; min-width: 0; overflow: hidden;
-  border: 1px solid var(--border-subtle); border-radius: 16px; }
-.preview { position: relative; }
-.preview::after { content: ""; pointer-events: none; position: absolute; inset: 0;
-  background: radial-gradient(ellipse 132px 84px at bottom right, #08091f9c, transparent); }
-.like { position: absolute; z-index: 1; right: 10px; bottom: 10px; }
+/* Proposal 1 Screen 08: Cosmos-inspired borderless pure-white editorial gallery */
+.gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 24px 18px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.gallery-card {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.preview {
+  position: relative;
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+  border: 1px solid rgba(24, 24, 27, 0.06);
+  transition: box-shadow var(--transition-fast), border-color var(--transition-fast);
+}
+.gallery-card:hover .preview {
+  border-color: var(--border-strong);
+  box-shadow: 0 12px 26px rgba(24, 24, 27, 0.09);
+}
+.like {
+  position: absolute;
+  z-index: 1;
+  right: 10px;
+  bottom: 10px;
+}
 .gallery-caption a::after { content: ""; position: absolute; inset: 0; }
 .gallery-card :deep(.thumbnail-error button) { position: relative; z-index: 1; }
-.gallery-card:focus-within { outline: 2px solid var(--brand-primary); }
-.gallery-caption { display: grid; gap: 3px; padding: 10px 14px; overflow-wrap: anywhere; }
-.gallery-caption h2 { font-size: 16px; margin: 0; }
-.gallery-caption a:hover { color: var(--brand-primary); }
-.gallery-caption span { font-size: 13px; color: var(--text-secondary); }
-@media (max-width: 940px) { .gallery-grid { grid-template-columns: repeat(3,minmax(0,1fr)); } }
-@media (max-width: 700px) { .gallery-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; } }
+.gallery-card:focus-within .preview { outline: 2px solid var(--brand-primary); outline-offset: 2px; }
+.gallery-caption {
+  display: grid;
+  gap: 3px;
+  padding: 0 2px;
+  overflow-wrap: anywhere;
+}
+.gallery-caption h2 {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--text-primary);
+  margin: 0;
+  line-height: 1.35;
+}
+.gallery-caption a:hover h2 {
+  text-decoration: underline;
+}
+.caption-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.cat-tag {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  flex-shrink: 0;
+}
+@media (max-width: 940px) { .gallery-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 700px) { .gallery-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; } }
 </style>

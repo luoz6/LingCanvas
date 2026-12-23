@@ -107,14 +107,78 @@ function apply(p: Preset, confirmed = false) {
 </template>
 
 <style scoped>
-.presets,.preset,.editor,button { display:flex; align-items:center; gap:5px; }
-.presets,.editor { flex-wrap:wrap; gap:8px; }
-.presets { margin-top:10px; }
-.editor { width:100%; padding:12px; background:var(--bg-muted); border-radius:12px; }
-.editor small { width:100%; color:var(--text-secondary); }
-.editor input { flex:1; min-width:0; border:1px solid var(--border-subtle); border-radius:8px; padding:8px; }
-.preset { max-width:100%; background:var(--brand-soft); padding:0 6px; border-radius:8px; }
-button { overflow-wrap:anywhere; color:var(--brand-primary); background:none; border:0; padding:3px; font-size:13px; min-height:32px; }
-button:disabled { color:var(--text-muted); cursor:default; }
-button:hover:not(:disabled) { color:var(--brand-hover); text-decoration:underline; }
+.presets,
+.preset,
+.editor,
+button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.presets,
+.editor {
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.presets {
+  margin-top: 8px;
+}
+
+.editor {
+  width: 100%;
+  padding: 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+}
+
+.editor small {
+  width: 100%;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.editor input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+
+.preset {
+  max-width: 100%;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  padding: 0 7px;
+  border-radius: 8px;
+}
+
+button {
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+  background: none;
+  border: 0;
+  padding: 3px 4px;
+  font-size: 12.5px;
+  font-weight: 550;
+  min-height: 30px;
+  transition: color var(--transition-fast);
+}
+
+button:disabled {
+  color: var(--text-muted);
+  opacity: 0.55;
+  cursor: default;
+}
+
+button:hover:not(:disabled) {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
 </style>

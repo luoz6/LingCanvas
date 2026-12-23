@@ -24,7 +24,7 @@ function retry(): void {
 </template>
 
 <style scoped>
-.community-thumbnail { background: var(--bg-surface-soft, #f3f4f8); overflow: hidden; }
+.community-thumbnail { background: var(--bg-subtle); overflow: hidden; }
 .community-thumbnail img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .thumbnail-error { height: 100%; display: grid; align-content: center; justify-items: center; gap: 8px;
   padding: 12px; text-align: center; color: var(--text-secondary); font-size: 13px; }

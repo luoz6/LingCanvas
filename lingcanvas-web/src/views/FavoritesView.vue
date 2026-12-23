@@ -120,7 +120,7 @@ async function handleConfirmRemove(): Promise<void> {
       <h2>还没有收藏的作品</h2>
       <p>打开朋友分享的作品，点收藏就能在这里找到它。</p>
       <div class="empty-actions">
-        <RouterLink to="/" class="btn btn-primary">
+        <RouterLink to="/plaza" class="btn btn-primary">
           前往应用广场
           <PhArrowRight :size="15" />
         </RouterLink>
@@ -186,10 +186,10 @@ async function handleConfirmRemove(): Promise<void> {
 </template>
 
 <style scoped>
-.local { margin: 30px 0 38px; }
-.local h2 span { font-size: 14px; padding: 3px 10px; margin-left: 6px; border-radius: 18px; background: var(--brand-soft); color: var(--brand-primary); }
-.local p { margin: 6px 0 16px; color: var(--text-secondary); font-size: 14px; }
-.local-empty { display: flex; align-items: center; gap: 10px; padding: 22px; border-radius: 16px; color: var(--brand-soft-text); background: var(--brand-soft); }
+.local { margin: 24px 0 36px; }
+.local h2 span { font-size: 13px; padding: 2px 9px; margin-left: 6px; border-radius: var(--radius-pill); background: var(--bg-subtle); color: var(--text-secondary); }
+.local p { margin: 6px 0 16px; color: var(--text-secondary); font-size: 13.5px; }
+.local-empty { display: flex; align-items: center; gap: 10px; padding: 20px; border-radius: 14px; color: var(--text-secondary); background: var(--bg-canvas); border: 1px solid var(--border-subtle); font-size: 13.5px; }
 .local-empty svg { flex-shrink: 0; }
 .fav-header {
   display: flex;

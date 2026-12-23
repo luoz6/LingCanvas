@@ -104,12 +104,12 @@ function remove(id: string) {
 .picker-header a:hover { color: var(--brand-primary); }
 .space-header, nav, nav a { display: flex; align-items: center; gap: 8px; }
 .space-header { justify-content: space-between; margin-bottom: 22px; }
-nav { padding: 5px; border-radius: 16px; width: fit-content; background: #eaeaf4; gap: 3px; margin-bottom: 26px; }
+nav { padding: 5px; border-radius: 14px; width: fit-content; background: var(--bg-subtle); border: 1px solid var(--border-subtle); gap: 3px; margin-bottom: 26px; }
 nav a { white-space: nowrap; color: var(--text-secondary); justify-content: center; padding: 0 22px; height: 42px;
-  font-weight: 600; border-radius: 12px; transition: color .2s, background .2s; }
+  font-weight: 600; border-radius: 10px; transition: color .2s, background .2s; }
 nav a:hover { color: var(--brand-primary); }
-nav a.chosen { color: var(--brand-primary); background: white; box-shadow: 0 2px 6px #28255015; }
-nav a:last-child.chosen svg { color: #e52f57; }
+nav a.chosen { color: var(--brand-primary); background: var(--bg-surface); box-shadow: var(--shadow-subtle); }
+nav a:last-child.chosen svg { color: var(--tone-danger-text); }
 .hint { font-size: 14px; color: var(--text-secondary); margin: 6px 0 16px; }
 .community { margin-top: 28px; }
 @media (prefers-reduced-motion: no-preference) { .space-panel { animation: modal-up .24s var(--ease-out); } }

@@ -87,13 +87,10 @@ onScopeDispose(() => request?.abort())
 <template>
   <main class="page-container explore">
     <header class="explore-header">
-      <div>
-        <h1 class="page-title">灵感社区</h1>
-        <p class="page-subtitle">发现喜欢的作品，收藏下一次创作的灵感。</p>
-      </div>
+      <h1 class="page-title">灵感社区</h1>
       <div class="actions">
-        <RouterLink class="btn btn-secondary" to="/create"><PhMagicWand :size="18" />开始创作</RouterLink>
-        <RouterLink class="btn btn-primary" to="/space?publish=1"><PhPlus :size="18" weight="bold" />发布作品</RouterLink>
+        <RouterLink class="btn btn-secondary btn-sm" to="/create"><PhMagicWand :size="16" />开始创作</RouterLink>
+        <RouterLink class="btn btn-primary btn-sm" to="/space?publish=1"><PhPlus :size="16" weight="bold" />发布作品</RouterLink>
       </div>
     </header>
     <div class="toolbar">
@@ -122,7 +119,13 @@ onScopeDispose(() => request?.abort())
         {{ rankNotice }} <button v-if="hot" type="button" class="btn btn-secondary btn-sm" @click="load()">重试热门榜</button>
       </p>
       <p v-else-if="hot && items.length && !loading && !error" class="rank-info">按累计点赞数排序，榜单每 30 秒更新一次。</p>
-      <p v-if="loading && !items.length" class="browse-status" role="status">正在加载作品…</p>
+      <div v-if="loading && !items.length" class="skeleton-grid" role="status" aria-label="正在加载作品">
+        <div v-for="n in 8" :key="n" class="skeleton-card">
+          <span class="skeleton skeleton-card-media" />
+          <span class="skeleton skeleton-card-line" />
+          <span class="skeleton skeleton-card-line short" />
+        </div>
+      </div>
       <div v-else-if="!error && !items.length && (!hot || route.query.category || route.query.tag)" class="empty" role="status">
         <template v-if="route.query.category || route.query.tag">
           没有符合筛选条件的作品。<RouterLink :to="hot ? '/explore?sort=hot' : '/explore'">清除筛选</RouterLink>
@@ -144,47 +147,84 @@ onScopeDispose(() => request?.abort())
         <h2>{{ hot ? '图库人气榜' : '灵感图库' }}</h2>
         <RouterLink v-if="hot" to="/explore?tab=inspiration">浏览全部图库</RouterLink>
       </div>
-      <p>{{ hot ? '按点赞数排序，同赞时新图优先。游客点赞仅在本机生效。' : '点开图片使用创作描述，或点书签收藏到本机。' }}</p>
       <InspirationGallery :key="hot ? 1 : 0" :ranked="hot" />
     </section>
   </main>
 </template>
 
 <style scoped>
+.explore { background: var(--bg-surface); }
 .explore-header, .toolbar, .reference-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
-.explore-header { margin-bottom: 24px; }
+.explore-header { margin-bottom: 20px; }
 .actions, .tabs, .filters { display: flex; align-items: center; gap: 10px; }
-.toolbar { border-bottom: 1px solid var(--border-subtle); margin-bottom: 18px; }
+.toolbar { border-bottom: 1px solid var(--border-subtle); margin-bottom: 22px; }
 .tabs { gap: 24px; }
-.tabs button, .tabs a { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary);
-  position: relative; border: 0; background: none; padding: 16px 2px; font-weight: 600; }
-.tabs button:hover, .tabs a:hover, .reference-heading a { color: var(--brand-primary); }
-.tabs [aria-current=page], .tabs [aria-pressed=true] { color: var(--brand-primary); }
-.tabs :is(button,a)::after { content: ""; position: absolute; bottom: 0; left: 0; right: 0; height: 3px;
-  background: currentColor; border-radius: 3px; transform: scaleX(0); transition: transform .24s var(--ease-out); }
+.tabs button, .tabs a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  position: relative;
+  border: 0;
+  background: none;
+  padding: 13px 2px;
+  font-size: 14px;
+  font-weight: 600;
+  transition: color var(--transition-fast);
+}
+.tabs button:hover, .tabs a:hover, .reference-heading a { color: var(--text-primary); }
+.tabs [aria-current=page], .tabs [aria-pressed=true] { color: var(--text-primary); }
+.tabs :is(button,a)::after {
+  content: "";
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--brand-primary);
+  border-radius: 2px;
+  transform: scaleX(0);
+  transition: transform 0.22s var(--ease-out);
+}
 .tabs :is([aria-current=page],[aria-pressed=true])::after { transform: scaleX(1); }
-.tabs button[aria-pressed=true]:nth-child(2) svg { color: #ef503d; }
-.rank-info, .reference-heading a { font-size: 14px; }
-.rank-info { color: var(--text-secondary); }
-.references { margin-top: 20px; }
-.references h2 { margin: 0; font-size: 21px; }
-.references p { color: var(--text-secondary); font-size: 14px; margin: 6px 0 16px; }
-.empty { padding: 14px 18px; border-radius: 12px; color: var(--text-secondary); background: var(--brand-soft); }
-.empty a { color: var(--brand-primary); }
+.tabs button[aria-pressed=true]:nth-child(2) svg { color: #e11d48; }
+.rank-info, .reference-heading a { font-size: 13.5px; }
+.rank-info { color: var(--text-muted); margin-bottom: 14px; }
+.references { margin-top: 28px; }
+.references h2 { margin: 0; font-size: 19px; font-weight: 700; color: var(--text-primary); }
+.references p { color: var(--text-muted); font-size: 13.5px; margin: 5px 0 18px; }
+.empty {
+  padding: 16px 20px;
+  border-radius: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  font-size: 14px;
+}
+.empty a { color: var(--text-primary); font-weight: 600; text-decoration: underline; }
 
-.filters label { display: flex; align-items: center; gap: 8px; color: var(--text-secondary); font-size: 14px; }
-.filters select { min-width: 0; min-height: 42px; padding: 7px; font: inherit; border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm); background: var(--bg-surface); color: var(--text-primary); }
-.gallery-actions { display: flex; justify-content: center; margin-top: 24px; }
+.filters label { display: flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 13px; font-weight: 550; }
+.filters select {
+  min-width: 0;
+  min-height: 36px;
+  padding: 0 12px;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+.gallery-actions { display: flex; justify-content: center; margin-top: 28px; }
 .browse-status { color: var(--text-secondary); padding: 24px 0; }
 @media (max-width: 700px) {
   .page-subtitle, .actions .btn-secondary { display: none; }
   .explore-header { margin-bottom: 10px; }
-  .toolbar { padding-bottom: 12px; gap: 12px; }
-  .tabs { gap: 20px; }
-  .tabs button, .tabs a { font-size: 14px; padding: 12px 0; gap: 4px; }
-  .filters { width: 100%; gap: 12px; }
-  .filters label { flex: 1; font-size: 13px; gap: 5px; }
-  .filters select { flex: 1; min-height: 36px; }
+  .toolbar { padding-bottom: 10px; gap: 10px; }
+  .tabs { gap: 18px; }
+  .tabs button, .tabs a { font-size: 14px; padding: 11px 0; gap: 4px; }
+  .filters { width: 100%; gap: 10px; }
+  .filters label { flex: 1; font-size: 12.5px; gap: 5px; }
+  .filters select { flex: 1; min-height: 34px; }
 }
 </style>

@@ -20,13 +20,13 @@ import { submitPurchase } from '@/api/purchases'
 import CampaignTicket from '@/components/CampaignTicket.vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useBatchDraftStore } from '@/stores/batchDraft'
 import { useCatalogStore } from '@/stores/catalog'
 import { useCreationStore } from '@/stores/creation'
 import { useCreditsStore, type PendingPurchaseSubmission } from '@/stores/credits'
-import { useBatchDraftStore } from '@/stores/batchDraft'
 import { useUiStore } from '@/stores/ui'
 import type { CampaignViewModel, CreditPackageViewModel } from '@/types/api'
-import { describeLedgerEntry, enrichPackage } from '@/utils/catalogMeta'
+import { describeLedgerEntry, enrichPackage, isCampaignEligibleForPackage } from '@/utils/catalogMeta'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 import {
   createIdempotencyKey,
@@ -44,6 +44,7 @@ const uiStore = useUiStore()
 const route = useRoute()
 const router = useRouter()
 const batchDraft = useBatchDraftStore()
+
 const returnTemplate = computed(() => batchDraft.ownedTemplateId(route.query.templateId, authStore.session?.userId))
 
 function openPurchaseProgress(requestId: string, templateId?: string): void {
@@ -61,27 +62,129 @@ const activeTab = computed<CreditsTab>(() => {
   if (route.query.tab === 'campaigns') return 'campaigns'
   return 'packages'
 })
-function chooseTab(tab: CreditsTab) {
-  // Keep the viewport filled when a shorter panel would clamp the scroll position.
-  pageMinHeight.value = page.value && window.scrollY > 0
-    ? `calc(100dvh - ${Math.floor(page.value.getBoundingClientRect().top)}px)`
-    : undefined
+
+function chooseTab(tab: CreditsTab): void {
+  pageMinHeight.value =
+    page.value && window.scrollY > 0
+      ? `calc(100dvh - ${Math.floor(page.value.getBoundingClientRect().top)}px)`
+      : undefined
   void router.replace({ path: '/credits', query: { templateId: returnTemplate.value, tab } })
 }
-const ticket = computed(() => catalogStore.featuredCampaign ??
-  (!catalogStore.campaignsError && catalogStore.visibleCampaigns.find(c => c.phase === 'UPCOMING')))
+
+const ticket = computed(
+  () =>
+    catalogStore.featuredCampaign ??
+    (!catalogStore.campaignsError && catalogStore.visibleCampaigns.find((c) => c.phase === 'UPCOMING'))
+)
+
 const offline = computed(() => !!catalogStore.packagesError && !catalogStore.packages.length)
-// Read-only local catalog for offline browsing. Never sent to the order API.
-const samplePackages = [[201, 990, 100], [202, 2990, 350], [203, 6990, 900]].map(
-  ([id, priceFen, credits], index) => enrichPackage({ packageId: String(id), priceFen, credits, version: 1 }, index))
+const samplePackages = [
+  [201, 990, 100],
+  [202, 2990, 350],
+  [203, 6990, 900]
+].map(([id, priceFen, credits], index) =>
+  enrichPackage({ packageId: String(id), priceFen, credits, version: 1 }, index)
+)
+
+const displayPackages = computed(() => (offline.value ? samplePackages : catalogStore.packages))
+
+// V2 Live Receipt Selection State
+const selectedPackageId = ref<string>('')
+const chosenPriceMode = ref<'sale' | 'normal'>('sale')
+const userTouchedPriceMode = ref(false)
+const chosenCampaignId = ref<string>('')
+
+watch(
+  displayPackages,
+  (list) => {
+    if (!list.length) return
+    if (!list.some((p) => p.packageId === selectedPackageId.value)) {
+      selectedPackageId.value = list[0].packageId
+    }
+  },
+  { immediate: true }
+)
+
+const selectedPackage = computed<CreditPackageViewModel | null>(
+  () => displayPackages.value.find((p) => p.packageId === selectedPackageId.value) ?? displayPackages.value[0] ?? null
+)
+
+// Constraint #3: Strict packageId + packageVersion + credits + ACTIVE + stock + cacheValid matching
+const selectedPkgCampaigns = computed<CampaignViewModel[]>(() => {
+  if (!selectedPackage.value || offline.value) return []
+  return catalogStore.eligibleCampaignsFor(selectedPackage.value.packageId)
+})
+
+// If >1 eligible campaigns match the same package, never silently default to the first; require explicit user selection.
+const activeSelectedCampaign = computed<CampaignViewModel | null>(() => {
+  const list = selectedPkgCampaigns.value
+  if (!list.length) return null
+  if (list.length === 1) return list[0]
+  return list.find((c) => c.campaignId === chosenCampaignId.value) ?? null
+})
+
+watch([selectedPackageId, selectedPkgCampaigns], () => {
+  const list = selectedPkgCampaigns.value
+  if (!list.length) {
+    chosenPriceMode.value = 'normal'
+    chosenCampaignId.value = ''
+  } else if (list.length === 1) {
+    chosenCampaignId.value = list[0].campaignId
+    if (!userTouchedPriceMode.value || chosenPriceMode.value !== 'normal') {
+      chosenPriceMode.value = 'sale'
+    }
+  } else {
+    if (!userTouchedPriceMode.value) chosenPriceMode.value = 'sale'
+    if (!list.some((c) => c.campaignId === chosenCampaignId.value)) {
+      chosenCampaignId.value = ''
+    }
+  }
+})
+
+const receiptUsesCampaign = computed(() => chosenPriceMode.value === 'sale' && activeSelectedCampaign.value !== null)
+const receiptNeedsCampaignChoice = computed(
+  () => chosenPriceMode.value === 'sale' && selectedPkgCampaigns.value.length > 1 && !activeSelectedCampaign.value
+)
+const receiptPayableFen = computed(() => {
+  if (!selectedPackage.value) return 0
+  return receiptUsesCampaign.value && activeSelectedCampaign.value
+    ? activeSelectedCampaign.value.priceFen
+    : selectedPackage.value.priceFen
+})
+const receiptDiscountFen = computed(() => {
+  if (!selectedPackage.value || !receiptUsesCampaign.value || !activeSelectedCampaign.value) return 0
+  return Math.max(0, selectedPackage.value.priceFen - activeSelectedCampaign.value.priceFen)
+})
+
+function selectPackageRow(pkg: CreditPackageViewModel): void {
+  selectedPackageId.value = pkg.packageId
+  userTouchedPriceMode.value = false
+  const eligible = catalogStore.eligibleCampaignsFor(pkg.packageId)
+  chosenPriceMode.value = eligible.length > 0 ? 'sale' : 'normal'
+  chosenCampaignId.value = eligible.length === 1 ? eligible[0].campaignId : ''
+}
+
+function submitFromReceipt(): void {
+  if (!selectedPackage.value || offline.value) return
+  if (receiptUsesCampaign.value && activeSelectedCampaign.value) {
+    openCampaignConfirm(activeSelectedCampaign.value)
+  } else if (!receiptNeedsCampaignChoice.value) {
+    openNormalConfirm(selectedPackage.value)
+  }
+}
+
 const ledgerFilter = computed(() => {
   const { task, order } = route.query
   if (typeof task === 'string' && /^\d+$/.test(task)) return { type: 'TASK', id: task }
   if (typeof order === 'string' && /^\d+$/.test(order)) return { type: 'ORDER', id: order }
   return null
 })
-const entries = computed(() => creditsStore.ledger.filter(item => !ledgerFilter.value ||
-  (ledgerFilter.value.type === item.bizType && ledgerFilter.value.id === item.bizId)))
+const entries = computed(() =>
+  creditsStore.ledger.filter(
+    (item) => !ledgerFilter.value || (ledgerFilter.value.type === item.bizType && ledgerFilter.value.id === item.bizId)
+  )
+)
+
 let ticker: number | null = null
 const refreshed = ref(false)
 let refreshFeedbackTimer: number | undefined
@@ -97,32 +200,33 @@ const confirmTarget = ref<{
   packageVersion: number
   campaignId?: string
   idempotencyKey: string
+  hasLowerCampaignAvailable?: boolean
+  lowerCampaignPriceFen?: number
 } | null>(null)
-const purchaseError = ref<{ code?: string; message: string; existingRequestId?: string } | null>(
-  null
-)
+const purchaseError = ref<{ code?: string; message: string; existingRequestId?: string } | null>(null)
 const submittingPurchase = ref(false)
 const checkingPendingKey = ref<string | null>(null)
 const retryingPendingKey = ref<string | null>(null)
 const expandedLedgerIds = ref<Record<string, boolean>>({})
 
-const showBalanceSkeleton = computed(
-  () => creditsStore.balanceLoading || creditsStore.balance === null
-)
+const showBalanceSkeleton = computed(() => creditsStore.balanceLoading || creditsStore.balance === null)
 
-function refreshOffers() {
+function refreshOffers(): void {
   if (!document.hidden && catalogStore.rawCampaigns.length <= 100 && !submittingPurchase.value && !confirmTarget.value) {
     void catalogStore.loadCampaigns()
   }
 }
-async function refreshCampaigns() {
+
+async function refreshCampaigns(): Promise<void> {
   if (catalogStore.campaignsLoading || catalogStore.campaignsLoadingMore) return
   window.clearTimeout(refreshFeedbackTimer)
   refreshed.value = false
   await catalogStore.loadCampaigns()
   if (disposed || catalogStore.campaignsError) return
   refreshed.value = true
-  refreshFeedbackTimer = window.setTimeout(() => { refreshed.value = false }, 1800)
+  refreshFeedbackTimer = window.setTimeout(() => {
+    refreshed.value = false
+  }, 1800)
 }
 
 onMounted(() => {
@@ -144,7 +248,7 @@ onBeforeUnmount(() => {
   if (ticker !== null) window.clearInterval(ticker)
 })
 
-watch(activeTab, tab => {
+watch(activeTab, (tab) => {
   if (tab === 'ledger' && authStore.isLoggedIn) void creditsStore.refreshLedger()
   if (tab === 'campaigns' && (catalogStore.campaignsError || !catalogStore.visibleCampaigns.length)) {
     void catalogStore.loadCampaigns()
@@ -169,12 +273,11 @@ watch(
   }
 )
 
-function resumePurchase(id: string, campaign: boolean) {
-  // The session watcher clears the previous account's dialog before resuming.
+function resumePurchase(id: string, campaign: boolean): void {
   void nextTick(() => {
     if (disposed || !authStore.isLoggedIn) return
     catalogStore.refreshClock()
-    const offer = catalogStore.visibleCampaigns.find(c => c.campaignId === id)
+    const offer = catalogStore.visibleCampaigns.find((c) => c.campaignId === id)
     const pkg = catalogStore.packagesById[id]
     if (campaign && offer?.phase === 'ACTIVE' && !catalogStore.campaignsError) openCampaignConfirm(offer)
     else if (!campaign && pkg && !catalogStore.packagesError) openNormalConfirm(pkg)
@@ -188,13 +291,13 @@ function openNormalConfirm(pkg: CreditPackageViewModel): void {
     uiStore.openLoginModal('登录后核对套餐和金额，确认后再下单。', () => resumePurchase(pkg.packageId, false))
     return
   }
-  // Reuse the persisted Idempotency-Key if an identical uncertain purchase is still pending (P1-3)
   const existing = creditsStore.findMatchingPendingPurchase({
     orderType: 'NORMAL',
     packageId: pkg.packageId,
     packageVersion: pkg.version,
     priceFen: pkg.priceFen
   })
+  const lowerOffer = catalogStore.eligibleCampaignsFor(pkg.packageId)[0]
   confirmTarget.value = {
     orderType: 'NORMAL',
     title: pkg.title,
@@ -202,12 +305,14 @@ function openNormalConfirm(pkg: CreditPackageViewModel): void {
     priceFen: pkg.priceFen,
     packageId: pkg.packageId,
     packageVersion: pkg.version,
-    idempotencyKey: existing?.idempotencyKey ?? createIdempotencyKey('PUR')
+    idempotencyKey: existing?.idempotencyKey ?? createIdempotencyKey('PUR'),
+    hasLowerCampaignAvailable: Boolean(lowerOffer),
+    lowerCampaignPriceFen: lowerOffer?.priceFen
   }
 }
 
 function openCampaignConfirm(camp: CampaignViewModel): void {
-  if (camp.phase !== 'ACTIVE' || camp.admissionAvailable === false) return
+  if (camp.phase !== 'ACTIVE' || camp.admissionAvailable === false || camp.available <= 0) return
   purchaseError.value = null
   if (!authStore.isLoggedIn && !showcase) {
     uiStore.openLoginModal('登录后核对活动价，确认后再下单。', () => resumePurchase(camp.campaignId, true))
@@ -232,14 +337,9 @@ function openCampaignConfirm(camp: CampaignViewModel): void {
   }
 }
 
-async function submitPurchaseRequest(
-  target: PendingPurchaseSubmission,
-  fromModal: boolean
-): Promise<void> {
-  // Login replaces the session object, even when the same account logs back in.
+async function submitPurchaseRequest(target: PendingPurchaseSubmission, fromModal: boolean): Promise<void> {
   const session = authStore.session
   if (!session) return
-  // Guard against duplicate submission while this exact request is already in flight across route hops (P1)
   const existing = creditsStore.pendingPurchases[target.idempotencyKey]
   if (existing?.state === 'CONFLICT') {
     openPurchaseProgress(target.idempotencyKey, target.templateId)
@@ -262,7 +362,6 @@ async function submitPurchaseRequest(
     return
   }
 
-  // Persist IN_FLIGHT snapshot BEFORE awaiting network call (P1: mid-flight route switch protection)
   creditsStore.upsertPendingPurchase({ ...target, verifyBeforeRetry: existing?.verifyBeforeRetry, state: 'IN_FLIGHT' })
 
   if (existing?.verifyBeforeRetry) {
@@ -321,18 +420,19 @@ async function submitPurchaseRequest(
     if (authStore.session !== session) return
     if (err instanceof ApiError && err.status === 429) {
       creditsStore.upsertPendingPurchase({
-        ...target, state: 'UNCERTAIN', retryAt: retryDeadline(err.retryAfter), verifyBeforeRetry: existing?.verifyBeforeRetry ?? false
+        ...target,
+        state: 'UNCERTAIN',
+        retryAt: retryDeadline(err.retryAfter),
+        verifyBeforeRetry: existing?.verifyBeforeRetry ?? false
       })
       const message = '当前请求较多，已保留原请求号。可先查单，稍后按原请求号重试。'
       if (fromModal) purchaseError.value = { code: err.code, message }
       else uiStore.pushToast(message, 'warning')
       return
     }
-    const uncertain =
-      !(err instanceof ApiError) || err.isNetworkError || err.status >= 500
+    const uncertain = !(err instanceof ApiError) || err.isNetworkError || err.status >= 500
 
     if (uncertain) {
-      // Transition to UNCERTAIN in keyed collection so multiple pending purchases never overwrite each other (P1)
       if (err instanceof ApiError && err.code === 'CAMPAIGN_ADMISSION_UNAVAILABLE' && target.campaignId) {
         catalogStore.pauseCampaign(target.campaignId)
         void catalogStore.loadCampaigns()
@@ -366,9 +466,7 @@ async function submitPurchaseRequest(
       if (fromModal && confirmTarget.value?.idempotencyKey !== target.idempotencyKey) return
       if (fromModal && confirmTarget.value) {
         if (target.orderType === 'SECKILL' && target.campaignId) {
-          const latestCamp = catalogStore.visibleCampaigns.find(
-            (c) => c.campaignId === target.campaignId
-          )
+          const latestCamp = catalogStore.visibleCampaigns.find((c) => c.campaignId === target.campaignId)
           if (latestCamp) {
             confirmTarget.value = {
               ...confirmTarget.value,
@@ -419,10 +517,7 @@ async function submitPurchaseRequest(
       return
     }
 
-    if (
-      err.status === 409 &&
-      (err.code === 'CAMPAIGN_SOLD_OUT' || err.code === 'CAMPAIGN_NOT_OPEN')
-    ) {
+    if (err.status === 409 && (err.code === 'CAMPAIGN_SOLD_OUT' || err.code === 'CAMPAIGN_NOT_OPEN')) {
       void catalogStore.loadCampaigns()
     }
 
@@ -436,14 +531,27 @@ async function submitPurchaseRequest(
 }
 
 async function handleConfirmPurchase(): Promise<void> {
-  if (showcase) { confirmTarget.value = null; return }
+  if (showcase) {
+    confirmTarget.value = null
+    return
+  }
   if (!confirmTarget.value || submittingPurchase.value) return
   const selected = confirmTarget.value
   if (selected.orderType === 'SECKILL' && !creditsStore.pendingPurchases[selected.idempotencyKey]) {
     catalogStore.refreshClock()
-    const live = catalogStore.visibleCampaigns.find(c => c.campaignId === selected.campaignId)
-    if (!live || live.phase !== 'ACTIVE' || live.priceFen !== selected.priceFen ||
-        live.packageVersion !== selected.packageVersion || live.credits !== selected.credits || catalogStore.campaignsError) {
+    const live = catalogStore.visibleCampaigns.find((c) => c.campaignId === selected.campaignId)
+    const livePkg = catalogStore.packagesById[selected.packageId]
+    const strictInvalid =
+      !live ||
+      live.phase !== 'ACTIVE' ||
+      live.admissionAvailable === false ||
+      live.available <= 0 ||
+      live.priceFen !== selected.priceFen ||
+      live.packageVersion !== selected.packageVersion ||
+      live.credits !== selected.credits ||
+      catalogStore.campaignsError ||
+      (livePkg && !isCampaignEligibleForPackage(live, livePkg, !catalogStore.campaignsError))
+    if (strictInvalid) {
       confirmTarget.value = null
       uiStore.pushToast('活动已结束、售罄或报价有变，请重新选择。', 'warning')
       void catalogStore.loadCampaigns()
@@ -528,77 +636,33 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
   const diff = new Date(camp.startAt).getTime() - catalogStore.clockMs + 999
   return formatCountdown(diff)
 }
-
 </script>
 
 <template>
   <main ref="page" class="page-container credits-page" :style="{ minHeight: pageMinHeight }">
-    <RouterLink v-if="returnTemplate"
-      class="btn btn-ghost" :to="{ path: '/create', query: { templateId: returnTemplate } }">返回模板草稿</RouterLink>
+    <RouterLink
+      v-if="returnTemplate"
+      class="btn btn-ghost btn-sm return-draft-link"
+      :to="{ path: '/create', query: { templateId: returnTemplate } }"
+    >
+      ← 返回模板草稿
+    </RouterLink>
+
     <div class="page-header credits-header">
-      <div>
-        <h1 class="page-title">算力中心</h1>
-        <p class="page-subtitle">
-          按需购买算力，按张结算。模拟支付，不会真实扣款。
-        </p>
-      </div>
+      <h1 class="page-title">算力中心</h1>
       <div class="header-actions">
-        <RouterLink :to="{ name: 'purchase-history', query: { templateId: returnTemplate } }" class="btn btn-secondary">
-          <PhReceipt :size="16" /> 购买记录
+        <RouterLink :to="{ name: 'purchase-history', query: { templateId: returnTemplate } }" class="btn btn-secondary btn-sm">
+          <PhReceipt :size="15" />
+          <span>购买记录</span>
         </RouterLink>
-        <RouterLink v-if="creationStore.promptDraft.trim()" to="/create" class="btn btn-secondary">
-          返回创作草稿
-          <PhArrowRight :size="15" />
+        <RouterLink v-if="creationStore.promptDraft.trim()" to="/create" class="btn btn-secondary btn-sm">
+          <span>返回创作草稿</span>
+          <PhArrowRight :size="14" />
         </RouterLink>
       </div>
     </div>
 
-    <CampaignTicket v-if="ticket" :offer="ticket" :overview="activeTab === 'campaigns'" @buy="openCampaignConfirm" />
-    <section v-if="authStore.isLoggedIn" class="balance-panel panel" aria-label="算力余额概览">
-      <div v-if="creditsStore.balanceError" class="notice-banner warning">
-        {{ creditsStore.balanceError }}
-        <button class="btn btn-secondary" @click="creditsStore.refreshBalance()">重试</button>
-      </div>
-      <div v-else class="metrics-grid">
-        <div class="metric-cell">
-          <div class="metric-label">可用算力</div>
-          <div v-if="showBalanceSkeleton" class="skeleton metric-skeleton" />
-          <div v-else class="metric-value primary tabular-nums">
-            {{ creditsStore.balance!.available }} <span class="metric-unit">点</span>
-          </div>
-
-        </div>
-
-        <div class="metric-cell">
-          <div class="metric-label">冻结算力</div>
-          <div v-if="showBalanceSkeleton" class="skeleton metric-skeleton" />
-          <div v-else class="metric-value tabular-nums">
-            {{ creditsStore.balance!.frozen }} <span class="metric-unit">点</span>
-          </div>
-          <div class="metric-hint">进行中任务暂冻，失败或取消自动返还</div>
-        </div>
-
-        <div class="metric-cell">
-          <div class="metric-label">累计消费</div>
-          <div v-if="showBalanceSkeleton" class="skeleton metric-skeleton" />
-          <div v-else class="metric-value tabular-nums">
-            {{ creditsStore.balance!.consumed }} <span class="metric-unit">点</span>
-          </div>
-          <div class="metric-hint">成功交付作品后从冻结中扣除</div>
-        </div>
-
-        <div class="metric-cell">
-          <div class="metric-label">累计到账</div>
-          <div v-if="showBalanceSkeleton" class="skeleton metric-skeleton" />
-          <div v-else class="metric-value tabular-nums">
-            {{ creditsStore.balance!.granted }} <span class="metric-unit">点</span>
-          </div>
-          <div class="metric-hint">套餐及活动已履约发放总额</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Pinia-persisted in-flight & uncertain purchase submissions (multi-request safe, P1) -->
+    <!-- Pending Purchase Recovery Banner -->
     <section
       v-if="authStore.isLoggedIn && creditsStore.pendingPurchaseList.length > 0"
       id="pending-purchases"
@@ -620,23 +684,21 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
               {{
                 pending.state === 'IN_FLIGHT'
                   ? '购买请求正在处理中，请勿重复下单'
-                  : pending.state === 'CONFLICT' ? '原请求号已有购买记录' : '已保留原购买请求号'
+                  : pending.state === 'CONFLICT'
+                    ? '原请求号已有购买记录'
+                    : '已保留原购买请求号'
               }}
             </strong>
           </div>
           <p class="pending-purchase-desc tabular-nums">
-            {{ pending.packageTitle }}（{{ formatFenToYuan(pending.priceFen) }} ·
-            {{ pending.credits }} 点） · 请求号
+            {{ pending.packageTitle }}（{{ formatFenToYuan(pending.priceFen) }} · {{ pending.credits }} 点）· 请求号
             <span class="mono">{{ pending.idempotencyKey }}</span>
           </p>
           <div v-if="pending.state !== 'IN_FLIGHT'" class="pending-purchase-actions">
             <button
               type="button"
               class="btn btn-secondary btn-sm"
-              :disabled="
-                checkingPendingKey === pending.idempotencyKey ||
-                retryingPendingKey === pending.idempotencyKey
-              "
+              :disabled="checkingPendingKey === pending.idempotencyKey || retryingPendingKey === pending.idempotencyKey"
               @click="handleCheckPendingPurchase(pending)"
             >
               {{ checkingPendingKey === pending.idempotencyKey ? '查询中…' : '查询原请求进度' }}
@@ -645,19 +707,12 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
               v-if="pending.state === 'UNCERTAIN'"
               type="button"
               class="btn btn-primary btn-sm"
-              :disabled="
-                retryingPendingKey === pending.idempotencyKey ||
-                checkingPendingKey === pending.idempotencyKey
-              "
+              :disabled="retryingPendingKey === pending.idempotencyKey || checkingPendingKey === pending.idempotencyKey"
               @click="handleRetryPendingPurchase(pending)"
             >
               {{ retryingPendingKey === pending.idempotencyKey ? '重试中…' : '按原请求号安全重试' }}
             </button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm"
-              @click="handleDismissPendingPurchase(pending)"
-            >
+            <button type="button" class="btn btn-ghost btn-sm" @click="handleDismissPendingPurchase(pending)">
               清除提示
             </button>
           </div>
@@ -665,285 +720,448 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
       </div>
     </section>
 
-    <!-- Tabs -->
-    <div class="credits-nav">
-      <div class="tabs-bar" role="tablist" aria-label="算力中心" :data-active="activeTab">
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activeTab === 'packages'"
-          class="tab-btn"
-          :class="{ active: activeTab === 'packages' }"
-          @click="chooseTab('packages')"
-        >
-          <PhCoins :size="16" />
-          <span>购买算力</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activeTab === 'campaigns'"
-          class="tab-btn"
-          :class="{ active: activeTab === 'campaigns' }"
-          @click="chooseTab('campaigns')"
-        >
-          <PhLightning :size="16" />
-          <span>限时活动</span>
-          <span v-if="catalogStore.activeCampaignCount > 0" class="tab-count tabular-nums">
-            {{ catalogStore.activeCampaignCount }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activeTab === 'ledger'"
-          class="tab-btn"
-          :class="{ active: activeTab === 'ledger' }"
-          @click="chooseTab('ledger')"
-        >
-          <PhReceipt :size="16" />
-          <span>算力流水</span>
-        </button>
-      </div>
-      <button
-        v-if="activeTab === 'campaigns'"
-        type="button"
-        class="refresh-campaigns"
-        :class="{ refreshed: refreshed && !catalogStore.campaignsLoading }"
-        :disabled="catalogStore.campaignsLoading || catalogStore.campaignsLoadingMore"
-        :aria-busy="catalogStore.campaignsLoading"
-        aria-label="刷新活动"
-        title="刷新活动"
-        @click="refreshCampaigns"
-      >
-        <PhCheck v-if="refreshed && !catalogStore.campaignsLoading" :size="17" weight="bold" />
-        <PhArrowsClockwise v-else :size="17" :class="{ 'icon-spin': catalogStore.campaignsLoading }" />
-        <span role="status">{{ catalogStore.campaignsLoading ? '刷新中' : refreshed ? '已刷新' : '刷新活动' }}</span>
-      </button>
-    </div>
-
-    <!-- Tab 1: Ordinary Packages -->
-    <section v-if="activeTab === 'packages'" aria-label="普通算力套餐">
-      <div v-if="catalogStore.packagesError" class="notice-banner warning offer-error" role="status">
-        <span>{{ offline ? '离线预览 · 下方为示例套餐，连接服务后可查看实际价格并购买。' : '暂时无法更新价格，请刷新后购买。' }}</span>
-        <button type="button" class="btn btn-secondary btn-sm" @click="catalogStore.loadAllPublicCatalog()">重新连接</button>
-      </div>
-      <p v-if="catalogStore.packagesLoading && !catalogStore.packages.length" role="status">正在获取套餐价格…</p>
-      <p v-else-if="!offline && !catalogStore.packages.length" role="status">当前没有在售套餐。</p>
-      <div v-else class="packages-grid">
-        <article
-          v-for="(pkg, index) in offline ? samplePackages : catalogStore.packages"
-          :key="pkg.packageId"
-          class="package-card panel"
-          :class="{ recommended: pkg.recommended }"
-        >
-          <div class="pkg-title-row">
-            <h2 class="pkg-title">{{ pkg.title }}</h2>
-            <span v-if="pkg.recommended" class="status-badge info">入门推荐</span>
-          </div>
-          <div class="pkg-numbers">
-            <strong class="pkg-credits tabular-nums">{{ pkg.credits }} <span>点算力</span></strong>
-            <svg viewBox="0 0 90 62" width="85" height="58" aria-hidden="true" class="tokens">
-              <g v-for="n in Math.min(index + 2, 5)" :key="n" :transform="'translate(0 '+ (42 - n * 6) +')'">
-                <path d="M16 4V10a27 10 0 0 0 54 0V4" fill="currentColor" stroke="#fff" stroke-opacity=".65" stroke-width="1.3"/>
-                <ellipse cx="43" cy="4" rx="27" ry="10" fill="currentColor"/>
-                <ellipse cx="43" cy="3" rx="27" ry="10" fill="#fff" opacity=".65"/>
-                <ellipse cx="43" cy="3" rx="20" ry="7" stroke="currentColor" fill="none" opacity=".65"/>
-                <path d="M36 4 47 -3 44 2 52 2 39 9 42 4Z" fill="currentColor"/>
-              </g>
-              <path d="M11 10l2 6 6 2-6 2-2 6-2-6-6-2 6-2Zm64 11 3 8 8 3-8 3-3 8-3-8-8-3 8-3Z" fill="#ffb339"/>
-            </svg>
-          </div>
-          <p class="pkg-sub">{{ pkg.subtitle }}</p>
-          <div class="pkg-price tabular-nums">{{ formatFenToYuan(pkg.priceFen) }}
-            <span>约 ¥{{ (pkg.priceFen / pkg.credits / 10).toFixed(2) }} / 10 点</span>
-          </div>
-          <button type="button" class="btn btn-lg btn-block btn-primary" :disabled="!!catalogStore.packagesError || catalogStore.packagesLoading"
-            @click="openNormalConfirm(pkg)">
-            {{ offline ? '仅供预览' : '立即购买' }} · {{ formatFenToYuan(pkg.priceFen) }}
-          </button>
-        </article>
-      </div>
-    </section>
-
-    <!-- Flash campaigns -->
-    <section
-      v-else-if="activeTab === 'campaigns'"
-      class="campaigns-list"
-      aria-label="限时抢购活动"
-    >
-      <div v-if="catalogStore.campaignsError" class="notice-banner warning offer-error" role="status">
-        {{ catalogStore.campaignsError }}
-      </div>
-      <div v-if="!catalogStore.visibleCampaigns.length" class="panel no-offers">
-        <PhLightning :size="36" weight="duotone" />
-        <h2>{{ catalogStore.campaignsLoading ? '正在查询活动…' : catalogStore.campaignsError ? '暂时无法查询活动' : '本场活动已结束或暂无活动' }}</h2>
-        <button class="btn btn-primary" @click="chooseTab('packages')">查看算力套餐</button>
-      </div>
-      <div class="campaigns-grid">
-        <article
-          v-for="camp in catalogStore.visibleCampaigns"
-          :key="camp.campaignId"
-          class="campaign-card panel"
-          :class="{ soldout: camp.phase === 'SOLD_OUT', live: camp.phase === 'ACTIVE' }"
-        >
-          <div class="camp-head">
-            <h2 class="camp-title">{{ catalogStore.packagesById[camp.packageId]?.title || '限时算力包' }} · {{ camp.credits }} 点</h2>
-            <span v-if="camp.phase === 'ACTIVE'" class="status-badge success">进行中</span>
-            <span v-else-if="camp.phase === 'UPCOMING'" class="status-badge info">即将开始</span>
-            <span v-else-if="camp.phase === 'PAUSED'" class="status-badge warning">暂停受理</span>
-            <span v-else class="status-badge neutral">已售罄</span>
+    <!-- Proposal 1 Screen 09: Clean Mercury / Tremor Light Fintech Split -->
+    <div class="finance-grid">
+      <div class="finance-main">
+        <!-- Always-mounted White Balance & Tremor Segmented Meter Card (.balance-panel kept for test contract) -->
+        <section class="balance-panel panel" aria-label="算力余额概览">
+          <div class="account-top">
+            <span class="account-label">当前可用算力</span>
+            <button type="button" class="ledger-jump" @click="chooseTab('ledger')">查看流水 ↗</button>
           </div>
 
-          <div class="camp-pricing tabular-nums">
-            <span class="camp-price">{{ formatFenToYuan(camp.priceFen) }}</span>
-            <span v-if="camp.originalPriceFen !== null" class="camp-origin">
-              {{ formatFenToYuan(camp.originalPriceFen) }}
-            </span>
-            <span v-if="camp.originalPriceFen" class="save">省 {{ formatFenToYuan(camp.originalPriceFen - camp.priceFen) }}</span>
+          <div v-if="!authStore.isLoggedIn" class="account-guest">
+            <p>登录后查看当前可用、冻结与累计到账算力明细</p>
+            <button type="button" class="btn btn-primary btn-sm" @click="uiStore.openLoginModal('登录后查看你的算力余额。')">
+              立即登录
+            </button>
           </div>
-
-          <div class="camp-meta">
-            <div v-if="camp.phase === 'ACTIVE' && (!ticket || ticket.campaignId !== camp.campaignId)" class="camp-meta-row">
-              <span>距结束</span><strong class="tabular-nums">{{ formatCountdown(Date.parse(camp.endAt) - catalogStore.clockMs + 999) }}</strong>
+          <div v-else-if="creditsStore.balanceError" class="account-error">
+            <span>{{ creditsStore.balanceError }}</span>
+            <button type="button" class="btn btn-secondary btn-sm" @click="creditsStore.refreshBalance()">重试</button>
+          </div>
+          <template v-else>
+            <div class="account-main tabular-nums">
+              <div v-if="showBalanceSkeleton" class="skeleton account-skeleton" />
+              <template v-else>
+                <div class="avail-line">
+                  <b class="avail-num">{{ creditsStore.balance!.available }}</b>
+                  <span class="avail-unit">点</span>
+                </div>
+                <span class="frozen-pill">{{ creditsStore.balance!.frozen }} 点冻结中（进行中任务）</span>
+              </template>
             </div>
-            <div class="camp-meta-row">
-              <span>活动时间</span>
-              <span class="tabular-nums">
-                {{ formatLocalDateTime(camp.startAt) }} 至 {{ formatLocalDateTime(camp.endAt) }}
-              </span>
+            <div v-if="!showBalanceSkeleton" class="balance-meter" aria-hidden="true">
+              <span
+                class="meter-avail"
+                :style="{
+                  flex: Math.max(1, creditsStore.balance!.available)
+                }"
+              />
+              <span
+                v-if="creditsStore.balance!.frozen > 0"
+                class="meter-frozen"
+                :style="{ flex: creditsStore.balance!.frozen }"
+              />
+              <span
+                v-if="creditsStore.balance!.consumed > 0"
+                class="meter-consumed"
+                :style="{ flex: Math.min(creditsStore.balance!.consumed, Math.max(10, creditsStore.balance!.available * 0.4)) }"
+              />
             </div>
-            <div class="camp-meta-row">
-              <span>剩余库存</span>
-              <span class="tabular-nums">{{ camp.available }} 份</span>
+            <div v-if="!showBalanceSkeleton" class="account-sub tabular-nums">
+              <span><i class="dot dot-dark" aria-hidden="true" />当前可用 {{ creditsStore.balance!.available }} 点</span>
+              <span><i class="dot dot-slate" aria-hidden="true" />当前冻结 {{ creditsStore.balance!.frozen }} 点</span>
+              <span><i class="dot dot-emerald" aria-hidden="true" />累计到账 {{ creditsStore.balance!.granted }} 点 · 消费 {{ creditsStore.balance!.consumed }} 点</span>
             </div>
-          </div>
+          </template>
+        </section>
 
-          <div class="camp-action">
+        <CampaignTicket v-if="ticket" :offer="ticket" :overview="activeTab === 'campaigns'" @buy="openCampaignConfirm" />
+
+        <!-- Persistent Tabs Bar -->
+        <div class="credits-nav">
+          <div class="tabs-bar" role="tablist" aria-label="算力中心" :data-active="activeTab">
             <button
-              v-if="camp.phase === 'ACTIVE'"
+              type="button"
+              role="tab"
+              :aria-selected="activeTab === 'packages'"
+              class="tab-btn"
+              :class="{ active: activeTab === 'packages' }"
+              @click="chooseTab('packages')"
+            >
+              <PhCoins :size="16" />
+              <span>购买算力</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeTab === 'campaigns'"
+              class="tab-btn"
+              :class="{ active: activeTab === 'campaigns' }"
+              @click="chooseTab('campaigns')"
+            >
+              <PhLightning :size="16" />
+              <span>限时活动</span>
+              <span v-if="catalogStore.activeCampaignCount > 0" class="tab-count tabular-nums">
+                {{ catalogStore.activeCampaignCount }}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeTab === 'ledger'"
+              class="tab-btn"
+              :class="{ active: activeTab === 'ledger' }"
+              @click="chooseTab('ledger')"
+            >
+              <PhReceipt :size="16" />
+              <span>算力流水</span>
+            </button>
+          </div>
+
+          <button
+            v-if="activeTab === 'campaigns'"
+            type="button"
+            class="refresh-campaigns"
+            :class="{ refreshed: refreshed && !catalogStore.campaignsLoading }"
+            :disabled="catalogStore.campaignsLoading || catalogStore.campaignsLoadingMore"
+            :aria-busy="catalogStore.campaignsLoading"
+            aria-label="刷新活动"
+            title="刷新活动"
+            @click="refreshCampaigns"
+          >
+            <PhCheck v-if="refreshed && !catalogStore.campaignsLoading" :size="16" weight="bold" />
+            <PhArrowsClockwise v-else :size="16" :class="{ 'icon-spin': catalogStore.campaignsLoading }" />
+            <span role="status">{{ catalogStore.campaignsLoading ? '刷新中' : refreshed ? '已刷新' : '刷新活动' }}</span>
+          </button>
+        </div>
+
+        <!-- Tab 1: Ordinary Packages -->
+        <section v-if="activeTab === 'packages'" aria-label="普通算力套餐">
+          <div v-if="catalogStore.packagesError" class="notice-banner warning offer-error" role="status">
+            <span>{{ offline ? '离线预览 · 下方为示例套餐，连接服务后可查看实际价格并购买。' : '暂时无法更新价格，请刷新后购买。' }}</span>
+            <button type="button" class="btn btn-secondary btn-sm" @click="catalogStore.loadAllPublicCatalog()">重新连接</button>
+          </div>
+
+          <div
+            v-if="catalogStore.packagesLoading && !catalogStore.packages.length"
+            class="packages-grid"
+            role="status"
+            aria-label="正在获取套餐价格"
+          >
+            <div v-for="n in 3" :key="n" class="skeleton-card pkg-skeleton">
+              <span class="skeleton sk-title" />
+              <span class="skeleton sk-price" />
+            </div>
+          </div>
+
+          <p v-else-if="!offline && !catalogStore.packages.length" role="status">当前没有在售套餐。</p>
+
+          <div v-else class="packages-grid">
+            <article
+              v-for="pkg in displayPackages"
+              :key="pkg.packageId"
+              class="package-card panel"
+              :class="{ selected: selectedPackage?.packageId === pkg.packageId, recommended: pkg.recommended }"
+              @click="selectPackageRow(pkg)"
+            >
+              <div class="pkg-left">
+                <div class="pkg-radio" :class="{ checked: selectedPackage?.packageId === pkg.packageId }" aria-hidden="true" />
+                <div class="pkg-info">
+                  <div class="pkg-title-row">
+                    <strong class="pkg-credits tabular-nums">{{ pkg.credits }} 点</strong>
+                    <h2 class="pkg-title">{{ pkg.title }}</h2>
+                    <span
+                      v-if="!offline && catalogStore.eligibleCampaignsFor(pkg.packageId).length > 0"
+                      class="status-badge success"
+                    >
+                      限时特惠 {{ formatFenToYuan(catalogStore.eligibleCampaignsFor(pkg.packageId)[0].priceFen) }}
+                    </span>
+                    <span v-else-if="pkg.recommended" class="status-badge info">最受欢迎</span>
+                  </div>
+                  <p class="pkg-sub">{{ pkg.subtitle }}</p>
+                </div>
+              </div>
+
+              <div class="pkg-right">
+                <div class="pkg-price tabular-nums">
+                  <b>{{ formatFenToYuan(pkg.priceFen) }}</b>
+                  <small>约 ¥{{ (pkg.priceFen / pkg.credits / 10).toFixed(2) }}/张</small>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm pkg-buy-btn"
+                  :disabled="!!catalogStore.packagesError || catalogStore.packagesLoading"
+                  @click.stop="selectPackageRow(pkg); openNormalConfirm(pkg)"
+                >
+                  {{ offline ? '预览' : '原价买' }}
+                </button>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- Tab 2: Flash Campaigns -->
+        <section v-else-if="activeTab === 'campaigns'" class="campaigns-list" aria-label="限时抢购活动">
+          <div v-if="catalogStore.campaignsError" class="notice-banner warning offer-error" role="status">
+            {{ catalogStore.campaignsError }}
+          </div>
+          <div v-if="!catalogStore.visibleCampaigns.length" class="panel no-offers">
+            <PhLightning :size="36" weight="duotone" />
+            <h2>{{ catalogStore.campaignsLoading ? '正在查询活动…' : catalogStore.campaignsError ? '暂时无法查询活动' : '本场活动已结束或暂无活动' }}</h2>
+            <button type="button" class="btn btn-primary" @click="chooseTab('packages')">查看算力套餐</button>
+          </div>
+          <div class="campaigns-grid">
+            <article
+              v-for="camp in catalogStore.visibleCampaigns"
+              :key="camp.campaignId"
+              class="campaign-card panel"
+              :class="{ soldout: camp.phase === 'SOLD_OUT', live: camp.phase === 'ACTIVE' }"
+            >
+              <div class="camp-left">
+                <div class="camp-head">
+                  <h2 class="camp-title">{{ catalogStore.packagesById[camp.packageId]?.title || '限时算力包' }} · {{ camp.credits }} 点</h2>
+                  <span v-if="camp.phase === 'ACTIVE'" class="status-badge success">进行中</span>
+                  <span v-else-if="camp.phase === 'UPCOMING'" class="status-badge info">即将开始</span>
+                  <span v-else-if="camp.phase === 'PAUSED'" class="status-badge warning">暂停受理</span>
+                  <span v-else class="status-badge neutral">已售罄</span>
+                  <span v-if="camp.originalPriceFen" class="save tabular-nums">省 {{ formatFenToYuan(camp.originalPriceFen - camp.priceFen) }}</span>
+                </div>
+
+                <div class="camp-meta tabular-nums">
+                  <span>{{ formatLocalDateTime(camp.startAt) }} 至 {{ formatLocalDateTime(camp.endAt) }}</span>
+                  <span class="camp-dot" aria-hidden="true">·</span>
+                  <span>剩余 {{ camp.available }} 份</span>
+                  <template v-if="camp.phase === 'ACTIVE' && (!ticket || ticket.campaignId !== camp.campaignId)">
+                    <span class="camp-dot" aria-hidden="true">·</span>
+                    <strong>距结束 {{ formatCountdown(Date.parse(camp.endAt) - catalogStore.clockMs + 999) }}</strong>
+                  </template>
+                </div>
+              </div>
+
+              <div class="camp-right">
+                <div class="camp-pricing tabular-nums">
+                  <span class="camp-price">{{ formatFenToYuan(camp.priceFen) }}</span>
+                  <span v-if="camp.originalPriceFen !== null" class="camp-origin">{{ formatFenToYuan(camp.originalPriceFen) }}</span>
+                </div>
+
+                <div class="camp-action">
+                  <button
+                    v-if="camp.phase === 'ACTIVE'"
+                    type="button"
+                    class="btn btn-primary btn-sm camp-btn"
+                    :disabled="!!catalogStore.campaignsError || catalogStore.campaignsLoading"
+                    @click="openCampaignConfirm(camp)"
+                  >
+                    立即抢购 · {{ formatFenToYuan(camp.priceFen) }}
+                  </button>
+                  <button v-else-if="camp.phase === 'UPCOMING'" type="button" class="btn btn-secondary btn-sm camp-btn" disabled>
+                    <PhClock :size="14" />
+                    <span v-if="ticket && ticket.campaignId === camp.campaignId">即将开抢</span>
+                    <span v-else class="tabular-nums">距开始 {{ campaignStartCountdown(camp) }}</span>
+                  </button>
+                  <button v-else type="button" class="btn btn-secondary btn-sm camp-btn" disabled>
+                    {{ camp.phase === 'PAUSED' ? '暂不可抢购' : '本场已售罄' }}
+                  </button>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <div v-if="catalogStore.nextCampaignCursor" class="load-more-wrap">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              :disabled="catalogStore.campaignsLoadingMore"
+              @click="catalogStore.loadMoreCampaigns()"
+            >
+              {{ catalogStore.campaignsLoadingMore ? '加载中…' : '加载更多活动' }}
+            </button>
+          </div>
+        </section>
+
+        <!-- Tab 3: Credit Ledger -->
+        <section v-else class="ledger-panel panel" aria-label="算力流水">
+          <div class="ledger-head">
+            <div>
+              <h2 class="section-title">最近算力流水</h2>
+              <button v-if="ledgerFilter" type="button" class="btn btn-ghost btn-sm" @click="chooseTab('ledger')">
+                已筛选 {{ ledgerFilter.id }} · 查看全部
+              </button>
+            </div>
+            <button
+              v-if="authStore.isLoggedIn"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="creditsStore.ledgerLoading"
+              @click="creditsStore.refreshLedger()"
+            >
+              <PhArrowsClockwise :size="15" />
+              <span>刷新流水</span>
+            </button>
+          </div>
+
+          <div v-if="!authStore.isLoggedIn" class="ledger-empty">
+            <p>登录后可查看你的算力到账、冻结、消费与解冻记录。</p>
+            <button type="button" class="btn btn-primary" @click="uiStore.openLoginModal('登录后查看你的算力流水。')">
+              立即登录
+            </button>
+          </div>
+          <div v-else-if="creditsStore.ledgerLoading && creditsStore.ledger.length === 0" class="ledger-empty">
+            <p>正在加载算力流水…</p>
+          </div>
+          <div v-else-if="creditsStore.ledgerError && creditsStore.ledger.length === 0" class="ledger-empty">
+            <p>{{ creditsStore.ledgerError }}</p>
+            <button type="button" class="btn btn-secondary" @click="creditsStore.refreshLedger()">重试</button>
+          </div>
+          <div v-else-if="!entries.length" class="ledger-empty">
+            <p>{{ ledgerFilter ? '最近 50 条记录中没有对应流水。' : '暂无算力变动记录。购买套餐或完成创作后可在此查看。' }}</p>
+          </div>
+          <div v-else class="ledger-list">
+            <div v-for="item in entries" :key="item.ledgerId" class="ledger-item">
+              <button
+                type="button"
+                class="ledger-row-btn"
+                :aria-expanded="Boolean(expandedLedgerIds[item.ledgerId])"
+                @click="toggleLedgerRow(item.ledgerId)"
+              >
+                <div class="ledger-row-left">
+                  <span class="status-badge" :class="describeLedgerEntry(item).tone">
+                    {{ describeLedgerEntry(item).label }}
+                  </span>
+                  <span class="ledger-summary">{{ describeLedgerEntry(item).summary }}</span>
+                </div>
+                <div class="ledger-row-right">
+                  <span class="ledger-time tabular-nums">{{ formatLocalDateTime(item.createdAt) }}</span>
+                  <PhCaretUp v-if="expandedLedgerIds[item.ledgerId]" :size="15" />
+                  <PhCaretDown v-else :size="15" />
+                </div>
+              </button>
+
+              <div v-if="expandedLedgerIds[item.ledgerId]" class="ledger-detail">
+                <div>{{ describeLedgerEntry(item).detailNote }}</div>
+                <div class="ledger-detail-meta">
+                  <RouterLink v-if="item.bizType === 'TASK'" class="error-link" :to="{ path: '/create', query: { task: item.bizId } }">查看任务</RouterLink>
+                  <RouterLink v-if="item.bizType === 'ORDER'" class="error-link" :to="{ path: '/credits/orders', query: { order: item.bizId } }">查找订单</RouterLink>
+                  <span class="mono">关联业务号：{{ item.bizId }}</span>
+                  <span class="tabular-nums">记录时间：{{ formatLocalDateTime(item.createdAt) }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Sticky Pure White Checkout Receipt Card -->
+      <aside class="receipt-sidebar">
+        <div class="receipt-card">
+          <!-- Live Receipt Breakdown -->
+          <div v-if="selectedPackage" class="receipt-body">
+            <div class="receipt-head">
+              <h2>本次订单</h2>
+              <span class="tabular-nums receipt-pkg-pts">{{ selectedPackage.credits }} 点</span>
+            </div>
+            <div class="receipt-pkg-name">{{ selectedPackage.title }}</div>
+
+            <!-- Explicit Activity vs Regular Price Toggle (Constraint #3) -->
+            <div v-if="selectedPkgCampaigns.length > 0" class="price-mode-block">
+              <div class="price-mode-pills" role="group" aria-label="选择购买价格方式">
+                <button
+                  type="button"
+                  :aria-pressed="chosenPriceMode === 'sale'"
+                  @click="userTouchedPriceMode = true; chosenPriceMode = 'sale'"
+                >
+                  活动价 {{ formatFenToYuan(activeSelectedCampaign?.priceFen ?? selectedPkgCampaigns[0].priceFen) }}
+                </button>
+                <button
+                  type="button"
+                  :aria-pressed="chosenPriceMode === 'normal'"
+                  @click="userTouchedPriceMode = true; chosenPriceMode = 'normal'"
+                >
+                  原价 {{ formatFenToYuan(selectedPackage.priceFen) }}
+                </button>
+              </div>
+
+              <!-- Multiple eligible campaigns for the same package: require explicit user choice -->
+              <div v-if="chosenPriceMode === 'sale' && selectedPkgCampaigns.length > 1" class="multi-campaign-picker">
+                <small>当前套餐有多个进行中场次，请明确选择场次：</small>
+                <button
+                  v-for="camp in selectedPkgCampaigns"
+                  :key="camp.campaignId"
+                  type="button"
+                  class="campaign-choice-btn"
+                  :aria-pressed="chosenCampaignId === camp.campaignId"
+                  @click="chosenCampaignId = camp.campaignId"
+                >
+                  <span>场次 #{{ camp.campaignId }} · 剩 {{ camp.available }} 份</span>
+                  <strong class="tabular-nums">{{ formatFenToYuan(camp.priceFen) }}</strong>
+                </button>
+              </div>
+            </div>
+            <span v-else class="status-badge neutral">常规购买</span>
+
+            <dl class="receipt-lines tabular-nums">
+              <div class="r-line">
+                <dt>常规金额</dt>
+                <dd>{{ formatFenToYuan(selectedPackage.priceFen) }}</dd>
+              </div>
+              <div class="r-line">
+                <dt>限时优惠</dt>
+                <dd :class="{ discount: receiptDiscountFen > 0 }">
+                  {{ receiptDiscountFen > 0 ? `- ${formatFenToYuan(receiptDiscountFen)}` : '无' }}
+                </dd>
+              </div>
+              <div v-if="authStore.isLoggedIn && creditsStore.balance" class="r-line">
+                <dt>预计到账后可用</dt>
+                <dd>{{ creditsStore.balance.available }} → {{ creditsStore.balance.available + selectedPackage.credits }} 点</dd>
+              </div>
+            </dl>
+
+            <div class="receipt-cut" aria-hidden="true" />
+
+            <div class="receipt-total tabular-nums">
+              <span>应付</span>
+              <b>{{ formatFenToYuan(receiptPayableFen) }}</b>
+            </div>
+
+            <button
               type="button"
               class="btn btn-primary btn-lg btn-block"
-              :disabled="!!catalogStore.campaignsError || catalogStore.campaignsLoading" @click="openCampaignConfirm(camp)"
+              :disabled="offline || !!catalogStore.packagesError || catalogStore.packagesLoading || receiptNeedsCampaignChoice"
+              @click="submitFromReceipt"
             >
-              立即抢购 · {{ formatFenToYuan(camp.priceFen) }}
-            </button>
-            <button
-              v-else-if="camp.phase === 'UPCOMING'"
-              type="button"
-              class="btn btn-secondary btn-lg btn-block"
-              disabled
-            >
-              <PhClock :size="16" />
-              <span v-if="ticket && ticket.campaignId === camp.campaignId">即将开抢</span>
-              <span v-else class="tabular-nums">距开始 {{ campaignStartCountdown(camp) }}</span>
-            </button>
-            <button v-else type="button" class="btn btn-secondary btn-lg btn-block" disabled>
-              {{ camp.phase === 'PAUSED' ? '暂不可抢购' : '本场已售罄' }}
-            </button>
-          </div>
-        </article>
-      </div>
-
-      <div v-if="catalogStore.nextCampaignCursor" class="load-more-wrap">
-        <button
-          type="button"
-          class="btn btn-secondary"
-          :disabled="catalogStore.campaignsLoadingMore"
-          @click="catalogStore.loadMoreCampaigns()"
-        >
-          {{ catalogStore.campaignsLoadingMore ? '加载中…' : '加载更多活动' }}
-        </button>
-      </div>
-    </section>
-
-    <!-- Tab 3: Credit Ledger -->
-    <section v-else class="ledger-panel panel" aria-label="算力流水">
-      <div class="ledger-head">
-        <div>
-          <h2 class="section-title">最近算力流水</h2>
-          <button v-if="ledgerFilter" class="btn btn-ghost btn-sm" @click="chooseTab('ledger')">已筛选 {{ ledgerFilter.id }} · 查看全部</button>
-          <p class="ledger-sub">展示最近 50 条记录，点击任意一条可展开时间与关联业务号。</p>
-        </div>
-        <button
-          v-if="authStore.isLoggedIn"
-          type="button"
-          class="btn btn-secondary btn-sm"
-          :disabled="creditsStore.ledgerLoading"
-          @click="creditsStore.refreshLedger()"
-        >
-          <PhArrowsClockwise :size="15" />
-          <span>刷新流水</span>
-        </button>
-      </div>
-
-      <div v-if="!authStore.isLoggedIn" class="ledger-empty">
-        <p>登录后可查看你的算力到账、冻结、消费与解冻记录。</p>
-        <button
-          type="button"
-          class="btn btn-primary"
-          @click="uiStore.openLoginModal('登录后查看你的算力流水。')"
-        >
-          立即登录
-        </button>
-      </div>
-      <div v-else-if="creditsStore.ledgerLoading && creditsStore.ledger.length === 0" class="ledger-empty">
-        <p>正在加载算力流水…</p>
-      </div>
-      <div v-else-if="creditsStore.ledgerError && creditsStore.ledger.length === 0" class="ledger-empty">
-        <p>{{ creditsStore.ledgerError }}</p>
-        <button type="button" class="btn btn-secondary" @click="creditsStore.refreshLedger()">
-          重试
-        </button>
-      </div>
-      <div v-else-if="!entries.length" class="ledger-empty">
-        <p>{{ ledgerFilter ? '最近 50 条记录中没有对应流水。' : '暂无算力变动记录。购买套餐或完成创作后可在此查看。' }}</p>
-      </div>
-      <div v-else class="ledger-list">
-        <div
-          v-for="item in entries"
-          :key="item.ledgerId"
-          class="ledger-item"
-        >
-          <button
-            type="button"
-            class="ledger-row-btn"
-            :aria-expanded="Boolean(expandedLedgerIds[item.ledgerId])"
-            @click="toggleLedgerRow(item.ledgerId)"
-          >
-            <div class="ledger-row-left">
-              <span class="status-badge" :class="describeLedgerEntry(item).tone">
-                {{ describeLedgerEntry(item).label }}
+              <span>
+                {{
+                  offline
+                    ? '离线预览'
+                    : receiptNeedsCampaignChoice
+                      ? '请先选择活动场次'
+                      : receiptUsesCampaign
+                        ? '确认抢购'
+                        : '确认购买'
+                }}
               </span>
-              <span class="ledger-summary">{{ describeLedgerEntry(item).summary }}</span>
-            </div>
-            <div class="ledger-row-right">
-              <span class="ledger-time tabular-nums">{{ formatLocalDateTime(item.createdAt) }}</span>
-              <PhCaretUp v-if="expandedLedgerIds[item.ledgerId]" :size="15" />
-              <PhCaretDown v-else :size="15" />
-            </div>
-          </button>
-
-          <div v-if="expandedLedgerIds[item.ledgerId]" class="ledger-detail">
-            <div>{{ describeLedgerEntry(item).detailNote }}</div>
-            <div class="ledger-detail-meta">
-              <RouterLink v-if="item.bizType === 'TASK'" class="error-link" :to="{ path:'/create', query:{ task:item.bizId } }">查看任务</RouterLink>
-              <RouterLink v-if="item.bizType === 'ORDER'" class="error-link" :to="{ path:'/credits/orders', query:{ order:item.bizId } }">查找订单</RouterLink>
-              <span class="mono">关联业务号：{{ item.bizId }}</span>
-              <span class="tabular-nums">记录时间：{{ formatLocalDateTime(item.createdAt) }}</span>
-            </div>
+              <PhArrowRight :size="16" weight="bold" />
+            </button>
           </div>
         </div>
-      </div>
-    </section>
+      </aside>
+    </div>
 
     <!-- Purchase Confirmation Modal -->
     <ConfirmModal
       :open="Boolean(confirmTarget)"
       :title="confirmTarget?.orderType === 'SECKILL' ? '确认参与限时抢购' : '确认购买算力套餐'"
-      :message="showcase ? '只读示例，仅展示确认流程，不会创建订单。' : '请核对实付金额与到账点数，确认后进入模拟支付。'"
+      :message="
+        showcase
+          ? '只读示例，仅展示确认流程，不会创建订单。'
+          : confirmTarget?.orderType === 'NORMAL' && confirmTarget?.hasLowerCampaignAvailable
+            ? `已选择原价购买。同款套餐当前另有 ${formatFenToYuan(confirmTarget.lowerCampaignPriceFen!)} 的限时抢购场次，确定按原价下单吗？`
+            : '请核对实付金额与到账点数，确认后可在进度页选择支付方式。'
+      "
       :confirm-label="showcase ? '完成预览' : confirmTarget ? `确认下单 · ${formatFenToYuan(confirmTarget.priceFen)}` : '确认下单'"
       :loading="submittingPurchase"
       @confirm="handleConfirmPurchase"
@@ -964,21 +1182,14 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
         </div>
         <div class="demo-pay-note">
           <PhShieldCheck :size="16" weight="duotone" />
-          <span>演示支付，不会真实扣款。</span>
+          <span>支持支付宝沙箱与测试通道，均不会扣除真实资金。</span>
         </div>
 
         <div v-if="purchaseError" class="notice-banner danger confirm-error" role="alert">
           <div>
             <div>{{ purchaseError.message }}</div>
-            <div
-              v-if="purchaseError.existingRequestId"
-              class="error-link-wrap"
-            >
-              <RouterLink
-                :to="`/purchases/${purchaseError.existingRequestId}`"
-                class="error-link"
-                @click="confirmTarget = null"
-              >
+            <div v-if="purchaseError.existingRequestId" class="error-link-wrap">
+              <RouterLink :to="`/purchases/${purchaseError.existingRequestId}`" class="error-link" @click="confirmTarget = null">
                 前往原订单进度页 →
               </RouterLink>
             </div>
@@ -999,90 +1210,40 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
 </template>
 
 <style scoped>
-.header-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
+:global(html:has(.credits-page)) {
+  scrollbar-gutter: stable;
+}
+
+.return-draft-link {
+  margin-bottom: 10px;
 }
 
 .credits-header {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: 16px;
   flex-wrap: wrap;
 }
 
-.balance-panel {
-  padding: var(--space-6);
-  margin-bottom: var(--space-5);
-}
-
-.metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-5);
-}
-
-.metric-cell {
-  padding-right: var(--space-4);
-  border-right: 1px solid var(--border-subtle);
-}
-
-.metric-cell:last-child {
-  border-right: none;
-  padding-right: 0;
-}
-
-.metric-label {
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-
-.metric-value {
-  margin-top: 6px;
-  font-size: 30px;
-  line-height: 1.15;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.metric-value.primary {
-  color: var(--brand-primary);
-}
-
-.metric-unit {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-
-.metric-hint {
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.metric-skeleton {
-  margin-top: 10px;
-  width: 96px;
-  height: 30px;
+.header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .pending-purchase-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-  margin-bottom: var(--space-5);
+  display: grid;
+  gap: 12px;
+  margin-bottom: 20px;
 }
 
 .pending-purchase-banner {
-  padding: 16px 20px;
+  padding: 15px 18px;
 }
 
 .pending-purchase-body {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 8px;
   width: 100%;
 }
@@ -1102,18 +1263,67 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 4px;
 }
 
-:global(html:has(.credits-page)) {
-  scrollbar-gutter: stable;
+/* Two-Column Light Transaction Layout */
+.finance-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(304px, 1fr);
+  align-items: start;
+  gap: 24px;
+}
+
+.finance-main {
+  min-width: 0;
 }
 
 .credits-nav {
   position: relative;
   border-bottom: 1px solid var(--border-subtle);
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
+
+.tabs-bar {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 16px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tab-btn.active {
+  color: var(--brand-primary);
+  border-bottom-color: var(--brand-primary);
+  font-weight: 650;
+}
+
+.tab-count {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-soft);
+  color: var(--brand-soft-text);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
 .refresh-campaigns {
   position: absolute;
   top: 50%;
@@ -1123,204 +1333,298 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 36px;
-  width: 98px;
+  min-height: 34px;
+  padding: 0 11px;
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 550;
   border: 0;
   border-radius: 9px;
-  transition: background var(--transition-fast), color var(--transition-fast);
 }
-.refresh-campaigns:hover:not(:disabled),.refresh-campaigns:focus-visible {
+
+.refresh-campaigns:hover:not(:disabled) {
   background: var(--brand-soft);
   color: var(--brand-primary);
 }
-.refresh-campaigns:disabled { cursor: wait; }
-.refresh-campaigns.refreshed { color: var(--tone-success-text); }
-.tabs-bar {
-  --tab-width: min(148px, calc(100% / 3));
-  position: relative;
-  display: grid;
-  grid-template-columns: repeat(3, var(--tab-width));
-  margin-right: 104px;
+
+.refresh-campaigns.refreshed {
+  color: var(--tone-success-text);
 }
 
-.tabs-bar::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  bottom: -1px;
-  width: var(--tab-width);
-  height: 2px;
-  background: var(--brand-primary);
-  transition: transform 180ms ease-out;
-}
-.tabs-bar[data-active="campaigns"]::after { transform: translateX(100%); }
-.tabs-bar[data-active="ledger"]::after { transform: translateX(200%); }
-
-@media (prefers-reduced-motion: no-preference) {
-  .credits-nav + section { animation: panel-in 160ms ease-out; }
-}
-@keyframes panel-in {
-  from { opacity: .55; }
-  to { opacity: 1; }
-}
-
-.tab-btn {
-  display: inline-flex;
+/* Package Rows */
+.offer-error {
+  margin-bottom: 14px;
   align-items: center;
-  justify-content: center;
-  gap: 7px;
-  padding: 12px 0;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 16px;
-  font-weight: 600;
-  transition: color 150ms ease-out;
 }
 
-.tab-btn:hover {
+.packages-grid {
+  display: grid;
+  gap: 10px;
+}
+
+.pkg-skeleton {
+  padding: 18px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.sk-title { width: 42%; height: 20px; }
+.sk-price { width: 18%; height: 24px; }
+
+.package-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 15px 18px;
+  cursor: pointer;
+  background: var(--bg-surface);
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.package-card:hover {
+  border-color: var(--border-strong);
+}
+
+.package-card.selected {
+  background: var(--bg-surface);
+  border-color: var(--brand-primary);
+  box-shadow: inset 0 0 0 1px var(--brand-primary), 0 4px 12px rgba(24, 24, 27, 0.05);
+}
+
+.pkg-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.pkg-radio {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  flex-shrink: 0;
+  background: var(--bg-surface);
+}
+
+.pkg-radio.checked {
+  border: 5px solid var(--brand-primary);
+}
+
+.pkg-info {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.pkg-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pkg-credits {
+  font-size: 19px;
+  font-weight: 700;
   color: var(--text-primary);
 }
 
-.tab-btn.active {
-  color: var(--brand-primary);
+.pkg-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
-.tab-count {
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--brand-soft);
-  color: var(--brand-soft-text);
-  font-size: 11px;
+.pkg-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
-.packages-grid,.campaigns-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; }
-.package-card,.campaign-card { display:flex; flex-direction:column; padding:22px; border-radius:18px; }
-.package-card.recommended,.campaign-card.live { border-color:#aa9bfe; background:linear-gradient(#f1edff,white 84%); }
-.pkg-title-row,.pkg-numbers { display:flex; justify-content:space-between; align-items:center; gap:8px; }
-.pkg-title { font-size:18px; margin:0; }
-.pkg-numbers { margin:13px 0 2px; }
-.pkg-credits { font-size:36px; line-height:1.2; }
-.pkg-credits span,.pkg-price span { font-size:13px; color:var(--text-secondary); font-weight:500; }
-.tokens { color:#7150d8; }
-.package-card:nth-child(2) .tokens { color:#278abb; }
-.package-card:nth-child(3) .tokens { color:#e4872a; }
-.pkg-sub { margin:0 0 16px; font-size:13px; color:var(--text-secondary); flex:1; }
-.pkg-price { font-size:23px; font-weight:650; display:flex; gap:10px; flex-wrap:wrap; align-items:baseline; padding:12px 0; border-top:1px solid var(--border-subtle); }
-.offer-error { margin-bottom:14px; font-size:14px; }
-.offer-error button { flex-shrink:0; }
-.no-offers { padding:34px 10px; text-align:center; color:var(--brand-primary); }
-.no-offers h2 { margin:12px 0 22px; font-size:18px; color:var(--text-primary); }
-.save { font-size:13px; color:#a33410; background:#ffebce; padding:2px 6px; border-radius:6px; }
-@media (min-width: 769px) {
-  .campaigns-grid:has(> :nth-child(2):last-child) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.pkg-right {
+  display: grid;
+  grid-template-columns: 92px 74px;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.pkg-buy-btn {
+  width: 74px;
+  padding: 0;
+  font-size: 12px;
+}
+
+.pkg-price {
+  text-align: right;
+  display: grid;
+  gap: 2px;
+}
+
+.pkg-price b {
+  font-size: 19px;
+  font-weight: 700;
+}
+
+.pkg-price small {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+/* Campaigns Rows (matches Package Rows rhythm with zero orphan gap) */
+.no-offers {
+  padding: 40px 20px;
+  text-align: center;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+}
+
+.no-offers h2 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.campaigns-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
 }
 
 .campaign-card {
-  gap: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  background: var(--bg-surface);
+}
+
+.campaign-card.live {
+  border-color: var(--border-strong);
 }
 
 .campaign-card.soldout {
-  opacity: 0.72;
+  opacity: 0.68;
+}
+
+.camp-left {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
 }
 
 .camp-head {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
+  align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .camp-title {
   margin: 0;
-  font-size: 17px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
 }
 
-.camp-pricing {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.camp-price {
-  font-size: 28px;
-  font-weight: 600;
-  color: var(--brand-primary);
-}
-
-.camp-origin {
-  font-size: 14px;
-  color: var(--text-muted);
-  text-decoration: line-through;
-}
-
-.camp-credits {
-  font-size: 13px;
-  color: var(--text-secondary);
+.save {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--tone-success-text);
+  background: var(--tone-success-bg);
+  padding: 2px 7px;
+  border-radius: 6px;
 }
 
 .camp-meta {
-  padding-top: var(--space-4);
-  border-top: 1px solid var(--border-subtle);
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-size: 13px;
-}
-
-.camp-meta-row span:first-child { white-space:nowrap; }
-.camp-meta-row span:last-child { text-align:right; text-wrap:balance; }
-.camp-meta-row {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--text-secondary);
-}
-
-.camp-action {
-  margin-top: auto;
-}
-
-.load-more-wrap {
-  margin-top: var(--space-6);
-  display: flex;
-  justify-content: center;
-}
-
-.ledger-panel {
-  padding: var(--space-6);
-}
-
-.ledger-head {
-  padding-bottom: var(--space-4);
-  border-bottom: 1px solid var(--border-subtle);
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
+  align-items: center;
   flex-wrap: wrap;
-}
-
-.ledger-sub {
-  margin: 4px 0 0;
-  font-size: 13px;
+  gap: 4px 8px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
-.ledger-empty {
-  padding: var(--space-10) var(--space-4);
-  text-align: center;
-  color: var(--text-secondary);
-  display: flex;
-  flex-direction: column;
+.camp-meta strong {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.camp-dot {
+  opacity: 0.5;
+}
+
+.camp-right {
+  display: grid;
+  grid-template-columns: 90px 142px;
   align-items: center;
   gap: 14px;
+  flex-shrink: 0;
+}
+
+.camp-pricing {
+  display: grid;
+  justify-items: end;
+  gap: 1px;
+}
+
+.camp-price {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--text-primary);
+}
+
+.camp-origin {
+  text-decoration: line-through;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.camp-action {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.camp-btn {
+  width: 142px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.load-more-wrap {
+  margin-top: 16px;
+  text-align: center;
+}
+
+/* Ledger */
+.ledger-panel {
+  padding: 20px;
+}
+
+.ledger-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.ledger-empty {
+  padding: 32px 12px;
+  text-align: center;
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  color: var(--text-secondary);
 }
 
 .ledger-empty p {
@@ -1328,17 +1632,13 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
 }
 
 .ledger-item {
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.ledger-item:last-child {
-  border-bottom: none;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .ledger-row-btn {
   width: 100%;
-  padding: 15px 4px;
-  border: none;
+  padding: 13px 4px;
+  border: 0;
   background: transparent;
   display: flex;
   align-items: center;
@@ -1347,157 +1647,428 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
   text-align: left;
 }
 
-.ledger-row-btn:hover {
-  background: var(--bg-subtle);
-}
-
-.ledger-row-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.ledger-summary {
-  font-size: 14px;
-  color: var(--text-primary);
-}
-
+.ledger-row-left,
 .ledger-row-right {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.ledger-summary {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.ledger-time {
+  font-size: 12.5px;
   color: var(--text-muted);
-  font-size: 13px;
-  white-space: nowrap;
 }
 
 .ledger-detail {
-  padding: 12px 16px 14px;
-  margin-bottom: 10px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
+  padding: 0 4px 14px;
   font-size: 13px;
   color: var(--text-secondary);
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 6px;
 }
 
 .ledger-detail-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
+  gap: 12px;
   font-size: 12px;
   color: var(--text-muted);
 }
 
-.confirm-summary {
-  margin-top: 16px;
-  padding: 14px 16px;
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
+/* Pure-White Balance Card with Tremor Segmented Meter (Proposal 1 Screen 09) */
+.balance-panel {
+  padding: 18px 22px;
+  margin-bottom: 16px;
+  background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  display: grid;
+  gap: 10px;
+}
+
+.account-top {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.account-label {
+  font-weight: 550;
+}
+
+.ledger-jump {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ledger-jump:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.account-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.avail-line {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.avail-num {
+  font-size: 34px;
+  line-height: 1.05;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+}
+
+.avail-unit {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.frozen-pill {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.balance-meter {
+  display: flex;
+  gap: 3px;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-subtle);
+}
+
+.meter-avail {
+  background: #18181b;
+  border-radius: 999px;
+}
+
+.meter-frozen {
+  background: #a1a1aa;
+  border-radius: 999px;
+}
+
+.meter-consumed {
+  background: #10b981;
+  border-radius: 999px;
+}
+
+.account-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.account-sub span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.dot-dark { background: #18181b; }
+.dot-slate { background: #a1a1aa; }
+.dot-emerald { background: #10b981; }
+
+.account-guest,
+.account-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.account-guest p {
+  margin: 0;
+}
+
+.account-skeleton {
+  width: 110px;
+  height: 36px;
+}
+
+/* Right Sticky Pure White Receipt Card */
+.receipt-sidebar {
+  position: sticky;
+  top: calc(var(--nav-height) + 18px);
+}
+
+.receipt-card {
+  border-radius: 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 8px 24px rgba(24, 24, 27, 0.05);
+  overflow: hidden;
+}
+
+.receipt-body {
+  padding: 20px 22px 22px;
+  display: grid;
+  gap: 12px;
+}
+
+.receipt-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.receipt-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.receipt-pkg-pts {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.receipt-pkg-name {
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  margin-top: -8px;
+}
+
+.price-mode-block {
+  display: grid;
+  gap: 8px;
+}
+
+.price-mode-pills {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+}
+
+.price-mode-pills button {
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 550;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.price-mode-pills button[aria-pressed='true'] {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.07);
+}
+
+.multi-campaign-picker {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.multi-campaign-picker small {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.campaign-choice-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.campaign-choice-btn[aria-pressed='true'] {
+  border-color: var(--brand-primary);
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1px var(--brand-primary);
+}
+
+.receipt-lines {
+  margin: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.r-line {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+}
+
+.r-line dt {
+  color: var(--text-muted);
+}
+
+.r-line dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.r-line dd.discount {
+  color: var(--tone-success-text);
+}
+
+.receipt-cut {
+  height: 1px;
+  border-top: 1px dashed var(--border-strong);
+  margin: 2px 0;
+}
+
+.receipt-total {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.receipt-total span {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.receipt-total b {
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+}
+
+/* Confirm Modal Details */
+.confirm-summary {
+  margin-top: 14px;
+  display: grid;
   gap: 10px;
 }
 
 .confirm-line {
   display: flex;
   justify-content: space-between;
-  font-size: 14px;
-  color: var(--text-secondary);
-}
-
-.confirm-line strong {
-  color: var(--text-primary);
-}
-
-.confirm-line.highlight {
-  padding-top: 10px;
-  border-top: 1px solid var(--border-subtle);
-  font-size: 15px;
+  font-size: 13.5px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .confirm-line.highlight strong {
-  color: var(--brand-primary);
   font-size: 18px;
+  color: var(--brand-primary);
 }
 
 .demo-pay-note {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-muted);
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
 }
 
 .confirm-error {
   margin-top: 4px;
 }
 
-.error-link-wrap {
-  margin-top: 6px;
-}
-
 .error-link {
   color: var(--brand-primary);
-  font-weight: 500;
+  font-weight: 600;
+}
+
+.error-link:hover {
   text-decoration: underline;
 }
 
-.error-sub {
-  margin-top: 4px;
-  font-size: 12px;
-}
-
-@media (max-width: 768px) {
-  .metrics-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .metric-cell {
-    border-right: none;
-    padding-right: 0;
-  }
-
-  .packages-grid,
-  .campaigns-grid {
+@media (max-width: 920px) {
+  .finance-grid {
     grid-template-columns: 1fr;
   }
-}
 
-@media (max-width: 640px) {
-  .ledger-row-btn {
-    flex-direction: column;
-    align-items: flex-start;
+  .receipt-sidebar {
+    position: static;
   }
 }
-.credits-header { align-items:center; margin-bottom:18px; }
-.balance-panel { padding:16px 20px; margin-bottom:14px; }
-.metric-hint { display:none; }
-.metric-value { font-size:23px; }
-@media(max-width:950px) { .package-card,.campaign-card { padding:16px; } .tokens { width:60px; } }
-@media(max-width:640px) {
-  .credits-header { display:grid; grid-template-columns:auto minmax(0,1fr); gap:8px; }
-  .credits-header .page-title { white-space:nowrap; }
-  .credits-header>div:first-child { display:contents; }
-  .credits-header .page-subtitle { grid-row:2; grid-column:1/-1; font-size:13px; margin:0; }
-  .header-actions { justify-content:flex-end; }
-  .header-actions .btn { padding:0 9px; min-height:36px; font-size:13px; }
-  .tabs-bar { --tab-width: calc(100% / 3); margin-right:42px; }
-  .refresh-campaigns { height:40px; width:40px; }
-  .refresh-campaigns span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
-  .tab-btn { padding:11px 0; gap:4px; font-size:14px; }
-  .tab-count { padding-inline:4px; }
-  .pkg-numbers { margin:4px 0; }
-  .pkg-sub { margin-bottom:8px; }
-  .pkg-price { padding:8px 0; }
-  .metrics-grid { gap:10px; }
-  .metric-value { font-size:19px; }
-  .balance-panel { padding:12px; }
+
+@media (max-width: 600px) {
+  .tab-btn {
+    padding: 10px 10px;
+    font-size: 13.5px;
+    gap: 5px;
+  }
+
+  .package-card,
+  .campaign-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .pkg-right {
+    grid-template-columns: 1fr auto;
+    width: 100%;
+    padding-left: 32px;
+  }
+
+  .camp-right {
+    grid-template-columns: 1fr auto;
+    width: 100%;
+  }
+
+  .pkg-price,
+  .camp-pricing {
+    text-align: left;
+    justify-items: start;
+  }
+
+  .refresh-campaigns {
+    position: static;
+    transform: none;
+    margin-top: 8px;
+  }
 }
-@media(max-width:450px) { .tab-btn svg { display:none; } }
-@media(max-width:345px) { .tab-count { display:none; } }
 </style>

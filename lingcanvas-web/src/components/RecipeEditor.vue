@@ -165,9 +165,24 @@ onScopeDispose(() => request?.abort())
 </template>
 
 <style scoped>
-.recipe-title { margin-block: 18px; }
-.recipe-panel { padding: clamp(16px, 3vw, 28px); max-width: 850px; }
-label { display: block; margin: 14px 0 5px; font-weight: 600; }
-textarea, select { width: 100%; padding: 10px; border: 1px solid var(--border, #d3d7d3); border-radius: 8px; font: inherit; background: transparent; color: inherit; }
+.recipe-title { margin-block: 16px; }
+.recipe-panel { padding: clamp(18px, 3vw, 28px); max-width: 820px; }
+label { display: block; margin: 14px 0 6px; font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+textarea, select {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  font: inherit;
+  font-size: 14px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--brand-primary);
+  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
+}
+select option { background: var(--bg-surface); color: var(--text-primary); }
 .btn { margin: 12px 10px 0 0; }
 </style>

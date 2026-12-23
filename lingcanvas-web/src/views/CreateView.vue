@@ -4,14 +4,19 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   PhArrowRight,
   PhArrowsClockwise,
+  PhArrowsOutSimple,
   PhCheckCircle,
   PhClockCountdown,
   PhDownloadSimple,
+  PhImageSquare,
   PhInfo,
   PhMagicWand,
+  PhMinus,
+  PhPlus,
   PhShareNetwork,
   PhSpinnerGap,
   PhWarningCircle,
+  PhX,
   PhXCircle
 } from '@phosphor-icons/vue'
 import { references, referenceImage, referenceApp } from '@/inspiration'
@@ -27,7 +32,7 @@ import { useCreditsStore } from '@/stores/credits'
 import { useMediaStore } from '@/stores/media'
 import { useUiStore } from '@/stores/ui'
 import type { ApiTaskView, ModelCapabilities, ModelQuoteViewModel, RoutingPolicy, RoutingSelection } from '@/types/api'
-import { createIdempotencyKey, formatWorkDisplayName, triggerBlobDownload } from '@/utils/format'
+import { createIdempotencyKey, formatTaskDisplayTitle, triggerBlobDownload } from '@/utils/format'
 import { availableRoutingPolicy, routingSelection } from '@/utils/routing'
 
 const authStore = useAuthStore()
@@ -53,7 +58,17 @@ const cancelling = ref(false)
 const downloading = ref(false)
 const replaceModalOpen = ref(false)
 const previewStageRef = ref<HTMLElement | null>(null)
+const zoom = ref(100)
+const lightboxOpen = ref(false)
 const currentRequestKey = ref<string>(createIdempotencyKey('TASK'))
+
+function stepZoom(delta: number): void {
+  zoom.value = Math.min(200, Math.max(75, zoom.value + delta))
+}
+
+function resetZoom(): void {
+  zoom.value = 100
+}
 const capability = ref<ModelCapabilities>()
 const capabilityLoading = ref(false)
 const capabilityRefreshNeeded = ref(false)
@@ -629,185 +644,198 @@ function statusMeta(status: ApiTaskView['status']): {
     </div>
 
     <div class="workbench-grid">
-      <!-- Left: Editor Column (384px desktop) -->
-      <section class="editor-column panel" aria-label="画面描述与参数">
-        <!-- Pinia-persisted in-flight & uncertain submission protection banner (P1) -->
-        <div
-          v-if="authStore.isLoggedIn && creationStore.pendingSubmission"
-          class="pending-recovery-box notice-banner"
-          :class="isPendingInFlight ? 'info' : 'warning'"
-          role="alert"
-        >
-          <div class="pending-recovery-content">
-            <div class="pending-recovery-head">
-              <PhSpinnerGap v-if="isPendingInFlight" :size="17" class="icon-spin" />
-              <PhWarningCircle v-else :size="17" weight="fill" />
-              <strong>
-                {{
-                  isPendingInFlight
-                    ? '创作请求正在提交中，请勿重复发起'
-                    : '上次提交结果未知，已保留原请求号'
-                }}
-              </strong>
+      <!-- Right (via grid-area): White Studio Inspector (376px desktop) -->
+      <section class="editor-column" aria-label="画面描述与参数">
+        <div class="editor-scroll">
+          <!-- Pinia-persisted in-flight & uncertain submission protection banner (P1) -->
+          <div
+            v-if="authStore.isLoggedIn && creationStore.pendingSubmission"
+            class="pending-recovery-box notice-banner"
+            :class="isPendingInFlight ? 'info' : 'warning'"
+            role="alert"
+          >
+            <div class="pending-recovery-content">
+              <div class="pending-recovery-head">
+                <PhSpinnerGap v-if="isPendingInFlight" :size="17" class="icon-spin" />
+                <PhWarningCircle v-else :size="17" weight="fill" />
+                <strong>
+                  {{
+                    isPendingInFlight
+                      ? '创作请求正在提交中，请勿重复发起'
+                      : '上次提交结果未知，已保留原请求号'
+                  }}
+                </strong>
+              </div>
+              <p class="pending-recovery-desc">
+                <template v-if="isPendingInFlight">
+                  当前已有在途请求等待服务端响应，返回结果前已暂停新提交以防重复冻结算力。
+                </template>
+                <template v-else>
+                  若上次请求已被服务端受理，使用原请求号重试只会返回原任务，不会重复冻结算力。
+                  <span v-if="!pendingMatchesCurrentDraft">
+                    当前输入框内容已变更，按原请求号重试将沿用原描述提交。
+                  </span>
+                </template>
+              </p>
+              <div class="pending-recovery-meta mono">
+                请求号 {{ creationStore.pendingSubmission.idempotencyKey }} · 模型
+                {{ creationStore.pendingSubmission.modelId }} ·
+                {{ creationStore.pendingSubmission.costCredits }} 点
+              </div>
+              <div v-if="!isPendingInFlight" class="pending-recovery-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  :disabled="retryingPending || submitting"
+                  @click="handleRetryPendingSubmission"
+                >
+                  <PhArrowsClockwise :size="14" :class="{ 'icon-spin': retryingPending }" />
+                  <span>{{ retryingPending ? '重试中…' : '按原请求号重试' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  @click="handleCheckPendingInTasks"
+                >
+                  刷新任务核对
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  @click="handleDismissPendingSubmission"
+                >
+                  放弃原请求
+                </button>
+              </div>
             </div>
-            <p class="pending-recovery-desc">
-              <template v-if="isPendingInFlight">
-                当前已有在途请求等待服务端响应，返回结果前已暂停新提交以防重复冻结算力。
+          </div>
+
+          <nav class="mode-picker" aria-label="创作模式">
+            <strong class="mode-tab active">单图</strong>
+            <RouterLink class="mode-tab" to="/templates">多风格</RouterLink>
+          </nav>
+
+          <div class="editor-top">
+            <div class="field-group">
+              <label for="app-select" class="field-label">创作工具</label>
+              <select id="app-select" :value="creationStore.selectedAppId" @change="changeTool" class="field-select">
+                <option v-for="app in catalogStore.tools" :key="app.appId" :value="app.appId">
+                  {{ app.title }}
+                </option>
+              </select>
+            </div>
+
+            <div v-if="creationStore.availableModels.length > 1" class="field-group">
+              <label for="model-select" class="field-label">模型选择</label>
+              <select id="model-select" v-model="creationStore.selectedModelId" class="field-select">
+                <option v-for="m in creationStore.availableModels" :key="m.modelId" :value="m.modelId">
+                  {{ m.modelName }}（{{ m.costCredits }} 点）
+                </option>
+              </select>
+            </div>
+          </div>
+
+          <RoutingPolicyField
+            v-if="currentRouting.routingPolicy && capability && capability.strategies.length > 1"
+            id="creation-routing-policy"
+            v-model="chosenPolicy"
+            :strategies="capability.strategies"
+            :disabled="submitting || isPendingInFlight"
+          />
+
+          <div class="field-group prompt-group">
+            <div class="prompt-label-row">
+              <label for="prompt-textarea" class="field-label">描述你想看到的画面</label>
+              <button type="button" class="text-action-btn" @click="handleInsertExample">
+                <PhMagicWand :size="14" />
+                <span>插入示例</span>
+              </button>
+            </div>
+            <div v-if="creationStore.promptHistory.length" class="history">
+              <button type="button" class="text-action-btn" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">最近使用的描述</button>
+              <template v-if="historyOpen">
+                <button v-for="prompt in creationStore.promptHistory" :key="prompt" type="button" @click="requestReplacement(prompt)">{{ prompt }}</button>
+                <button type="button" @click="creationStore.promptHistory = []; historyOpen = false">清除历史</button>
               </template>
-              <template v-else>
-                若上次请求已被服务端受理，使用原请求号重试只会返回原任务，不会重复冻结算力。
-                <span v-if="!pendingMatchesCurrentDraft">
-                  当前输入框内容已变更，按原请求号重试将沿用原描述提交。
+            </div>
+            <textarea
+              id="prompt-textarea"
+              v-model="creationStore.promptDraft"
+              rows="5"
+              class="field-textarea prompt-textarea"
+              :placeholder="creationStore.currentApp.placeholderPrompt"
+            />
+            <div class="prompt-foot">
+              <RouterLink class="browse-inspiration" to="/explore?tab=inspiration">从图库选择画面描述</RouterLink>
+              <div class="prompt-foot-right">
+                <button v-if="creationStore.promptDraft" type="button" class="text-action-btn muted" @click="requestReplacement('')">清空</button>
+                <span class="char-count tabular-nums" :class="{ over: isPromptOverLimit }">
+                  {{ promptLength }} / {{ specSummaryQuote.maxPromptLength }}
                 </span>
-              </template>
-            </p>
-            <div class="pending-recovery-meta mono">
-              请求号 {{ creationStore.pendingSubmission.idempotencyKey }} · 模型
-              {{ creationStore.pendingSubmission.modelId }} ·
-              {{ creationStore.pendingSubmission.costCredits }} 点
-            </div>
-            <div v-if="!isPendingInFlight" class="pending-recovery-actions">
-              <button
-                type="button"
-                class="btn btn-secondary btn-sm"
-                :disabled="retryingPending || submitting"
-                @click="handleRetryPendingSubmission"
-              >
-                <PhArrowsClockwise :size="14" :class="{ 'icon-spin': retryingPending }" />
-                <span>{{ retryingPending ? '重试中…' : '按原请求号重试' }}</span>
-              </button>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                @click="handleCheckPendingInTasks"
-              >
-                刷新任务核对
-              </button>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                @click="handleDismissPendingSubmission"
-              >
-                放弃原请求
-              </button>
+              </div>
             </div>
           </div>
-        </div>
 
-        <nav class="mode-picker" aria-label="创作模式">
-          <strong>单图创作</strong><RouterLink to="/templates">多风格批量创作</RouterLink>
-        </nav>
-        <div class="editor-top">
-          <div class="field-group">
-            <label for="app-select" class="field-label">创作工具</label>
-            <select id="app-select" :value="creationStore.selectedAppId" @change="changeTool" class="field-select">
-              <option v-for="app in catalogStore.tools" :key="app.appId" :value="app.appId">
-                {{ app.title }}
-              </option>
-            </select>
+          <small v-if="creationStore.storageError" class="status-hint" role="status">浏览器无法保存草稿，刷新前请备份描述。</small>
+          <small v-else-if="catalogStore.appsError" class="status-hint" role="status">当前可编辑草稿，服务恢复后可获取报价。</small>
+
+          <!-- Read-only model & fixed output specs card (Proposal 1 light surface) -->
+          <div class="spec-summary">
+            <div class="spec-row">
+              <span class="spec-name">{{ specSummaryQuote.modelName }}</span>
+              <span class="spec-badge">{{ specSummaryQuote.badgeText }}</span>
+            </div>
+            <div class="spec-meta tabular-nums">
+              <span class="spec-pill">{{ specSummaryQuote.width }} × {{ specSummaryQuote.height }} PNG</span>
+              <span class="spec-pill">每次 1 张</span>
+              <span class="spec-pill">默认私有保存</span>
+            </div>
           </div>
 
-          <div v-if="creationStore.availableModels.length > 1" class="field-group">
-            <label for="model-select" class="field-label">模型选择</label>
-            <select id="model-select" v-model="creationStore.selectedModelId" class="field-select">
-              <option v-for="m in creationStore.availableModels" :key="m.modelId" :value="m.modelId">
-                {{ m.modelName }}（{{ m.costCredits }} 点）
-              </option>
-            </select>
-          </div>
-        </div>
-
-        <RoutingPolicyField v-if="currentRouting.routingPolicy && capability && capability.strategies.length > 1"
-          id="creation-routing-policy" v-model="chosenPolicy" :strategies="capability.strategies"
-          :disabled="submitting || isPendingInFlight" />
-
-        <div class="field-group prompt-group">
-          <div class="prompt-label-row">
-            <label for="prompt-textarea" class="field-label">描述你想看到的画面</label>
-            <button type="button" class="text-action-btn" @click="handleInsertExample">
-              <PhMagicWand :size="15" />
-              <span>插入示例</span>
+          <!-- Quote error when logged in (P1-1) -->
+          <div
+            v-if="authStore.isLoggedIn && currentModelQuoteError"
+            class="notice-banner warning quote-error-banner"
+            role="alert"
+          >
+            <span>{{ currentModelQuoteError }}</span>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="creationStore.quoteLoading"
+              @click="handleRetryQuote"
+            >
+              {{ creationStore.quoteLoading ? '获取中…' : '重查报价' }}
             </button>
           </div>
-          <div v-if="creationStore.promptHistory.length" class="history">
-            <button type="button" class="text-action-btn" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">最近使用的描述</button>
-            <template v-if="historyOpen">
-              <button v-for="prompt in creationStore.promptHistory" :key="prompt" type="button" @click="requestReplacement(prompt)">{{ prompt }}</button>
-              <button type="button" @click="creationStore.promptHistory = []; historyOpen = false">清除历史</button>
-            </template>
-          </div>
-          <textarea
-            id="prompt-textarea"
-            v-model="creationStore.promptDraft"
-            rows="5"
-            class="field-textarea prompt-textarea"
-            :placeholder="creationStore.currentApp.placeholderPrompt"
-          />
-          <div class="prompt-foot">
-            <RouterLink class="browse-inspiration" to="/explore?tab=inspiration">从图库选择画面描述</RouterLink>
-            <button v-if="creationStore.promptDraft" type="button" class="text-action-btn" @click="requestReplacement('')">清空</button>
-            <span class="char-count tabular-nums" :class="{ over: isPromptOverLimit }">
-              {{ promptLength }} / {{ specSummaryQuote.maxPromptLength }}
-            </span>
-          </div>
-        </div>
 
-        <small v-if="creationStore.storageError" role="status">浏览器无法保存草稿，刷新前请备份描述。</small>
-        <small v-else-if="catalogStore.appsError" role="status">当前可编辑草稿，服务恢复后可获取报价。</small>
-        <!-- Read-only model & fixed output specs -->
-        <div class="spec-summary">
-          <div class="spec-row">
-            <span class="spec-name">{{ specSummaryQuote.modelName }}</span>
-            <span class="spec-badge">{{ specSummaryQuote.badgeText }}</span>
-          </div>
-          <div class="spec-meta tabular-nums">
-            <span>{{ specSummaryQuote.width }} × {{ specSummaryQuote.height }} PNG</span>
-            <span aria-hidden="true">·</span>
-            <span>每次 1 张</span>
-            <span aria-hidden="true">·</span>
-            <span>默认私有保存</span>
-          </div>
-        </div>
-
-        <!-- Quote error when logged in (P1-1) -->
-        <div
-          v-if="authStore.isLoggedIn && currentModelQuoteError"
-          class="notice-banner warning quote-error-banner"
-          role="alert"
-        >
-          <span>{{ currentModelQuoteError }}</span>
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            :disabled="creationStore.quoteLoading"
-            @click="handleRetryQuote"
-          >
-            {{ creationStore.quoteLoading ? '获取中…' : '重查报价' }}
-          </button>
-        </div>
-
-        <!-- Price changed banner (409 PRICE_CHANGED or refreshed quote diff) -->
-        <div v-if="priceChangedNotice" class="notice-banner warning" role="alert">
-          <div>
-            <strong>价格已更新，请确认后继续</strong>
-            <div class="price-diff tabular-nums">
-              原报价 {{ priceChangedNotice.oldCost }} 点 → 最新报价 {{ priceChangedNotice.newCost }} 点
+          <!-- Price changed banner (409 PRICE_CHANGED or refreshed quote diff) -->
+          <div v-if="priceChangedNotice" class="notice-banner warning" role="alert">
+            <div>
+              <strong>价格已更新，请确认后继续</strong>
+              <div class="price-diff tabular-nums">
+                原报价 {{ priceChangedNotice.oldCost }} 点 → 最新报价 {{ priceChangedNotice.newCost }} 点
+              </div>
             </div>
+            <button type="button" class="btn btn-secondary btn-sm" @click="confirmUpdatedPrice">
+              确认新报价
+            </button>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" @click="confirmUpdatedPrice">
-            确认新报价
-          </button>
+
+          <!-- Inline errors -->
+          <div v-if="inlineError || capabilityRefreshNeeded" class="notice-banner danger" role="alert">
+            <span>{{ inlineError || '请重新查询模型能力，再确认生成。' }}</span>
+            <button v-if="capabilityRefreshNeeded" type="button" class="btn btn-secondary btn-sm"
+              :disabled="capabilityLoading" @click="loadCapabilities(true)">重新查询模型能力</button>
+          </div>
         </div>
 
-        <!-- Inline errors -->
-        <div v-if="inlineError || capabilityRefreshNeeded" class="notice-banner danger" role="alert">
-          <span>{{ inlineError || '请重新查询模型能力，再确认生成。' }}</span>
-          <button v-if="capabilityRefreshNeeded" type="button" class="btn btn-secondary btn-sm"
-            :disabled="capabilityLoading" @click="loadCapabilities(true)">重新查询模型能力</button>
-        </div>
-
-        <!-- Credit state & primary CTA -->
+        <!-- Pinned Credit Summary & Primary CTA -->
         <div class="submit-section">
+          <div v-if="hasVerifiedQuote && displayedQuote" class="quote-summary-row">
+            <span class="quote-summary-label">本次预估消耗</span>
+            <strong class="quote-summary-cost tabular-nums">{{ displayedQuote.costCredits }} 点</strong>
+          </div>
           <div class="cost-hint">
             <template v-if="!authStore.isLoggedIn">
               <span>当前未登录。写好描述后登录，系统会保留你的输入内容。</span>
@@ -830,7 +858,7 @@ function statusMeta(status: ApiTaskView['status']): {
             </template>
             <template v-else>
               <span class="tabular-nums">
-                本次冻结 {{ displayedQuote!.costCredits }} 点，成功后从冻结中扣除，失败或取消自动返还。
+                本次冻结 {{ displayedQuote!.costCredits }} 点<template v-if="availableCredits !== null"> · 冻结后可用 {{ Math.max(0, availableCredits - displayedQuote!.costCredits) }} 点</template> · 失败或取消自动返还
               </span>
             </template>
           </div>
@@ -891,24 +919,46 @@ function statusMeta(status: ApiTaskView['status']): {
         </div>
       </section>
 
-      <!-- Right: Large Square Preview Stage -->
-      <section ref="previewStageRef" class="preview-column panel" aria-label="本次创作预览">
+      <!-- Left (via grid-area): Recraft Light Micro-Dot Canvas Stage -->
+      <section ref="previewStageRef" class="preview-column studio-dot-canvas" aria-label="本次创作预览">
         <div class="preview-header">
           <div class="preview-title-wrap">
-            <h1 class="section-title">本次创作</h1>
+            <PhImageSquare :size="17" aria-hidden="true" class="stage-head-icon" />
+            <h1 class="stage-title">{{ reference?.title ?? creationStore.currentApp.title }}</h1>
+            <span class="preview-ratio mono tabular-nums">{{ specSummaryQuote.width }} × {{ specSummaryQuote.height }}</span>
             <span v-if="activeTask" class="status-badge" :class="statusMeta(activeTask.status).tone">
               {{ statusMeta(activeTask.status).label }}
             </span>
-            <span v-else class="status-badge neutral">示例预览</span>
+            <span v-else class="stage-ref-tag">参考图预览</span>
           </div>
-          <div class="preview-ratio tabular-nums">
-            <span>1:1</span>
-            <span aria-hidden="true">·</span>
-            <span>768 × 768</span>
+          <div class="stage-zoom-tools" role="group" aria-label="画布缩放控制">
+            <div class="zoom-capsule">
+              <button type="button" class="zoom-cap-btn" aria-label="缩小画布" :disabled="zoom <= 75" @click="stepZoom(-25)">
+                <PhMinus :size="14" />
+              </button>
+              <button type="button" class="zoom-cap-scale mono tabular-nums" aria-label="恢复原始大小" @click="resetZoom">
+                {{ zoom }}%
+              </button>
+              <button type="button" class="zoom-cap-btn" aria-label="放大画布" :disabled="zoom >= 200" @click="stepZoom(25)">
+                <PhPlus :size="14" />
+              </button>
+            </div>
+            <button
+              v-if="(!activeTask && cover) || (activeTask?.status === 'SUCCEEDED' && activeAssetId)"
+              type="button"
+              class="stage-expand-btn"
+              aria-label="全图预览"
+              @click="lightboxOpen = true"
+            >
+              <PhArrowsOutSimple :size="15" />
+            </button>
           </div>
         </div>
 
-        <TaskProgress v-if="activeTask" :task="activeTask" />
+        <div v-if="activeTask" class="stage-progress-wrap">
+          <TaskProgress :task="activeTask" />
+        </div>
+
         <div class="stage-frame">
           <!-- Idle: clearly labeled Example artwork -->
           <div v-if="!activeTask" class="stage-square" :class="{ 'with-reference': reference }">
@@ -917,27 +967,25 @@ function statusMeta(status: ApiTaskView['status']): {
               :src="cover"
               :alt="reference?.title ?? creationStore.currentApp.title"
               class="stage-image sample-image"
+              :style="{ transform: `scale(${zoom / 100})` }"
             />
             <div v-else class="stage-empty-placeholder">示例画面</div>
-            <div class="stage-overlay-pill">参考图 · {{ reference?.title ?? creationStore.currentApp.title }}</div>
-            <div class="stage-sample-caption">
-              <template v-if="specSummaryQuote.modelId === '301'">本地演示只生成渐变几何图案，用于体验扣点和交付流程。</template>
-              <template v-else>仅作构图参考。模型根据文字生成新图，不会收到这张图片。</template>
-            </div>
           </div>
 
           <!-- SUCCEEDED -->
           <div v-else-if="activeTask.status === 'SUCCEEDED' && activeAssetId" class="stage-square">
-            <PrivateImage
-              :asset-id="activeAssetId"
-              alt="已生成的创作作品"
-              fit="contain"
-            />
-            <div class="stage-overlay-pill dark">已保存为私有作品</div>
+            <div class="zoom-canvas-inner" :style="{ transform: `scale(${zoom / 100})` }">
+              <PrivateImage
+                :asset-id="activeAssetId"
+                alt="已生成的创作作品"
+                fit="contain"
+              />
+            </div>
+            <div class="stage-overlay-pill delivered">已保存为私有作品</div>
           </div>
 
           <!-- QUEUED -->
-          <div v-else-if="activeTask.status === 'QUEUED'" class="stage-square">
+          <div v-else-if="activeTask.status === 'QUEUED'" class="stage-square state-surface">
             <div class="stage-state-box">
               <PhClockCountdown :size="36" weight="duotone" class="state-icon warning" />
               <h3>排队中，已冻结 {{ activeTask.costCredits }} 点算力</h3>
@@ -960,21 +1008,21 @@ function statusMeta(status: ApiTaskView['status']): {
           <!-- SUBMITTING / RUNNING -->
           <div
             v-else-if="activeTask.status === 'SUBMITTING' || activeTask.status === 'RUNNING'"
-            class="stage-square"
+            class="stage-square state-surface"
           >
             <div class="stage-state-box">
               <PhSpinnerGap :size="36" class="state-icon info icon-spin" />
               <h3>{{ activeTask.status === 'SUBMITTING' ? '正在提交生成通道' : '正在生成作品' }}</h3>
-              <p>已进入生成阶段，无法取消。你可以离开此页，稍后在「任务与作品」中查看结果。</p>
+              <p>已进入生成阶段，无法取消。你可以离开此页，稍后在「任务中心」中查看结果。</p>
               <div class="state-meta mono">任务号 {{ activeTask.taskId }}</div>
               <div class="state-actions">
-                <RouterLink to="/library" class="btn btn-secondary">前往任务与作品</RouterLink>
+                <RouterLink to="/library" class="btn btn-secondary">前往任务中心</RouterLink>
               </div>
             </div>
           </div>
 
           <!-- DELIVERING -->
-          <div v-else-if="activeTask.status === 'DELIVERING'" class="stage-square">
+          <div v-else-if="activeTask.status === 'DELIVERING'" class="stage-square state-surface">
             <div class="stage-state-box">
               <PhSpinnerGap :size="36" class="state-icon info icon-spin" />
               <h3>图片已生成，正在保存</h3>
@@ -984,7 +1032,7 @@ function statusMeta(status: ApiTaskView['status']): {
           </div>
 
           <!-- UNKNOWN -->
-          <div v-else-if="activeTask.status === 'UNKNOWN'" class="stage-square">
+          <div v-else-if="activeTask.status === 'UNKNOWN'" class="stage-square state-surface">
             <div class="stage-state-box">
               <PhInfo :size="36" weight="duotone" class="state-icon warning" />
               <h3>正在核对生成结果，算力暂时冻结</h3>
@@ -1000,12 +1048,12 @@ function statusMeta(status: ApiTaskView['status']): {
           </div>
 
           <!-- FAILED / CANCELLED -->
-          <div v-else class="stage-square">
+          <div v-else class="stage-square state-surface">
             <div class="stage-state-box">
               <PhXCircle :size="36" weight="duotone" class="state-icon danger" />
               <h3>{{ activeTask.status === 'CANCELLED' ? '任务已取消' : '生成未完成' }}</h3>
               <p>
-                {{ activeTask.status === 'CANCELLED' ? '你已取消本次排队' : '任务未能完成出图' }}，已返还 {{ activeTask.costCredits }} 点至可用余额。左侧描述仍为你保留。
+                {{ activeTask.status === 'CANCELLED' ? '你已取消本次排队' : '任务未能完成出图' }}，已返还 {{ activeTask.costCredits }} 点至可用余额。右侧描述仍为你保留。
               </p>
               <div class="state-meta mono">任务号 {{ activeTask.taskId }}</div>
               <div class="state-actions">
@@ -1017,32 +1065,31 @@ function statusMeta(status: ApiTaskView['status']): {
           </div>
         </div>
 
-        <!-- Stage Footer Actions -->
-        <div class="preview-footer">
-          <template v-if="activeTask?.status === 'SUCCEEDED' && activeAssetId">
+        <div v-if="activeTask" class="preview-footer">
+          <template v-if="activeTask.status === 'SUCCEEDED' && activeAssetId">
             <div class="preview-footer-info">
-              <span>作品已私密保存，消耗 {{ activeTask.costCredits }} 点（已从冻结中扣除）。</span>
+              <span>已私密保存 · 消耗 {{ activeTask.costCredits }} 点</span>
             </div>
             <div class="preview-footer-actions">
               <button
                 type="button"
-                class="btn btn-primary"
+                class="btn btn-primary btn-sm"
                 :disabled="downloading"
                 @click="handleDownloadPng"
               >
-                <PhDownloadSimple :size="16" weight="bold" />
+                <PhDownloadSimple :size="15" weight="bold" />
                 <span>{{ downloading ? '准备下载…' : '下载 PNG' }}</span>
               </button>
               <RouterLink
                 :to="{ path: `/works/${activeAssetId}`, query: { fromTask: activeTask.taskId } }"
-                class="btn btn-secondary"
+                class="btn btn-secondary btn-sm"
               >
-                <PhShareNetwork :size="16" />
+                <PhShareNetwork :size="15" />
                 <span>管理分享</span>
               </RouterLink>
             </div>
           </template>
-          <template v-else-if="activeTask">
+          <template v-else>
             <div class="preview-footer-info tabular-nums">
               <span>
                 <template v-if="activeTask.status === 'FAILED' || activeTask.status === 'CANCELLED'">
@@ -1052,71 +1099,56 @@ function statusMeta(status: ApiTaskView['status']): {
                   已冻结 {{ activeTask.costCredits }} 点
                 </template>
               </span>
-              <span aria-hidden="true">·</span>
-              <span>刷新页面后仍可在最近任务中找回</span>
-            </div>
-          </template>
-          <template v-else>
-            <div class="preview-footer-info">
-              <span>写下画面描述并确认生成后，可在这里查看进度和作品。</span>
             </div>
           </template>
         </div>
+
+        <!-- Docked White Bottom Recent Creations Strip (matches Proposal 1 Screen 03) -->
+        <section class="recent-section" aria-label="最近任务">
+          <div class="recent-bar-left">
+            <span class="recent-label">最近单图创作</span>
+            <div v-if="!authStore.isLoggedIn" class="recent-inline-empty">
+              登录后可查看最近任务与已出图作品
+            </div>
+            <div v-else-if="creationStore.tasksLoading" class="recent-inline-empty">
+              正在加载最近创作…
+            </div>
+            <div v-else-if="recentStripTasks.length === 0" class="recent-inline-empty">
+              还没有创作记录，写下描述开始第一张作品
+            </div>
+            <div v-else class="recent-strip">
+              <button
+                v-for="task in recentStripTasks"
+                :key="task.taskId"
+                type="button"
+                class="recent-tile"
+                :class="{ selected: task.taskId === creationStore.activeTaskId }"
+                :title="`${formatTaskDisplayTitle(task)} · ${task.costCredits} 点`"
+                @click="selectTask(task.taskId)"
+              >
+                <div class="recent-thumb">
+                  <PrivateImage
+                    v-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId"
+                    :asset-id="task.assets[0].assetId"
+                    :alt="formatTaskDisplayTitle(task)"
+                    fit="cover"
+                    compact
+                  />
+                  <span v-else class="recent-status-dot" :class="statusMeta(task.status).tone" :title="statusMeta(task.status).label">
+                    {{ statusMeta(task.status).label.slice(0, 2) }}
+                  </span>
+                </div>
+              </button>
+            </div>
+          </div>
+
+          <RouterLink to="/library" class="view-all-link">
+            查看全部任务
+            <PhArrowRight :size="14" />
+          </RouterLink>
+        </section>
       </section>
     </div>
-
-    <!-- Bottom Recent Tasks Strip -->
-    <section class="recent-section panel" aria-label="最近任务">
-      <div class="recent-head">
-        <div class="recent-title-wrap">
-          <h2 class="section-title">最近任务</h2>
-          <span class="recent-sub">选中新任务时，旧作品会自动留在最近任务中</span>
-        </div>
-        <RouterLink to="/library" class="view-all-link">
-          查看更多
-          <PhArrowRight :size="15" />
-        </RouterLink>
-      </div>
-
-      <div v-if="!authStore.isLoggedIn" class="recent-empty">
-        登录后可查看你的最近创作任务与已出图作品。
-      </div>
-      <div v-else-if="creationStore.tasksLoading" class="recent-empty">
-        正在加载最近创作任务…
-      </div>
-      <div v-else-if="recentStripTasks.length === 0" class="recent-empty">
-        还没有创作记录。写一句画面描述，生成你的第一张作品。
-      </div>
-      <div v-else class="recent-strip">
-        <button
-          v-for="task in recentStripTasks"
-          :key="task.taskId"
-          type="button"
-          class="recent-tile"
-          :class="{ selected: task.taskId === creationStore.activeTaskId }"
-          @click="selectTask(task.taskId)"
-        >
-          <div class="recent-thumb">
-            <PrivateImage
-              v-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId"
-              :asset-id="task.assets[0].assetId"
-              :alt="formatWorkDisplayName(task.createdAt)"
-              fit="cover"
-              compact
-            />
-            <div v-else class="recent-placeholder">
-              <span class="status-badge" :class="statusMeta(task.status).tone">
-                {{ statusMeta(task.status).label }}
-              </span>
-            </div>
-          </div>
-          <div class="recent-meta">
-            <span class="recent-name">{{ formatWorkDisplayName(task.createdAt) }}</span>
-            <span class="recent-cost tabular-nums">{{ task.costCredits }} 点</span>
-          </div>
-        </button>
-      </div>
-    </section>
 
     <ConfirmModal
       :open="replaceModalOpen"
@@ -1127,18 +1159,49 @@ function statusMeta(status: ApiTaskView['status']): {
       @confirm="confirmReplaceExample"
       @cancel="replaceModalOpen = false"
     />
+
+    <Teleport to="body">
+      <div
+        v-if="lightboxOpen"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="全图预览"
+        @click.self="lightboxOpen = false"
+        @keydown.esc="lightboxOpen = false"
+      >
+        <div class="modal-card lightbox-card">
+          <div class="lightbox-head">
+            <h3>{{ activeTask ? formatTaskDisplayTitle(activeTask) : reference?.title ?? creationStore.currentApp.title }}</h3>
+            <button type="button" class="stage-ico-btn" aria-label="关闭全图预览" @click="lightboxOpen = false">
+              <PhX :size="18" />
+            </button>
+          </div>
+          <div class="lightbox-body">
+            <PrivateImage
+              v-if="activeTask?.status === 'SUCCEEDED' && activeAssetId"
+              :asset-id="activeAssetId"
+              alt="全图作品预览"
+              fit="contain"
+            />
+            <img v-else-if="cover" :src="cover" :alt="reference?.title ?? creationStore.currentApp.title" class="lightbox-img" />
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </main>
 </template>
 
 <style scoped>
-.browse-inspiration { color: var(--brand-primary); font-size: 14px; align-self: flex-start; }
-.browse-inspiration:hover { text-decoration: underline; }
 .workbench-page {
-  padding-top: var(--space-6);
+  max-width: none;
+  padding: 0;
+  min-width: 0;
+  overflow-x: clip;
 }
 
 .bg-complete-bar {
-  margin-bottom: var(--space-4);
+  margin: 12px 20px 0;
   align-items: center;
 }
 
@@ -1155,18 +1218,38 @@ function statusMeta(status: ApiTaskView['status']): {
   flex-shrink: 0;
 }
 
+/* Proposal 1 Screen 03: Recraft Light Studio Split (Left dot canvas, Right crisp white inspector) */
 .workbench-grid {
   display: grid;
-  grid-template-columns: 384px minmax(0, 1fr);
-  gap: var(--space-6);
-  align-items: start;
+  grid-template-columns: minmax(0, 1fr) 372px;
+  grid-template-areas: 'stage inspector';
+  height: calc(100dvh - var(--nav-height) - var(--preview-banner-h, 0px));
+  min-height: 600px;
+  align-items: stretch;
+  overflow: hidden;
+  max-width: 100%;
 }
 
+/* Right White Inspector */
 .editor-column {
-  padding: var(--space-6);
+  grid-area: inspector;
+  background: var(--bg-surface);
+  box-shadow: inset 1px 0 0 var(--border-default);
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  height: 100%;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.editor-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
 }
 
 .pending-recovery-box {
@@ -1206,10 +1289,43 @@ function statusMeta(status: ApiTaskView['status']): {
   margin-top: 2px;
 }
 
+.mode-picker {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  background: var(--bg-subtle);
+  border-radius: 11px;
+  text-align: center;
+  font-size: 13.5px;
+}
+
+.mode-tab {
+  min-height: 34px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 550;
+  color: var(--text-muted);
+  transition: color var(--transition-fast), background-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.mode-tab:hover {
+  color: var(--text-primary);
+}
+
+.mode-tab.active {
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.07);
+}
+
 .editor-top {
   display: flex;
   flex-direction: column;
-  gap: var(--space-4);
+  gap: 12px;
 }
 
 .prompt-label-row {
@@ -1222,22 +1338,29 @@ function statusMeta(status: ApiTaskView['status']): {
 .text-action-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
+  gap: 4px;
+  padding: 3px 7px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--brand-primary);
-  font-size: 13px;
-  font-weight: 500;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: color var(--transition-fast), background-color var(--transition-fast);
 }
 
 .text-action-btn:hover {
-  background: var(--brand-soft);
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+
+.text-action-btn.muted {
+  color: var(--text-muted);
 }
 
 .prompt-textarea {
-  min-height: 135px;
+  min-height: 140px;
+  resize: none;
 }
 
 .prompt-foot {
@@ -1245,6 +1368,23 @@ function statusMeta(status: ApiTaskView['status']): {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.prompt-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.browse-inspiration {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.browse-inspiration:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
 }
 
 .char-count {
@@ -1258,12 +1398,20 @@ function statusMeta(status: ApiTaskView['status']): {
   font-weight: 600;
 }
 
+.status-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Light Model Engine Card */
 .spec-summary {
-  padding-top: var(--space-4);
-  border-top: 1px solid var(--border-subtle);
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 9px;
 }
 
 .spec-row {
@@ -1275,16 +1423,17 @@ function statusMeta(status: ApiTaskView['status']): {
 }
 
 .spec-name {
-  font-size: 14px;
-  font-weight: 500;
+  font-size: 13.5px;
+  font-weight: 650;
   color: var(--text-primary);
 }
 
 .spec-badge {
-  font-size: 12px;
-  color: var(--text-secondary);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tone-success-text);
+  background: var(--tone-success-bg);
+  border: 1px solid var(--tone-success-border);
   padding: 2px 8px;
   border-radius: var(--radius-pill);
 }
@@ -1292,9 +1441,19 @@ function statusMeta(status: ApiTaskView['status']): {
 .spec-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--text-muted);
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.spec-pill {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  padding: 3px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
 }
 
 .quote-error-banner {
@@ -1306,82 +1465,230 @@ function statusMeta(status: ApiTaskView['status']): {
   font-size: 13px;
 }
 
+/* Pinned Bottom Quote & Primary Charcoal CTA */
 .submit-section {
-  padding-top: var(--space-4);
+  flex-shrink: 0;
+  padding: 14px 20px 18px;
   border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+}
+
+.quote-summary-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.quote-summary-label {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.quote-summary-cost {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.02em;
 }
 
 .cost-hint {
-  font-size: 13px;
-  color: var(--text-secondary);
+  font-size: 12px;
+  color: var(--text-muted);
   line-height: 1.5;
 }
 
 .shortfall-text {
   color: var(--tone-warning-text);
-  font-weight: 500;
+  font-weight: 550;
 }
 
-/* Right Preview Column */
+/* Left Light Micro-Dot Canvas Stage */
 .preview-column {
-  padding: var(--space-6);
+  grid-area: stage;
   display: flex;
   flex-direction: column;
-  gap: var(--space-5);
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .preview-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 12px;
+  padding: 14px 24px 8px;
 }
 
 .preview-title-wrap {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.stage-head-icon {
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.stage-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .preview-ratio {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.stage-ref-tag {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.preview-title-wrap .status-badge {
+  flex-shrink: 0;
+}
+
+/* Floating White Capsule Zoom Bar */
+.stage-zoom-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.zoom-capsule {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--text-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  box-shadow: 0 2px 6px rgba(24, 24, 27, 0.04);
+  overflow: hidden;
+}
+
+.zoom-cap-btn,
+.zoom-cap-scale {
+  min-height: 34px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--transition-fast);
+}
+
+.zoom-cap-btn {
+  width: 32px;
+}
+
+.zoom-cap-scale {
+  padding: 0 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.zoom-cap-btn:hover:not(:disabled),
+.zoom-cap-scale:hover {
+  background: var(--bg-subtle);
+}
+
+.zoom-cap-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.stage-expand-btn,
+.stage-ico-btn {
+  width: 34px;
+  min-height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 2px 6px rgba(24, 24, 27, 0.04);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.stage-expand-btn:hover,
+.stage-ico-btn:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+
+.stage-progress-wrap {
+  padding: 4px 24px 0;
 }
 
 .stage-frame {
-  display: flex;
-  justify-content: center;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  padding: var(--space-5);
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 14px 24px;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .stage-square {
   position: relative;
-  width: 100%;
-  max-width: 520px;
+  width: min(78%, 490px, calc(100dvh - 300px));
+  max-height: 100%;
   aspect-ratio: 1 / 1;
-  border-radius: var(--radius-md);
+  border-radius: 16px;
   background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid rgba(24, 24, 27, 0.08);
+  box-shadow: 0 22px 48px rgba(24, 24, 27, 0.13), 0 2px 6px rgba(24, 24, 27, 0.05);
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
+.stage-square.state-surface {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-md);
+}
+
+.zoom-canvas-inner {
+  width: 100%;
+  height: 100%;
+  transition: transform 200ms var(--ease-out);
+}
+
 .stage-image {
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  background: var(--bg-surface);
+  object-fit: cover;
+  background: var(--bg-subtle);
+  transition: transform 200ms var(--ease-out);
 }
 
 .stage-empty-placeholder {
@@ -1389,50 +1696,26 @@ function statusMeta(status: ApiTaskView['status']): {
   font-size: 14px;
 }
 
-.with-reference { background: #f0eff7; }
-.with-reference .sample-image { background-color: transparent; }
-.with-reference .stage-sample-caption { bottom: 8px; }
-@media (max-width: 520px) {
-  .with-reference { flex-direction: column; aspect-ratio: auto; }
-  .with-reference .sample-image { height: auto; max-height: 48vh; }
-  .with-reference .stage-sample-caption { position: static; margin: 6px; }
-}
-
 .stage-overlay-pill {
   position: absolute;
-  top: 12px;
-  left: 12px;
+  left: 14px;
+  bottom: 14px;
   padding: 5px 11px;
-  border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.92);
-  border: 1px solid var(--border-subtle);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-primary);
+  border-radius: 8px;
+  background: rgba(24, 24, 27, 0.72);
+  backdrop-filter: blur(8px);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: #ffffff;
 }
 
-.stage-overlay-pill.dark {
-  background: rgba(24, 32, 43, 0.78);
-  border-color: transparent;
-  color: #FFFFFF;
-}
-
-.stage-sample-caption {
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 12px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid var(--border-subtle);
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.5;
+.stage-overlay-pill.delivered {
+  background: rgba(4, 120, 87, 0.88);
+  color: #ffffff;
 }
 
 .stage-state-box {
-  padding: var(--space-8);
+  padding: var(--space-6);
   text-align: center;
   display: flex;
   flex-direction: column;
@@ -1444,28 +1727,20 @@ function statusMeta(status: ApiTaskView['status']): {
 .stage-state-box h3 {
   margin: 4px 0 0;
   font-size: 17px;
-  font-weight: 600;
+  font-weight: 650;
   color: var(--text-primary);
 }
 
 .stage-state-box p {
   margin: 0;
-  font-size: 14px;
+  font-size: 13.5px;
   color: var(--text-secondary);
   line-height: 1.6;
 }
 
-.state-icon.info {
-  color: var(--brand-primary);
-}
-
-.state-icon.warning {
-  color: var(--tone-warning-text);
-}
-
-.state-icon.danger {
-  color: var(--tone-danger-text);
-}
+.state-icon.info { color: var(--tone-info-text); }
+.state-icon.warning { color: var(--tone-warning-text); }
+.state-icon.danger { color: var(--tone-danger-text); }
 
 .state-meta {
   font-size: 12px;
@@ -1483,13 +1758,21 @@ function statusMeta(status: ApiTaskView['status']): {
   gap: 10px;
 }
 
+.stage-caption-line {
+  padding: 0 24px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .preview-footer {
-  padding-top: var(--space-4);
+  padding: 10px 24px;
   border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: 12px;
   flex-wrap: wrap;
 }
 
@@ -1497,75 +1780,68 @@ function statusMeta(status: ApiTaskView['status']): {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-secondary);
 }
 
 .preview-footer-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
-/* Recent Tasks Strip */
+/* Docked White Bottom Recent Creations Bar (Proposal 1 Screen 03) */
 .recent-section {
-  margin-top: var(--space-6);
-  padding: var(--space-5) var(--space-6);
-}
-
-.recent-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: var(--space-4);
+  gap: 16px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
 }
 
-.recent-title-wrap {
+.recent-bar-left {
   display: flex;
-  align-items: baseline;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.recent-sub {
-  font-size: 13px;
-  color: var(--text-muted);
-}
-
-.view-all-link {
-  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--brand-primary);
+  gap: 14px;
+  min-width: 0;
+  flex: 1;
+}
+
+.recent-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.view-all-link:hover {
-  text-decoration: underline;
-}
-
-.recent-empty {
-  padding: 20px 0 8px;
-  font-size: 14px;
+.recent-inline-empty {
+  font-size: 12.5px;
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .recent-strip {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: var(--space-3);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 0;
 }
 
 .recent-tile {
-  padding: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  width: 48px;
+  height: 48px;
+  padding: 2px;
+  border: 1.5px solid var(--border-default);
+  border-radius: 10px;
   background: var(--bg-surface);
+  flex-shrink: 0;
   overflow: hidden;
-  text-align: left;
   transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
@@ -1575,70 +1851,162 @@ function statusMeta(status: ApiTaskView['status']): {
 
 .recent-tile.selected {
   border-color: var(--brand-primary);
-  box-shadow: 0 0 0 2px rgba(81, 69, 205, 0.14);
+  box-shadow: 0 0 0 1px var(--brand-primary);
 }
 
 .recent-thumb {
-  aspect-ratio: 1 / 1;
+  width: 100%;
+  height: 100%;
+  border-radius: 7px;
   background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
 }
 
-.recent-placeholder {
-  padding: 8px;
+.recent-status-dot {
+  font-size: 10px;
+  font-weight: 650;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--text-secondary);
 }
 
-.recent-meta {
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
+.recent-status-dot.warning { background: var(--tone-warning-bg); color: var(--tone-warning-text); }
+.recent-status-dot.info { background: var(--tone-info-bg); color: var(--tone-info-text); }
+.recent-status-dot.danger { background: var(--tone-danger-bg); color: var(--tone-danger-text); }
+.recent-status-dot.success { background: var(--tone-success-bg); color: var(--tone-success-text); }
 
-.recent-name {
-  font-size: 12px;
-  color: var(--text-primary);
+.view-all-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex-shrink: 0;
 }
 
-.recent-cost {
-  font-size: 11px;
-  color: var(--text-muted);
+.view-all-link:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.history {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.history button:not(.text-action-btn) {
+  font: inherit;
+  font-size: 12.5px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-radius: 8px;
+  padding: 7px 9px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.lightbox-card {
+  max-width: min(820px, 92vw);
+}
+
+.lightbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.lightbox-head h3 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.lightbox-body {
+  padding: 18px 20px 20px;
+}
+
+.lightbox-img {
+  width: 100%;
+  max-height: 70dvh;
+  object-fit: contain;
+  border-radius: 10px;
+  background: var(--bg-subtle);
 }
 
 @media (max-width: 1040px) {
   .workbench-grid {
-    grid-template-columns: 340px minmax(0, 1fr);
-  }
-
-  .recent-strip {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr) 332px;
   }
 }
 
 @media (max-width: 820px) {
   .workbench-grid {
     grid-template-columns: 1fr;
+    grid-template-areas:
+      'stage'
+      'inspector';
+    height: auto;
+    min-height: auto;
+    overflow: visible;
   }
 
-  .editor-column,
-  .preview-column,
-  .recent-section {
-    padding: var(--space-4);
+  .preview-column {
+    height: auto;
+    overflow: visible;
+    grid-template-rows: auto auto auto auto auto;
+  }
+
+  .preview-header {
+    padding: 12px 14px 6px;
+    flex-wrap: nowrap;
+  }
+
+  .stage-ref-tag {
+    display: none;
   }
 
   .stage-frame {
-    padding: var(--space-3);
+    padding: 12px 14px;
   }
 
-  .recent-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .stage-square {
+    width: min(92%, 320px);
+  }
+
+  .recent-section {
+    padding: 10px 14px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+  }
+
+  .editor-column {
+    height: auto;
+    overflow: visible;
+    box-shadow: none;
+    border-top: 1px solid var(--border-default);
+    padding-bottom: calc(var(--mobile-tab-height) + 12px);
+  }
+
+  .editor-scroll {
+    overflow: visible;
+    padding: 16px 14px 12px;
+  }
+
+  .submit-section {
+    padding: 12px 14px 18px;
+  }
+
+  .preview-footer {
+    padding: 10px 14px;
   }
 
   .preview-footer-actions {
@@ -1649,19 +2017,40 @@ function statusMeta(status: ApiTaskView['status']): {
     flex: 1;
   }
 }
-.mode-picker { display:grid; grid-template-columns:1fr 1.25fr; padding:4px; background:#f0eff8; border-radius:12px; text-align:center; font-size:14px; }
-.mode-picker>* { padding:9px 0; }
-.mode-picker strong { color:var(--brand-primary); background:white; border-radius:9px; box-shadow:0 1px 4px #21184713; }
-.mode-picker a:hover { color:var(--brand-primary); }
-.history { display:grid; gap:6px; min-width:0; }
-.history button:not(.text-action-btn) { font:inherit; font-size:13px; border:0; color:var(--text-secondary); background:var(--bg-canvas); border-radius:8px; padding:8px; text-align:left; overflow-wrap:anywhere; }
-.spec-meta { flex-wrap:wrap; }
-.spec-meta span { white-space:nowrap; }
-.editor-column { gap:15px; }
 
-@media(max-width:390px) {
-  .spec-meta { gap:4px; font-size:12px; }
-  .spec-meta span[aria-hidden] { display:none; }
-  .prompt-foot { gap:4px; flex-wrap:wrap; }
+@media (max-width: 520px) {
+  .recent-bar-left {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+
+  .recent-inline-empty {
+    white-space: normal;
+  }
+
+  .preview-ratio {
+    display: none;
+  }
+
+  .zoom-cap-btn {
+    width: 28px;
+    min-height: 30px;
+  }
+
+  .zoom-cap-scale {
+    min-height: 30px;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+
+  .stage-expand-btn {
+    width: 30px;
+    min-height: 30px;
+  }
+
+  .prompt-foot {
+    gap: 6px;
+    flex-wrap: wrap;
+  }
 }
 </style>

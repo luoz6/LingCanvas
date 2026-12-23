@@ -151,7 +151,16 @@ export interface ApiPurchaseHistoryPage {
 export interface ApiPaymentResult {
   orderNo: string
   paymentNo: string
-  status: 'PAID' | 'PAYING' | 'UNKNOWN' | 'CLOSING' | string
+  status: 'PAID' | 'PAYING' | 'UNKNOWN' | 'CLOSING' | 'CLOSED' | string
+  channel?: 'MOCK' | 'ALIPAY_SANDBOX' | string | null
+  payAction?: 'REDIRECT_FORM' | string | null
+  payPayload?: string | null
+}
+
+export interface ApiPaymentChannels {
+  mockEnabled: boolean
+  alipaySandboxEnabled: boolean
+  defaultChannel: 'MOCK' | 'ALIPAY_SANDBOX' | string
 }
 
 export interface LocalPurchaseRecord {
@@ -242,6 +251,14 @@ export interface ApiTaskView {
   costCredits: number
   createdAt: string
   assets: ApiTaskAsset[]
+  batchId?: string | null
+  style?: string | null
+  styleLabel?: string | null
+  reason?: string | null
+  templateId?: string | null
+  templateTitle?: string | null
+  appTitle?: string | null
+  subjectSummary?: string | null
 }
 
 // --- Assets, Sharing & Favorites ---
