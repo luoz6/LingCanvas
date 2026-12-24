@@ -12,7 +12,10 @@ import BusinessShell from '@/components/BusinessShell.vue'
 import CreditsView from '@/views/CreditsView.vue'
 import LibraryView from '@/views/LibraryView.vue'
 import LoginModal from '@/components/LoginModal.vue'
+import PlazaView from '@/views/PlazaView.vue'
+import TemplateWorkbench from '@/views/TemplateWorkbench.vue'
 import WelcomeView from '@/views/WelcomeView.vue'
+import { useBatchDraftStore } from '@/stores/batchDraft'
 
 const session = { userId: '42', code: 'test', token: 'tok', mobile: '13800000042', maskedLabel: '138****0042' }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
@@ -252,19 +255,21 @@ describe('V2 Redesign Constraints & Acceptance Tests', () => {
     partialWrapper.unmount()
   })
 
-  it('Task Center Kanban filters attention items and links failed task to isolated requote', async () => {
+  it('Task Center separates CANCELLED from attention, sorts failed first, and toggles Kanban', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
     const auth = useAuthStore()
     auth.init()
     auth.session = session
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
-      json([
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).startsWith('/api/batches')) return json({ items: [], nextCursor: null })
+      return json([
         { taskId: '1', status: 'RUNNING', costCredits: 10, createdAt: '2026-12-23T08:00:00Z', assets: [], subjectSummary: '星海孤帆', styleLabel: '赛博都市' },
         { taskId: '2', status: 'FAILED', costCredits: 10, createdAt: '2026-12-23T08:01:00Z', assets: [], subjectSummary: '星海孤帆', styleLabel: '青山晨雾', reason: 'PROVIDER_FAILED' },
-        { taskId: '3', status: 'SUCCEEDED', costCredits: 10, createdAt: '2026-12-23T08:02:00Z', assets: [{ assetId: '91', imageIndex: 0, mediaType: 'image/png' }], subjectSummary: '星海孤帆', styleLabel: '梦幻星河' }
+        { taskId: '3', status: 'SUCCEEDED', costCredits: 10, createdAt: '2026-12-23T08:02:00Z', assets: [{ assetId: '91', imageIndex: 0, mediaType: 'image/png' }], subjectSummary: '星海孤帆', styleLabel: '梦幻星河' },
+        { taskId: '4', status: 'CANCELLED', costCredits: 10, createdAt: '2026-12-23T08:03:00Z', assets: [], subjectSummary: '星海孤帆', styleLabel: '雪山晴光' }
       ])
-    )
+    })
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -278,15 +283,32 @@ describe('V2 Redesign Constraints & Acceptance Tests', () => {
       global: { plugins: [pinia, router], stubs: { Teleport: true, PrivateImage: true } }
     })
     await flushPromises()
+
+    // Default V2 list view: failed sorted first, CANCELLED separated into its own filter pill
+    const rows = wrapper.findAll('.taskline')
+    expect(rows).toHaveLength(4)
+    expect(rows[0].text()).toContain('星海孤帆 · 青山晨雾')
+    expect(wrapper.findAll('.filter-pills button')).toHaveLength(5)
+    expect(wrapper.findAll('.filter-pills button')[2].text()).toContain('需关注 1')
+    expect(wrapper.findAll('.filter-pills button')[4].text()).toContain('已取消 1')
+
+    // Filter to 需关注 -> only FAILED task (never CANCELLED)
+    await wrapper.findAll('.filter-pills button')[2].trigger('click')
+    expect(wrapper.findAll('.taskline')).toHaveLength(1)
+    expect(wrapper.text()).toContain('星海孤帆 · 青山晨雾')
+    expect(wrapper.text()).toContain('重新报价')
+    expect(wrapper.text()).not.toContain('雪山晴光')
+
+    // Switch to Kanban board view -> shows 3 lanes on "全部" and 1 lane when filtered
+    await wrapper.findAll('.filter-pills button')[0].trigger('click')
+    await wrapper.findAll('.view-switcher button')[2].trigger('click')
     expect(wrapper.findAll('.kanban-lane')).toHaveLength(3)
     await wrapper.findAll('.filter-pills button')[2].trigger('click')
     expect(wrapper.findAll('.kanban-lane')).toHaveLength(1)
-    expect(wrapper.text()).toContain('星海孤帆 · 青山晨雾')
-    expect(wrapper.text()).toContain('重新报价')
     wrapper.unmount()
   })
 
-  it('Welcome page isolates product showcase from app rail/balance chrome and enters /plaza', async () => {
+  it('Welcome page isolates product showcase from app rail/balance chrome and switches magnolia styles', async () => {
     const router = createRouter({
       history: createMemoryHistory(),
       routes: [
@@ -295,13 +317,159 @@ describe('V2 Redesign Constraints & Acceptance Tests', () => {
       ]
     })
     await router.push('/')
-    const wrapper = mount(WelcomeView, { global: { plugins: [router] } })
+    const wrapper = mount(WelcomeView, { global: { plugins: [router], stubs: { Teleport: true } } })
     expect(wrapper.find('.studio-rail').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('可用算力')
     expect(wrapper.find('a[href="/plaza"]').exists()).toBe(true)
-    await wrapper.findAll('.theme-switcher button')[1].trigger('click')
-    expect(wrapper.text()).toContain('自然侧光')
+    await wrapper.findAll('.flips button')[1].trigger('click')
+    expect(wrapper.get('.sign').text()).toContain('02')
+    await wrapper.get('.inklink').trigger('click')
+    expect(wrapper.find('input.bloom-range[type="range"]').exists()).toBe(true)
     wrapper.unmount()
+  })
+
+  it('Plaza V2 preserves user prompt on topic switch, maps live template IDs, supports undo, and never truncates over-80 drafts', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('/api/templates')) {
+        return json({
+          items: [
+            {
+              templateId: '1001',
+              appId: '102',
+              version: 2,
+              title: '商品场景',
+              cover: '/samples/styles/daylight.webp',
+              fields: [{ key: 'subject', label: '主体', required: true, maxLength: 80 }],
+              styles: [{ key: 'daylight', label: '自然侧光', description: '柔光', image: '/samples/styles/daylight.webp' }],
+              recommended: ['daylight'],
+              example: { description: '白瓷杯', fields: { subject: '白瓷杯' }, source: 'STYLE_REFERENCE' },
+              modelIds: ['301']
+            },
+            {
+              templateId: '1004',
+              appId: '101',
+              version: 1,
+              title: '风景壁纸',
+              cover: '/samples/styles/galaxy.webp',
+              fields: [{ key: 'subject', label: '主体', required: true, maxLength: 80 }],
+              styles: [{ key: 'sunny', label: '晴空治愈', description: '晴空', image: '/samples/styles/sunny.webp' }],
+              recommended: ['sunny'],
+              example: { description: '孤帆', fields: { subject: '孤帆' }, source: 'STYLE_REFERENCE' },
+              modelIds: ['301']
+            }
+          ]
+        })
+      }
+      return json({ items: [] })
+    })
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/plaza', name: 'plaza', component: PlazaView },
+        { path: '/create', name: 'create', component: { template: '<div />' } },
+        { path: '/:pathMatch(.*)*', component: { template: '<div />' } }
+      ]
+    })
+    await router.push('/plaza')
+    const wrapper = mount(PlazaView, {
+      global: { plugins: [pinia, router], stubs: { Teleport: true, InspirationGallery: true, TemplateGallery: true } }
+    })
+    await flushPromises()
+
+    // User types custom text -> switching topic to 风景壁纸 must NOT overwrite draft
+    const input = wrapper.get('#plaza-prompt')
+    await input.setValue('我自己的原创构图')
+    const landscapeBtn = wrapper.findAll('.topic-pill').find((b) => b.text().trim() === '风景壁纸')!
+    await landscapeBtn.trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toBe('我自己的原创构图')
+
+    // Fill example + undo restores original user text
+    await wrapper.get('.idea-btn').trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toContain('湖面')
+    await wrapper.get('.hint-link').trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toBe('我自己的原创构图')
+
+    // Submit -> routes to exact live templateId 1004 WITHOUT putting draft text in URL query!
+    await wrapper.get('form.composer-entry').trigger('submit')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/create')
+    expect(router.currentRoute.value.query.templateId).toBe('1004')
+    expect(router.currentRoute.value.query.draft).toBeUndefined()
+    expect(useBatchDraftStore().composerHandoff?.text).toBe('我自己的原创构图')
+    wrapper.unmount()
+
+    // TemplateWorkbench receives >80 char handoff and NEVER silently truncates it
+    const longText = '一'.repeat(95)
+    useBatchDraftStore().setComposerHandoff({ templateId: '1004', text: longText }, '')
+    const wb = mount(TemplateWorkbench, {
+      props: { templateId: '1004' },
+      global: { plugins: [pinia, router], stubs: { Teleport: true } }
+    })
+    await flushPromises()
+    expect((wb.get('textarea').element as HTMLTextAreaElement).value).toBe(longText)
+    expect(wb.text()).toContain('原文已保留')
+    wb.unmount()
+  })
+
+  it('CreditsView unifies package price with live campaign and blocks silent fallback when campaign expires', async () => {
+    const start = Date.parse('2026-12-23T08:00:00Z')
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(start + 1000)
+    const pkg = { packageId: '201', version: 1, priceFen: 990, credits: 100 }
+    const sale = {
+      campaignId: '905',
+      packageId: '201',
+      packageVersion: 1,
+      credits: 100,
+      priceFen: 590,
+      available: 10,
+      startAt: new Date(start).toISOString(),
+      endAt: new Date(start + 60_000).toISOString()
+    }
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).startsWith('/api/campaigns')) return json([sale])
+      if (url === '/api/packages') return json([pkg])
+      return json({ available: 350, frozen: 20, consumed: 30, granted: 400 })
+    })
+    const pinia = createPinia()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/credits', name: 'credits', component: CreditsView },
+        { path: '/credits/orders', name: 'purchase-history', component: { template: '<div />' } },
+        { path: '/purchases/:id', component: { template: '<div />' } }
+      ]
+    })
+    await router.push('/credits')
+    useAuthStore(pinia).init()
+    const wrapper = mount(CreditsView, {
+      global: { plugins: [pinia, router], stubs: { Teleport: true } }
+    })
+    try {
+      await flushPromises()
+      const card = wrapper.get('.package-card')
+      expect(card.text()).toContain('¥5.90')
+      expect(card.text()).toContain('¥9.90')
+      expect(card.text()).not.toContain('原价买')
+      expect(wrapper.get('.receipt-body .btn-primary').text()).toContain('确认抢购')
+
+      // Campaign expires while user is viewing -> MUST NOT silently fall back to regular ¥9.90!
+      nowSpy.mockReturnValue(start + 65_000)
+      useCatalogStore(pinia).refreshClock()
+      await flushPromises()
+      expect(wrapper.find('.offer-lock-notice').exists()).toBe(true)
+      expect(wrapper.get('.receipt-body .btn-primary').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('.receipt-body .btn-primary').text()).toContain('请先确认价格方式')
+
+      // Explicit user click switches cleanly to regular price
+      await wrapper.get('.offer-lock-notice button').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.receipt-body .btn-primary').attributes('disabled')).toBeUndefined()
+      expect(wrapper.get('.receipt-body .btn-primary').text()).toContain('确认购买')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('uiStore.pushToast deduplicates identical messages and refreshes their dismiss timer', () => {

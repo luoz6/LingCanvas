@@ -120,6 +120,18 @@ function changeTool(event: Event) {
 const historyOpen = ref(false)
 const replacement = ref<string | null>(null)
 watch(() => authStore.session, () => { replacement.value = null; historyOpen.value = false })
+watch(
+  () => uiStore.studioModal,
+  (modal) => {
+    if (modal === 'ideas') {
+      uiStore.closeStudioModal()
+      void router.push('/explore?tab=inspiration')
+    } else if (modal === 'recent') {
+      uiStore.closeStudioModal()
+      historyOpen.value = true
+    }
+  }
+)
 function requestReplacement(prompt: string) {
   if (creationStore.promptDraft.trim() && creationStore.promptDraft !== prompt) replacement.value = prompt
   else usePrevious(prompt)

@@ -9,6 +9,7 @@ import {
   PhKanban,
   PhListBullets,
   PhPlus,
+  PhRows,
   PhSpinnerGap,
   PhWarningCircle,
   PhX,
@@ -40,20 +41,52 @@ const route = useRoute()
 
 const props = defineProps<{ worksOnly?: boolean; picking?: boolean }>()
 type LibraryTab = 'tasks' | 'works' | 'batches'
-type TaskFilter = 'all' | 'active' | 'attention' | 'delivered'
+type TaskFilter = 'all' | 'active' | 'attention' | 'delivered' | 'cancelled'
+type TaskViewMode = 'list' | 'compact' | 'board'
 
 const activeTab = computed<LibraryTab>(() =>
   props.worksOnly ? 'works' : route.query.tab === 'works' || route.query.tab === 'batches' ? route.query.tab : 'tasks'
 )
-const viewMode = ref<'board' | 'list'>('board')
+const viewMode = ref<TaskViewMode>('list')
 const statusFilter = ref<TaskFilter>('all')
 const quickPreviewAsset = ref<{ assetId: string; title: string; taskId: string } | null>(null)
 const cancellingId = ref<string | null>(null)
 
+// P0 #5 Fix: Separate CANCELLED from FAILED ("需关注" only shows actionable FAILED items)
 const visibleTasks = computed(() => creationStore.tasks)
 const activeTasks = computed(() => visibleTasks.value.filter((t) => !isTerminalTaskStatus(t.status)))
-const attentionTasks = computed(() => visibleTasks.value.filter((t) => t.status === 'FAILED' || t.status === 'CANCELLED'))
+const attentionTasks = computed(() => visibleTasks.value.filter((t) => t.status === 'FAILED'))
 const deliveredTasks = computed(() => visibleTasks.value.filter((t) => t.status === 'SUCCEEDED'))
+const cancelledTasks = computed(() => visibleTasks.value.filter((t) => t.status === 'CANCELLED'))
+
+watch(
+  () => cancelledTasks.value.length,
+  (count) => {
+    if (count === 0 && statusFilter.value === 'cancelled') {
+      statusFilter.value = 'all'
+    }
+  }
+)
+
+// Failure-first ordering: FAILED -> active -> SUCCEEDED -> CANCELLED
+function statusRank(status: ApiTaskView['status']): number {
+  if (status === 'FAILED') return 0
+  if (!isTerminalTaskStatus(status)) return 1
+  if (status === 'SUCCEEDED') return 2
+  return 3
+}
+
+const sortedAllTasks = computed(() =>
+  [...visibleTasks.value].sort((a, b) => statusRank(a.status) - statusRank(b.status))
+)
+
+const filteredFlatTasks = computed(() => {
+  if (statusFilter.value === 'active') return activeTasks.value
+  if (statusFilter.value === 'attention') return attentionTasks.value
+  if (statusFilter.value === 'delivered') return deliveredTasks.value
+  if (statusFilter.value === 'cancelled') return cancelledTasks.value
+  return sortedAllTasks.value
+})
 
 const lanes = computed(() => {
   const all = [
@@ -61,24 +94,22 @@ const lanes = computed(() => {
     { key: 'attention' as const, label: '需关注', tone: 'danger', items: attentionTasks.value },
     { key: 'delivered' as const, label: '已交付', tone: 'success', items: deliveredTasks.value }
   ]
+  if (statusFilter.value === 'cancelled') {
+    return [{ key: 'cancelled' as const, label: '已取消', tone: 'neutral', items: cancelledTasks.value }]
+  }
   if (statusFilter.value === 'all') return all
   return all.filter((lane) => lane.key === statusFilter.value)
 })
 
-const filteredFlatTasks = computed(() => {
-  if (statusFilter.value === 'active') return activeTasks.value
-  if (statusFilter.value === 'attention') return attentionTasks.value
-  if (statusFilter.value === 'delivered') return deliveredTasks.value
-  return visibleTasks.value
-})
-
 const assets = ref<CreationAsset[]>([])
 const batches = ref<BatchSummary[]>([])
+const sidebarBatches = ref<BatchSummary[]>([])
 const cursor = ref<string | null>(null)
 const pageLoading = ref(false)
 const pageError = ref('')
 const invalidCursor = ref(false)
 let pageRequest: AbortController | undefined
+let sidebarRequest: AbortController | undefined
 
 const batchLabels: Record<string, string> = {
   QUEUED: '排队中',
@@ -92,6 +123,24 @@ const batchLabels: Record<string, string> = {
 
 function chooseTab(tab: LibraryTab): void {
   void router.replace({ query: { ...route.query, tab: tab === 'tasks' ? undefined : tab } })
+}
+
+async function loadSidebarBatches(): Promise<void> {
+  if (props.worksOnly || !authStore.isLoggedIn) {
+    sidebarBatches.value = []
+    return
+  }
+  sidebarRequest?.abort()
+  const current = new AbortController()
+  sidebarRequest = current
+  try {
+    const page = await listBatches(null, current.signal)
+    if (!current.signal.aborted) {
+      sidebarBatches.value = page.items.slice(0, 6)
+    }
+  } catch {
+    // Non-blocking sidebar enhancement.
+  }
 }
 
 async function loadPage(reset = false): Promise<void> {
@@ -142,10 +191,14 @@ watch(
     assets.value = []
     batches.value = []
     void loadPage()
+    void loadSidebarBatches()
   },
   { immediate: true, flush: 'sync' }
 )
-onScopeDispose(() => pageRequest?.abort())
+onScopeDispose(() => {
+  pageRequest?.abort()
+  sidebarRequest?.abort()
+})
 
 onMounted(() => {
   if (!props.worksOnly && authStore.isLoggedIn) {
@@ -232,19 +285,14 @@ function requoteFailedTask(task: ApiTaskView): void {
 <template>
   <component :is="worksOnly ? 'section' : 'main'" :class="worksOnly ? '' : 'page-container library-page'">
     <div v-if="!worksOnly" class="page-header library-header">
-      <h1 class="page-title">任务中心</h1>
+      <div class="head-title-block">
+        <h1 class="page-title">任务中心</h1>
+        <p v-if="authStore.isLoggedIn && visibleTasks.length" class="page-subtitle tabular-nums">
+          最近 {{ visibleTasks.length }} 条创作任务 · {{ deliveredTasks.length }} 张已交付 · {{ activeTasks.length }} 项进行中
+        </p>
+      </div>
 
       <div class="header-actions">
-        <div v-if="authStore.isLoggedIn && activeTab === 'tasks'" class="view-switcher" role="group" aria-label="任务视图切换">
-          <button type="button" :aria-pressed="viewMode === 'board'" @click="viewMode = 'board'">
-            <PhKanban :size="14" />
-            <span>看板</span>
-          </button>
-          <button type="button" :aria-pressed="viewMode === 'list'" @click="viewMode = 'list'">
-            <PhListBullets :size="14" />
-            <span>列表</span>
-          </button>
-        </div>
         <button
           v-if="authStore.isLoggedIn"
           type="button"
@@ -317,7 +365,7 @@ function requoteFailedTask(task: ApiTaskView): void {
         </button>
       </div>
 
-      <!-- Tab 1: Recent Tasks (Plane Light 3-Column Kanban + List Mode) -->
+      <!-- Tab 1: V2 2-Column Task Dashboard (1fr List/Board + 286px Batch Sidebar) -->
       <section v-if="activeTab === 'tasks'" aria-label="最近任务列表">
         <div v-if="creationStore.tasksLoading && visibleTasks.length === 0" class="empty-panel panel">
           <PhSpinnerGap :size="32" class="empty-icon icon-spin" />
@@ -331,152 +379,195 @@ function requoteFailedTask(task: ApiTaskView): void {
           <RouterLink to="/create" class="btn btn-primary">去创作工作台</RouterLink>
         </div>
 
-        <template v-else>
-          <!-- Status Filter Toolbar -->
-          <div class="filter-bar">
-            <div class="filter-pills" role="group" aria-label="按任务状态筛选">
-              <button type="button" :aria-pressed="statusFilter === 'all'" @click="statusFilter = 'all'">
-                全部 <span class="tabular-nums">{{ visibleTasks.length }}</span>
-              </button>
-              <button type="button" :aria-pressed="statusFilter === 'active'" @click="statusFilter = 'active'">
-                进行中 <span class="tabular-nums">{{ activeTasks.length }}</span>
-              </button>
-              <button type="button" :aria-pressed="statusFilter === 'attention'" @click="statusFilter = 'attention'">
-                需关注 <span class="tabular-nums">{{ attentionTasks.length }}</span>
-              </button>
-              <button type="button" :aria-pressed="statusFilter === 'delivered'" @click="statusFilter = 'delivered'">
-                已交付 <span class="tabular-nums">{{ deliveredTasks.length }}</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Plane-Style 3-Column Light Kanban Board -->
-          <div v-if="viewMode === 'board'" class="kanban-board" :class="{ filtered: statusFilter !== 'all' }">
-            <section v-for="lane in lanes" :key="lane.key" class="kanban-lane" :class="lane.key">
-              <header class="lane-head">
-                <span class="lane-dot" :class="lane.tone" aria-hidden="true" />
-                <h2>{{ lane.label }}</h2>
-                <small class="lane-count tabular-nums">{{ lane.items.length }}</small>
-              </header>
-
-              <div v-if="!lane.items.length" class="lane-empty">
-                当前没有{{ lane.label }}任务
+        <div v-else class="taskdash" :class="{ 'board-wide': viewMode === 'board' }">
+          <div class="library-main">
+            <!-- Filter Pills + View Mode Toggle -->
+            <div class="filter-bar">
+              <div class="filter-pills" role="group" aria-label="按任务状态筛选">
+                <button type="button" :aria-pressed="statusFilter === 'all'" @click="statusFilter = 'all'">
+                  全部 <span class="tabular-nums">{{ visibleTasks.length }}</span>
+                </button>
+                <button type="button" :aria-pressed="statusFilter === 'active'" @click="statusFilter = 'active'">
+                  进行中 <span class="tabular-nums">{{ activeTasks.length }}</span>
+                </button>
+                <button type="button" :aria-pressed="statusFilter === 'attention'" @click="statusFilter = 'attention'">
+                  需关注 <span class="tabular-nums">{{ attentionTasks.length }}</span>
+                </button>
+                <button type="button" :aria-pressed="statusFilter === 'delivered'" @click="statusFilter = 'delivered'">
+                  已交付 <span class="tabular-nums">{{ deliveredTasks.length }}</span>
+                </button>
+                <button
+                  v-if="cancelledTasks.length > 0"
+                  type="button"
+                  :aria-pressed="statusFilter === 'cancelled'"
+                  @click="statusFilter = 'cancelled'"
+                >
+                  已取消 <span class="tabular-nums">{{ cancelledTasks.length }}</span>
+                </button>
               </div>
 
-              <div v-else class="job-stack">
-                <article
-                  v-for="task in lane.items"
-                  :key="task.taskId"
-                  class="job-card"
+              <div class="view-switcher" role="group" aria-label="视图密度切换">
+                <button type="button" :aria-pressed="viewMode === 'list'" @click="viewMode = 'list'">
+                  <PhRows :size="14" />
+                  <span>展开缩略图</span>
+                </button>
+                <button type="button" :aria-pressed="viewMode === 'compact'" @click="viewMode = 'compact'">
+                  <PhListBullets :size="14" />
+                  <span>紧凑列表</span>
+                </button>
+                <button type="button" :aria-pressed="viewMode === 'board'" @click="viewMode = 'board'">
+                  <PhKanban :size="14" />
+                  <span>看板</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- V2 Default Failure-First Task List (Expanded or Compact) -->
+            <div v-if="viewMode !== 'board'" class="task-list">
+              <div v-if="!filteredFlatTasks.length" class="empty-inline">
+                当前筛选条件下暂无任务。
+              </div>
+
+              <article
+                v-for="task in filteredFlatTasks"
+                :key="task.taskId"
+                class="taskline"
+                :class="{ condensed: viewMode === 'compact' }"
+              >
+                <button
+                  v-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId"
+                  type="button"
+                  class="task-media-btn"
+                  :aria-label="`放大查看 ${formatTaskDisplayTitle(task)}`"
+                  @click="openQuickPreview(task)"
+                >
+                  <PrivateImage
+                    :asset-id="task.assets[0].assetId"
+                    :alt="formatTaskDisplayTitle(task)"
+                    fit="cover"
+                    compact
+                  />
+                </button>
+                <div
+                  v-else
+                  class="previewblock"
                   :class="{
-                    delivered: task.status === 'SUCCEEDED',
-                    attention: task.status === 'FAILED' || task.status === 'CANCELLED'
+                    warn: task.status === 'FAILED',
+                    active: !isTerminalTaskStatus(task.status),
+                    muted: task.status === 'CANCELLED'
                   }"
                 >
-                  <!-- Delivered Card: Square Thumbnail + Title/Badge + Clean Footer -->
-                  <template v-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId">
-                    <div class="delivered-top">
-                      <button
-                        type="button"
-                        class="job-media"
-                        :aria-label="`放大查看 ${formatTaskDisplayTitle(task)}`"
-                        @click="openQuickPreview(task)"
-                      >
-                        <PrivateImage
-                          :asset-id="task.assets[0].assetId"
-                          :alt="formatTaskDisplayTitle(task)"
-                          fit="cover"
-                          compact
-                        />
-                      </button>
-                      <div class="delivered-info">
-                        <div class="job-top">
-                          <strong class="job-title">{{ formatTaskDisplayTitle(task) }}</strong>
-                          <span class="status-badge success">{{ statusMeta(task.status).label }}</span>
-                        </div>
-                        <span class="job-sub">{{ task.batchId ? `批量任务 · ${task.batchId}` : '单图创作 · 768 × 768 PNG' }}</span>
-                      </div>
-                    </div>
+                  <PhSpinnerGap
+                    v-if="task.status === 'SUBMITTING' || task.status === 'RUNNING' || task.status === 'DELIVERING'"
+                    :size="22"
+                    class="icon-spin"
+                  />
+                  <PhClockCountdown v-else-if="task.status === 'QUEUED'" :size="22" />
+                  <PhWarningCircle v-else-if="task.status === 'FAILED' || task.status === 'UNKNOWN'" :size="22" />
+                  <PhXCircle v-else :size="22" />
+                </div>
 
-                    <div class="job-foot">
-                      <span class="job-meta tabular-nums">消费 {{ task.costCredits }} 点 · {{ formatLocalDateTime(task.createdAt) }}</span>
-                      <div class="job-actions">
-                        <RouterLink
-                          v-if="task.batchId"
-                          :to="`/batches/${encodeURIComponent(task.batchId)}`"
-                          class="inline-link"
-                        >
-                          比稿详情 →
-                        </RouterLink>
-                        <button
-                          type="button"
-                          class="inline-action-btn"
-                          @click="openWorkDetail(task)"
-                        >
-                          查看作品 →
-                        </button>
-                      </div>
-                    </div>
-                  </template>
+                <div class="task-info">
+                  <div class="task-title-line">
+                    <h3 class="task-name">{{ formatTaskDisplayTitle(task) }}</h3>
+                    <span class="status-badge" :class="statusMeta(task.status).tone">
+                      {{ statusMeta(task.status).label }}
+                    </span>
+                  </div>
+                  <div class="task-meta-line tabular-nums">
+                    <template v-if="task.status === 'SUCCEEDED'">消费 {{ task.costCredits }} 点</template>
+                    <template v-else-if="task.status === 'FAILED'">
+                      已返还 {{ task.costCredits }} 点 · {{ formatTaskFailureReason(task.reason) || '生成未完成' }}
+                    </template>
+                    <template v-else-if="task.status === 'CANCELLED'">已返还 {{ task.costCredits }} 点</template>
+                    <template v-else>已冻结 {{ task.costCredits }} 点</template>
+                    <span aria-hidden="true">·</span>
+                    <span>{{ formatLocalDateTime(task.createdAt) }}</span>
+                  </div>
+                </div>
 
-                  <!-- Active & Attention Cards: Crisp White Surface, Zero Dark Media Box -->
-                  <template v-else>
+                <div class="task-actions">
+                  <button
+                    v-if="task.status === 'QUEUED'"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    :disabled="cancellingId === task.taskId"
+                    @click="handleCancel(task)"
+                  >
+                    {{ cancellingId === task.taskId ? '取消中…' : '取消排队' }}
+                  </button>
+
+                  <button
+                    v-if="task.status === 'FAILED'"
+                    type="button"
+                    class="row-action-link warn-text"
+                    @click="requoteFailedTask(task)"
+                  >
+                    重新报价 ↗
+                  </button>
+
+                  <button
+                    v-else-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId"
+                    type="button"
+                    class="row-action-link"
+                    @click="openWorkDetail(task)"
+                  >
+                    查看作品 ↗
+                  </button>
+
+                  <button
+                    v-else-if="task.status !== 'CANCELLED'"
+                    type="button"
+                    class="row-action-link"
+                    @click="openTaskProgress(task)"
+                  >
+                    查看进度 ↗
+                  </button>
+
+                  <button
+                    v-else
+                    type="button"
+                    class="row-action-link"
+                    @click="router.push('/create')"
+                  >
+                    返回创作 ↗
+                  </button>
+                </div>
+              </article>
+            </div>
+
+            <!-- Optional 3-Column Kanban View -->
+            <div v-else class="kanban-board" :class="{ filtered: statusFilter !== 'all' }">
+              <section v-for="lane in lanes" :key="lane.key" class="kanban-lane" :class="lane.key">
+                <header class="lane-head">
+                  <span class="lane-dot" :class="lane.tone" aria-hidden="true" />
+                  <h2>{{ lane.label }}</h2>
+                  <small class="lane-count tabular-nums">{{ lane.items.length }}</small>
+                </header>
+
+                <div v-if="!lane.items.length" class="lane-empty">
+                  当前没有{{ lane.label }}任务
+                </div>
+
+                <div v-else class="job-stack">
+                  <article
+                    v-for="task in lane.items"
+                    :key="task.taskId"
+                    class="job-card"
+                    :class="{ delivered: task.status === 'SUCCEEDED', attention: task.status === 'FAILED' }"
+                  >
                     <div class="job-top">
-                      <div class="job-title-stack">
-                        <strong class="job-title">{{ formatTaskDisplayTitle(task) }}</strong>
-                        <span class="job-sub mono">{{ task.batchId ? `批次 ${task.batchId}` : task.taskId }}</span>
-                      </div>
+                      <strong class="job-title">{{ formatTaskDisplayTitle(task) }}</strong>
                       <span class="status-badge" :class="statusMeta(task.status).tone">
                         {{ task.status === 'FAILED' ? `已返还 ${task.costCredits} 点` : statusMeta(task.status).label }}
                       </span>
                     </div>
-
-                    <!-- Subtle charcoal progress bar for running/submitting/delivering -->
-                    <div
-                      v-if="task.status === 'RUNNING' || task.status === 'SUBMITTING' || task.status === 'DELIVERING'"
-                      class="job-progress-track"
-                      aria-hidden="true"
-                    >
-                      <span
-                        class="job-progress-fill"
-                        :style="{ width: task.status === 'DELIVERING' ? '82%' : task.status === 'RUNNING' ? '58%' : '26%' }"
-                      />
-                    </div>
-
-                    <!-- Warm coral callout for failed tasks -->
                     <p v-if="task.status === 'FAILED'" class="job-reason-box">
-                      {{ formatTaskFailureReason(task.reason) || `渲染未完成，冻结的 ${task.costCredits} 点算力已自动退回可用余额。` }}
+                      {{ formatTaskFailureReason(task.reason) || `冻结的 ${task.costCredits} 点已退回可用余额。` }}
                     </p>
-
                     <div class="job-foot">
-                      <span class="job-meta tabular-nums">
-                        <template v-if="task.status === 'FAILED' || task.status === 'CANCELLED'">
-                          {{ formatLocalDateTime(task.createdAt) }}
-                        </template>
-                        <template v-else>
-                          冻结 {{ task.costCredits }} 点 · {{ formatLocalDateTime(task.createdAt) }}
-                        </template>
-                      </span>
-
+                      <span class="job-meta tabular-nums">{{ formatLocalDateTime(task.createdAt) }}</span>
                       <div class="job-actions">
-                        <button
-                          v-if="task.status === 'QUEUED'"
-                          type="button"
-                          class="btn btn-secondary btn-sm"
-                          :disabled="cancellingId === task.taskId"
-                          @click="handleCancel(task)"
-                        >
-                          {{ cancellingId === task.taskId ? '取消中…' : '取消排队' }}
-                        </button>
-
-                        <RouterLink
-                          v-if="task.batchId && task.status === 'FAILED'"
-                          :to="`/batches/${encodeURIComponent(task.batchId)}`"
-                          class="btn btn-secondary btn-sm"
-                        >
-                          查看批次
-                        </RouterLink>
-
                         <button
                           v-if="task.status === 'FAILED'"
                           type="button"
@@ -485,121 +576,56 @@ function requoteFailedTask(task: ApiTaskView): void {
                         >
                           重新报价
                         </button>
-
+                        <button
+                          v-else-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId"
+                          type="button"
+                          class="inline-action-btn"
+                          @click="openWorkDetail(task)"
+                        >
+                          查看作品 →
+                        </button>
                         <button
                           v-else-if="task.status !== 'CANCELLED'"
                           type="button"
                           class="inline-action-btn"
                           @click="openTaskProgress(task)"
                         >
-                          {{ task.batchId ? '查看批次 →' : '查看进度 →' }}
+                          查看进度 →
                         </button>
                       </div>
                     </div>
-                  </template>
-                </article>
-              </div>
-            </section>
+                  </article>
+                </div>
+              </section>
+            </div>
           </div>
 
-          <!-- Compact List View -->
-          <div v-else class="task-list panel">
-            <article v-for="task in filteredFlatTasks" :key="task.taskId" class="task-row">
-              <div class="task-thumb-box">
-                <PrivateImage
-                  v-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId"
-                  :asset-id="task.assets[0].assetId"
-                  :alt="formatTaskDisplayTitle(task)"
-                  fit="cover"
-                  compact
-                />
-                <div v-else class="task-thumb-placeholder">
-                  <PhSpinnerGap
-                    v-if="task.status === 'SUBMITTING' || task.status === 'RUNNING' || task.status === 'DELIVERING'"
-                    :size="20"
-                    class="icon-spin"
-                  />
-                  <PhClockCountdown v-else-if="task.status === 'QUEUED'" :size="20" />
-                  <PhWarningCircle v-else-if="task.status === 'UNKNOWN'" :size="20" />
-                  <PhXCircle v-else :size="20" />
-                </div>
-              </div>
-
-              <div class="task-info">
-                <div class="task-title-line">
-                  <strong class="task-name">{{ formatTaskDisplayTitle(task) }}</strong>
-                  <span class="status-badge" :class="statusMeta(task.status).tone">
-                    {{ statusMeta(task.status).label }}
+          <!-- V2 Right 286px Warm Sidebar ("按创作查看") -->
+          <aside v-if="viewMode !== 'board'" class="previewlist" aria-label="按创作查看">
+            <h3>按创作查看</h3>
+            <div v-if="sidebarBatches.length" class="batch-side-cards">
+              <RouterLink
+                v-for="b in sidebarBatches"
+                :key="b.batchId"
+                :to="{ name: 'batch-detail', params: { batchId: b.batchId } }"
+                class="side-batch-card"
+              >
+                <div class="side-batch-top">
+                  <strong>{{ formatBatchDisplayTitle(b) }}</strong>
+                  <span class="status-badge" :class="b.status === 'SUCCEEDED' ? 'success' : b.pending > 0 ? 'info' : 'warning'">
+                    {{ batchLabels[b.status] || b.status }}
                   </span>
                 </div>
-                <div class="task-meta-line">
-                  <span class="tabular-nums">{{ formatLocalDateTime(task.createdAt) }}</span>
-                  <span aria-hidden="true">·</span>
-                  <span class="tabular-nums">
-                    <template v-if="task.status === 'SUCCEEDED'">消费 {{ task.costCredits }} 点</template>
-                    <template v-else-if="task.status === 'FAILED' || task.status === 'CANCELLED'">
-                      已返还 {{ task.costCredits }} 点
-                    </template>
-                    <template v-else>已冻结 {{ task.costCredits }} 点</template>
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span class="mono">{{ task.taskId }}</span>
-                </div>
-                <p v-if="task.status === 'FAILED' && task.reason" class="job-reason-inline">
-                  {{ formatTaskFailureReason(task.reason) }}
-                </p>
-              </div>
+                <small class="tabular-nums">{{ b.succeeded }} / {{ b.total }} 张已交付 · {{ b.templateTitle || '多风格' }}</small>
+              </RouterLink>
+            </div>
+            <p v-else class="side-empty">发起多风格批次创作后，可在这里按创作组快速切换。</p>
 
-              <div class="task-actions">
-                <button
-                  v-if="task.status === 'QUEUED'"
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  :disabled="cancellingId === task.taskId"
-                  @click="handleCancel(task)"
-                >
-                  {{ cancellingId === task.taskId ? '取消中…' : '取消排队' }}
-                </button>
-
-                <button
-                  v-if="task.status === 'FAILED'"
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  @click="requoteFailedTask(task)"
-                >
-                  重新报价
-                </button>
-
-                <button
-                  v-if="task.status === 'SUCCEEDED' && task.assets[0]?.assetId"
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  @click="openWorkDetail(task)"
-                >
-                  查看作品
-                </button>
-
-                <button
-                  v-else-if="task.status !== 'FAILED' && task.status !== 'CANCELLED'"
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  @click="openTaskProgress(task)"
-                >
-                  查看进度
-                </button>
-
-                <button
-                  v-else-if="task.status === 'CANCELLED'"
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  @click="router.push('/create')"
-                >
-                  返回创作
-                </button>
-              </div>
-            </article>
-          </div>
-        </template>
+            <RouterLink to="/credits?tab=ledger" class="btn btn-secondary btn-block side-ledger-btn">
+              查看算力流水
+            </RouterLink>
+          </aside>
+        </div>
       </section>
 
       <!-- Tab 2: Delivered Works -->
@@ -639,12 +665,12 @@ function requoteFailedTask(task: ApiTaskView): void {
           <h2>暂无创作批次</h2>
           <RouterLink to="/templates" class="btn btn-primary">选择创作模板</RouterLink>
         </div>
-        <div v-if="batches.length" class="task-list panel">
+        <div v-if="batches.length" class="batch-history-list panel">
           <RouterLink
             v-for="batch in batches"
             :key="batch.batchId"
             :to="{ name: 'batch-detail', params: { batchId: batch.batchId } }"
-            class="task-row batch-link-row"
+            class="batch-link-row"
           >
             <div class="task-info">
               <div class="task-title-line">
@@ -720,7 +746,7 @@ function requoteFailedTask(task: ApiTaskView): void {
 
 <style scoped>
 .library-page {
-  background: var(--bg-surface);
+  max-width: 1220px;
 }
 
 .library-header {
@@ -739,42 +765,8 @@ function requoteFailedTask(task: ApiTaskView): void {
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-}
-
-.view-switcher {
-  display: inline-flex;
-  gap: 3px;
-  padding: 3px;
-  border-radius: 10px;
-  background: var(--bg-subtle);
-}
-
-.view-switcher button {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 30px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 12.5px;
-  font-weight: 550;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
-}
-
-.view-switcher button:hover {
-  color: var(--text-primary);
-}
-
-.view-switcher button[aria-pressed='true'] {
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font-weight: 650;
-  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.07);
 }
 
 .error-bar {
@@ -798,46 +790,37 @@ function requoteFailedTask(task: ApiTaskView): void {
 .empty-panel h2 {
   margin: 4px 0 0;
   font-size: 18px;
-  font-weight: 650;
 }
 
 .empty-panel p {
-  margin: 0 0 8px;
-  font-size: 14px;
+  margin: 0;
   color: var(--text-secondary);
 }
 
 .tabs-bar {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   border-bottom: 1px solid var(--border-subtle);
-  margin-bottom: 18px;
+  margin-bottom: 20px;
 }
 
 .tab-btn {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 10px 4px;
-  margin-right: 16px;
-  border: none;
+  padding: 10px 14px;
+  border: 0;
   border-bottom: 2px solid transparent;
   background: transparent;
+  color: var(--text-secondary);
   font-size: 14px;
   font-weight: 550;
-  color: var(--text-muted);
-  margin-bottom: -1px;
-  transition: color var(--transition-fast);
-}
-
-.tab-btn:hover {
-  color: var(--text-primary);
 }
 
 .tab-btn.active {
   color: var(--text-primary);
-  font-weight: 650;
   border-bottom-color: var(--brand-primary);
+  font-weight: 650;
 }
 
 .tab-count {
@@ -845,55 +828,276 @@ function requoteFailedTask(task: ApiTaskView): void {
   border-radius: var(--radius-pill);
   background: var(--bg-subtle);
   font-size: 11.5px;
-  color: var(--text-secondary);
+  font-weight: 700;
 }
 
-/* Filter Toolbar */
+/* V2 2-Column Task Dashboard */
+.taskdash {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 286px;
+  gap: 28px;
+  align-items: start;
+}
+
+.taskdash.board-wide {
+  grid-template-columns: 1fr;
+}
+
+.library-main {
+  min-width: 0;
+}
+
 .filter-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 18px;
+  margin-bottom: 10px;
 }
 
 .filter-pills {
-  display: flex;
-  gap: 6px;
+  display: inline-flex;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 12px;
+  background: #f2f2f2;
   flex-wrap: wrap;
 }
 
 .filter-pills button {
-  min-height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 12.5px;
+  padding: 6px 11px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #60626a;
+  font-size: 13px;
   font-weight: 550;
-  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-}
-
-.filter-pills button:hover {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
 }
 
 .filter-pills button[aria-pressed='true'] {
-  background: var(--brand-primary);
-  border-color: var(--brand-primary);
-  color: var(--brand-on-primary);
-  font-weight: 600;
+  background: #ffffff;
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: 0 1px 4px rgba(24, 24, 27, 0.1);
 }
 
-.scope-note {
+.view-switcher {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #f2f2f2;
+}
+
+.view-switcher button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.view-switcher button[aria-pressed='true'] {
+  background: #ffffff;
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.08);
+}
+
+/* V2 Task Rows */
+.task-list {
+  display: grid;
+}
+
+.empty-inline {
+  padding: 36px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13.5px;
+}
+
+.taskline {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  padding: 14px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background-color var(--transition-fast);
+}
+
+.taskline:hover {
+  background: #fafafa;
+}
+
+.taskline.condensed {
+  padding: 9px 4px;
+}
+
+.task-media-btn,
+.previewblock {
+  width: 76px;
+  height: 69px;
+  border-radius: 11px;
+  overflow: hidden;
+  border: 0;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.taskline.condensed .task-media-btn,
+.taskline.condensed .previewblock {
+  width: 42px;
+  height: 42px;
+  border-radius: 9px;
+}
+
+.previewblock {
+  display: grid;
+  place-items: center;
+  background: #f2f4f7;
+  color: var(--tone-blue);
+}
+
+.previewblock.warn {
+  background: #faf2e9;
+  color: var(--tone-warn);
+}
+
+.previewblock.muted {
+  background: #f3f3f4;
+  color: var(--text-muted);
+}
+
+.task-info {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.task-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.task-name {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.task-meta-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 12.5px;
   color: var(--text-muted);
 }
 
-/* Plane-Style 3-Column Light Kanban */
+.task-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.row-action-link {
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #565961;
+  white-space: nowrap;
+}
+
+.row-action-link:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.row-action-link.warn-text {
+  color: var(--tone-warn);
+}
+
+/* V2 Right 286px Warm Batch Sidebar */
+.previewlist {
+  background: #f6f6f4;
+  padding: 18px;
+  border-radius: 18px;
+  display: grid;
+  gap: 14px;
+}
+
+.previewlist h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.batch-side-cards {
+  display: grid;
+  gap: 10px;
+}
+
+.side-batch-card {
+  padding: 12px 13px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid #ecebe8;
+  display: grid;
+  gap: 5px;
+  transition: border-color var(--transition-fast);
+}
+
+.side-batch-card:hover {
+  border-color: var(--border-strong);
+}
+
+.side-batch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.side-batch-top strong {
+  font-size: 13.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.side-batch-card small {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.side-empty {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+.side-ledger-btn {
+  background: #ffffff;
+}
+
+/* Optional Kanban View */
 .kanban-board {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -906,58 +1110,47 @@ function requoteFailedTask(task: ApiTaskView): void {
 }
 
 .kanban-lane {
-  min-width: 0;
-  background: var(--bg-sidebar);
+  background: #f7f7f6;
   border: 1px solid var(--border-subtle);
-  border-radius: 14px;
+  border-radius: 16px;
   padding: 14px;
-  min-height: 360px;
+  display: grid;
+  gap: 12px;
 }
 
 .lane-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 14px;
 }
+
+.lane-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.lane-dot.info { background: var(--tone-blue); }
+.lane-dot.danger { background: var(--tone-warn); }
+.lane-dot.success { background: var(--tone-good); }
 
 .lane-head h2 {
   margin: 0;
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--text-primary);
+  font-size: 14.5px;
+  font-weight: 650;
 }
 
 .lane-count {
   margin-left: auto;
-  min-width: 24px;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 12px;
+  color: var(--text-muted);
 }
-
-.lane-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-}
-
-.lane-dot.info { background: #2563eb; }
-.lane-dot.danger { background: #dc2626; }
-.lane-dot.success { background: #059669; }
 
 .lane-empty {
-  padding: 28px 10px;
+  padding: 20px 10px;
   text-align: center;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-muted);
 }
 
@@ -966,53 +1159,13 @@ function requoteFailedTask(task: ApiTaskView): void {
   gap: 10px;
 }
 
-.kanban-board.filtered .job-stack {
-  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
-}
-
 .job-card {
-  border: 1px solid var(--border-default);
+  padding: 13px;
   border-radius: 12px;
-  background: var(--bg-surface);
-  padding: 14px;
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.03);
-  display: grid;
-  gap: 10px;
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-}
-
-.job-card:hover {
-  border-color: var(--border-strong);
-  box-shadow: 0 4px 12px rgba(24, 24, 27, 0.05);
-}
-
-.job-card.attention {
-  border-color: var(--tone-danger-border);
-}
-
-.delivered-top {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.job-media {
-  width: 52px;
-  height: 52px;
+  background: #ffffff;
   border: 1px solid var(--border-subtle);
-  border-radius: 9px;
-  padding: 0;
-  background: var(--bg-subtle);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.delivered-info {
-  flex: 1;
-  min-width: 0;
   display: grid;
-  gap: 4px;
+  gap: 9px;
 }
 
 .job-top {
@@ -1020,72 +1173,27 @@ function requoteFailedTask(task: ApiTaskView): void {
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  min-width: 0;
-}
-
-.job-title-stack {
-  min-width: 0;
-  display: grid;
-  gap: 2px;
 }
 
 .job-title {
   font-size: 13.5px;
   font-weight: 650;
-  color: var(--text-primary);
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.job-sub {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.job-progress-track {
-  height: 4px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  overflow: hidden;
-}
-
-.job-progress-fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--brand-primary);
 }
 
 .job-reason-box {
   margin: 0;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--tone-danger-bg);
-  border: 1px solid var(--tone-danger-border);
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: #fff4ee;
+  color: var(--tone-warn);
   font-size: 12px;
-  color: var(--tone-danger-text);
-  line-height: 1.55;
-}
-
-.job-reason-inline {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: var(--tone-danger-text);
 }
 
 .job-foot {
-  padding-top: 9px;
-  border-top: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
 }
 
 .job-meta {
@@ -1095,110 +1203,19 @@ function requoteFailedTask(task: ApiTaskView): void {
 
 .job-actions {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+  gap: 6px;
 }
 
-.job-actions .btn-sm {
-  min-height: 28px;
-  padding: 0 11px;
-  font-size: 12px;
-}
-
-.inline-link,
 .inline-action-btn {
   border: 0;
   background: transparent;
-  padding: 2px 0;
-  font-size: 12px;
+  padding: 0;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
 }
 
-.inline-link:hover,
-.inline-action-btn:hover {
-  text-decoration: underline;
-}
-
-/* Flat List & Batch Rows */
-.task-list {
-  overflow: hidden;
-}
-
-.task-row {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.task-row:last-child {
-  border-bottom: none;
-}
-
-.batch-link-row:hover {
-  background: var(--bg-canvas);
-}
-
-.batch-num {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-
-.task-thumb-box {
-  width: 56px;
-  height: 56px;
-  border-radius: 10px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
-  overflow: hidden;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.task-thumb-placeholder {
-  color: var(--text-muted);
-}
-
-.task-info {
-  flex: 1;
-  min-width: 0;
-}
-
-.task-title-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.task-name {
-  font-size: 14.5px;
-  font-weight: 650;
-  color: var(--text-primary);
-}
-
-.task-meta-line {
-  margin-top: 5px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--text-muted);
-}
-
-.task-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-/* Works Grid */
+/* Works & Batch History Tabs */
 .works-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1207,38 +1224,61 @@ function requoteFailedTask(task: ApiTaskView): void {
 
 .work-card {
   overflow: hidden;
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  transition: transform var(--transition-fast), box-shadow var(--transition-fast);
 }
 
 .work-card:hover {
-  border-color: var(--border-strong);
+  transform: translateY(-2px);
   box-shadow: var(--shadow-card-hover);
 }
 
 .work-square {
-  aspect-ratio: 1 / 1;
+  aspect-ratio: 1;
   background: var(--bg-subtle);
-  border-bottom: 1px solid var(--border-subtle);
-  overflow: hidden;
 }
 
 .work-card-foot {
-  padding: 11px 13px;
+  padding: 10px 12px;
 }
 
 .work-card-name {
   font-size: 13px;
-  font-weight: 550;
-  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.batch-history-list {
+  overflow: hidden;
+}
+
+.batch-link-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.batch-link-row:last-child {
+  border-bottom: 0;
+}
+
+.batch-link-row:hover {
+  background: #fafafa;
+}
+
+.batch-num {
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .loading-status {
+  margin: 14px 0 0;
   color: var(--text-muted);
-  font-size: 13.5px;
 }
 
 .page-more {
-  margin-top: var(--space-4);
+  margin-top: 16px;
 }
 
 /* Quick Preview Modal */
@@ -1250,7 +1290,7 @@ function requoteFailedTask(task: ApiTaskView): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 20px;
+  padding: 15px 18px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -1262,35 +1302,30 @@ function requoteFailedTask(task: ApiTaskView): void {
 .close-btn {
   width: 34px;
   height: 34px;
-  border-radius: 9px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  border: 0;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  display: inline-grid;
+  place-items: center;
 }
 
 .preview-dialog-body {
-  padding: 18px 20px;
-  max-height: 70dvh;
+  padding: 18px;
+  max-height: 68dvh;
   overflow: auto;
 }
 
 .preview-dialog-foot {
-  padding: 12px 20px 18px;
+  padding: 12px 18px 16px;
   border-top: 1px solid var(--border-subtle);
   display: flex;
   justify-content: flex-end;
 }
 
-@media (max-width: 1120px) {
-  .kanban-board {
-    grid-template-columns: 1fr 1fr;
-  }
-
-  .kanban-lane:nth-child(3) {
-    grid-column: 1 / -1;
+@media (max-width: 1020px) {
+  .taskdash {
+    grid-template-columns: 1fr 236px;
+    gap: 18px;
   }
 
   .works-grid {
@@ -1298,28 +1333,20 @@ function requoteFailedTask(task: ApiTaskView): void {
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 820px) {
+  .taskdash,
   .kanban-board {
     grid-template-columns: 1fr;
   }
 
-  .kanban-lane {
-    min-height: auto;
-  }
-
-  .task-row {
-    flex-wrap: wrap;
-    padding: 14px;
-  }
-
-  .task-actions {
-    width: 100%;
-    justify-content: flex-end;
-  }
-
   .works-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
+  }
+
+  .task-media-btn,
+  .previewblock {
+    width: 52px;
+    height: 52px;
   }
 }
 </style>

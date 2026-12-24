@@ -80,12 +80,25 @@ export const useUiStore = defineStore('ui', () => {
     if (cb) cb()
   }
 
+  const studioModal = ref<'ideas' | 'recent' | 'batches' | 'new-creation' | null>(null)
+
+  function openStudioModal(name: 'ideas' | 'recent' | 'batches' | 'new-creation'): void {
+    studioModal.value = name
+  }
+
+  function closeStudioModal(): void {
+    studioModal.value = null
+  }
+
   return {
     toasts,
     loginModal,
+    studioModal,
     pushToast,
     openLoginModal,
     closeLoginModal,
-    completeLoginModal
+    completeLoginModal,
+    openStudioModal,
+    closeStudioModal
   }
 })

@@ -4,12 +4,12 @@ import { useRoute } from 'vue-router'
 import {
   PhArrowLeft,
   PhArrowsClockwise,
-  PhCheck,
   PhCheckCircle,
   PhClockCountdown,
   PhShieldCheck,
   PhSpinnerGap,
   PhWarningCircle,
+  PhX,
   PhXCircle
 } from '@phosphor-icons/vue'
 import { ApiError } from '@/api/http'
@@ -42,6 +42,7 @@ const cancelling = ref(false)
 const refreshing = ref(false)
 const syncingAlipay = ref(false)
 const cancelModalOpen = ref(false)
+const storyDrawerOpen = ref(false)
 const paymentChannels = ref<ApiPaymentChannels>({
   mockEnabled: true,
   alipaySandboxEnabled: false,
@@ -135,7 +136,6 @@ const effectivePhase = computed<
   return 'ACCEPTED'
 })
 
-// Dynamic timeline steps adapting cleanly to Seckill vs Normal & terminal states
 const isSeckillFlow = computed(
   () =>
     localRecord.value?.orderType === 'SECKILL' ||
@@ -144,59 +144,62 @@ const isSeckillFlow = computed(
     requestId.value.startsWith('SEC-')
 )
 
+const isWarmWaitTone = computed(() =>
+  ['QUEUED', 'ACCEPTED', 'PENDING_PAYMENT', 'PAYMENT_IN_FLIGHT', 'PAYMENT_UNCERTAIN', 'CLOSING', 'LOADING'].includes(
+    effectivePhase.value
+  )
+)
+
 const timelineSteps = computed(() => {
   const phase = effectivePhase.value
   if (phase === 'REJECTED') {
     return [
-      { key: 'q', label: '排队受理', state: 'done' as const },
+      { key: 'q', label: '排队', state: 'met' as const },
       { key: 'x', label: '未获名额', state: 'current' as const }
     ]
   }
   if (phase === 'CLOSED') {
-    const base = isSeckillFlow.value
+    return isSeckillFlow.value
       ? [
-          { key: 'q', label: '排队受理', state: 'done' as const },
-          { key: 'a', label: '创建订单', state: 'done' as const },
-          { key: 'b', label: '等待付款', state: 'done' as const },
-          { key: 'y', label: '订单关闭', state: 'current' as const }
+          { key: 'q', label: '排队', state: 'met' as const },
+          { key: 'b', label: '待付款', state: 'met' as const },
+          { key: 'y', label: '已关闭', state: 'current' as const }
         ]
       : [
-          { key: 'a', label: '创建订单', state: 'done' as const },
-          { key: 'b', label: '等待付款', state: 'done' as const },
-          { key: 'y', label: '订单关闭', state: 'current' as const }
+          { key: 'a', label: '建单', state: 'met' as const },
+          { key: 'b', label: '待付款', state: 'met' as const },
+          { key: 'y', label: '已关闭', state: 'current' as const }
         ]
-    return base
   }
 
   const raw: { key: string; label: string }[] = isSeckillFlow.value
     ? [
-        { key: 'QUEUED', label: '排队受理' },
-        { key: 'ACCEPTED', label: '创建订单' },
+        { key: 'QUEUED', label: '排队' },
         { key: 'PENDING_PAYMENT', label: '待付款' },
-        ...(phase === 'PAYMENT_UNCERTAIN' || phase === 'CLOSING' || phase === 'PAYMENT_IN_FLIGHT'
-          ? [{ key: 'VERIFY', label: '支付核对' }]
-          : []),
-        { key: 'PAID_PENDING', label: '已支付' },
-        { key: 'PAID_GRANTED', label: '算力到账' }
+        { key: 'VERIFY', label: '核对' },
+        { key: 'PAID_PENDING', label: '已付款' },
+        { key: 'PAID_GRANTED', label: '到账' }
       ]
     : [
-        { key: 'ACCEPTED', label: '创建订单' },
+        { key: 'ACCEPTED', label: '建单' },
         { key: 'PENDING_PAYMENT', label: '待付款' },
-        ...(phase === 'PAYMENT_UNCERTAIN' || phase === 'CLOSING' || phase === 'PAYMENT_IN_FLIGHT'
-          ? [{ key: 'VERIFY', label: '支付核对' }]
-          : []),
-        { key: 'PAID_PENDING', label: '已支付' },
-        { key: 'PAID_GRANTED', label: '算力到账' }
+        { key: 'VERIFY', label: '核对' },
+        { key: 'PAID_PENDING', label: '已付款' },
+        { key: 'PAID_GRANTED', label: '到账' }
       ]
 
   const activeKey =
-    phase === 'PAYMENT_UNCERTAIN' || phase === 'CLOSING' || phase === 'PAYMENT_IN_FLIGHT' ? 'VERIFY' : phase
+    phase === 'PAYMENT_UNCERTAIN' || phase === 'CLOSING' || phase === 'PAYMENT_IN_FLIGHT'
+      ? 'VERIFY'
+      : phase === 'ACCEPTED' && isSeckillFlow.value
+        ? 'QUEUED'
+        : phase
   const activeIdx = raw.findIndex((step) => step.key === activeKey)
 
   return raw.map((step, idx) => ({
     ...step,
-    state: (activeIdx < 0 ? 'upcoming' : idx < activeIdx ? 'done' : idx === activeIdx ? 'current' : 'upcoming') as
-      | 'done'
+    state: (activeIdx < 0 ? 'upcoming' : idx < activeIdx ? 'met' : idx === activeIdx ? 'current' : 'upcoming') as
+      | 'met'
       | 'current'
       | 'upcoming'
   }))
@@ -585,44 +588,15 @@ const statusView = computed(() => {
       </RouterLink>
     </div>
 
-    <!-- V2 Split Progress Shell: Left Dark Timeline + Right White Action Panel -->
-    <section class="paths-shell">
-      <aside class="timeline-aside" aria-label="交易进度时间线">
-        <div class="aside-head">
-          <small>{{ isSeckillFlow ? '限时抢购' : '常规购买' }}</small>
-          <h2>
-            {{ localRecord?.packageTitle || '算力套餐' }}
-            <span v-if="statusData" class="tabular-nums">· {{ statusData.credits }} 点</span>
-          </h2>
-        </div>
-
-        <ol class="order-stepper" aria-label="交易步骤">
-          <li
-            v-for="(step, idx) in timelineSteps"
-            :key="step.key"
-            :class="step.state"
-            :aria-current="step.state === 'current' ? 'step' : undefined"
-          >
-            <span class="step-dot">
-              <PhCheck v-if="step.state === 'done'" :size="15" weight="bold" />
-              <template v-else>{{ idx + 1 }}</template>
-            </span>
-            <b>{{ step.label }}</b>
-          </li>
-        </ol>
-
-        <div class="aside-foot tabular-nums">
-          <small>{{ effectivePhase === 'QUEUED' || effectivePhase === 'REJECTED' ? '活动报价' : '套餐金额' }}</small>
-          <strong>{{ statusData ? formatFenToYuan(statusData.amountFen) : localRecord ? formatFenToYuan(localRecord.amountFen) : '待确认' }}</strong>
-        </div>
-      </aside>
-
-      <div class="progress-body" aria-live="polite">
-        <div class="status-header">
-          <span class="status-symbol" :class="statusView.tone">
-            <PhCheckCircle v-if="effectivePhase === 'PAID_GRANTED'" :size="30" weight="fill" />
-            <PhShieldCheck v-else-if="effectivePhase === 'UNAUTH'" :size="30" weight="duotone" />
-            <PhXCircle v-else-if="effectivePhase === 'CLOSED' || effectivePhase === 'REJECTED'" :size="30" weight="duotone" />
+    <!-- V2 Two-Column Calm Progress Layout (1.45fr Tinted Step Card + 1fr Prism Summary Sheet) -->
+    <section class="orderpage">
+      <!-- Left: Soft Tinted Step Card -->
+      <div class="stepCard" :class="{ wait: isWarmWaitTone, closed: effectivePhase === 'CLOSED' || effectivePhase === 'REJECTED' }" aria-live="polite">
+        <div class="step-top-bar">
+          <span class="bigstate" :class="statusView.tone">
+            <PhCheckCircle v-if="effectivePhase === 'PAID_GRANTED'" :size="28" weight="fill" />
+            <PhShieldCheck v-else-if="effectivePhase === 'UNAUTH'" :size="28" weight="duotone" />
+            <PhXCircle v-else-if="effectivePhase === 'CLOSED' || effectivePhase === 'REJECTED'" :size="28" weight="duotone" />
             <PhWarningCircle
               v-else-if="
                 effectivePhase === 'PAYMENT_UNCERTAIN' ||
@@ -630,21 +604,34 @@ const statusView = computed(() => {
                 effectivePhase === 'LOAD_ERROR' ||
                 effectivePhase === 'CLOSING'
               "
-              :size="30"
+              :size="28"
               weight="duotone"
             />
-            <PhClockCountdown v-else-if="effectivePhase === 'PENDING_PAYMENT'" :size="30" weight="duotone" />
-            <PhSpinnerGap v-else :size="30" class="icon-spin" />
+            <PhClockCountdown v-else-if="effectivePhase === 'PENDING_PAYMENT'" :size="28" weight="duotone" />
+            <PhSpinnerGap v-else :size="28" class="icon-spin" />
           </span>
 
-          <span v-if="effectivePhase === 'PENDING_PAYMENT' && statusData?.expireAt" class="countdown-chip tabular-nums">
-            剩余 {{ formatCountdown(remainingMs) }}
-          </span>
+          <div class="step-top-meta">
+            <span v-if="effectivePhase === 'PENDING_PAYMENT' && statusData?.expireAt" class="countdown-chip tabular-nums">
+              剩余 {{ formatCountdown(remainingMs) }}
+            </span>
+            <span v-else-if="statusData?.orderNo" class="order-mono mono">{{ statusData.orderNo }}</span>
+          </div>
         </div>
 
-        <div class="status-copy">
-          <h1 class="status-title">{{ statusView.title }}</h1>
-          <p class="status-sub">{{ statusView.subtitle }}</p>
+        <h1 class="status-title">{{ statusView.title }}</h1>
+        <p class="status-sub">{{ statusView.subtitle }}</p>
+
+        <!-- V2 Horizontal Segmented Progress Bar -->
+        <div v-if="statusData" class="pathlist" aria-label="交易步骤">
+          <div
+            v-for="step in timelineSteps"
+            :key="step.key"
+            :class="step.state"
+            :aria-current="step.state === 'current' ? 'step' : undefined"
+          >
+            {{ step.label }}
+          </div>
         </div>
 
         <div v-if="pollingElapsed && authStore.isLoggedIn && !notFound" class="notice-banner info" role="status">
@@ -674,21 +661,6 @@ const statusView = computed(() => {
             <span>{{ inlineError }}</span>
           </div>
 
-          <dl class="detail-list">
-            <div v-if="localRecord?.packageTitle" class="detail-row">
-              <dt>所选套餐</dt>
-              <dd>{{ localRecord.packageTitle }}</dd>
-            </div>
-            <div class="detail-row">
-              <dt>请求号</dt>
-              <dd class="mono">{{ requestId }}</dd>
-            </div>
-            <div v-if="localRecord?.purchaseNo" class="detail-row">
-              <dt>购买号</dt>
-              <dd class="mono">{{ localRecord.purchaseNo }}</dd>
-            </div>
-          </dl>
-
           <div class="action-bar">
             <button
               type="button"
@@ -703,32 +675,8 @@ const statusView = computed(() => {
           </div>
         </template>
 
-        <!-- Active / Terminal Purchase Details -->
+        <!-- Active / Terminal Purchase Actions -->
         <template v-else-if="statusData">
-          <dl class="detail-list">
-            <div class="detail-row">
-              <dt>订单号</dt>
-              <dd class="mono">{{ statusData.orderNo || '尚未生成' }}</dd>
-            </div>
-            <div class="detail-row">
-              <dt>付款状态</dt>
-              <dd>{{ paymentSummaryLabel }}</dd>
-            </div>
-            <div class="detail-row">
-              <dt>算力发放</dt>
-              <dd>{{ grantSummaryLabel }}</dd>
-            </div>
-            <div v-if="effectivePhase === 'PAID_GRANTED' && creditsStore.balance" class="detail-row">
-              <dt>当前可用余额</dt>
-              <dd class="tabular-nums highlight-balance">{{ creditsStore.balance.available }} 点</dd>
-            </div>
-            <div class="detail-row muted-row">
-              <dt>请求号 / 购买号</dt>
-              <dd class="mono">{{ statusData.requestId }} · {{ statusData.purchaseNo }}</dd>
-            </div>
-          </dl>
-
-          <!-- Payment Channel Picker only while PENDING_PAYMENT -->
           <div v-if="effectivePhase === 'PENDING_PAYMENT'" class="channel-picker" role="radiogroup" aria-label="选择支付方式">
             <button
               type="button"
@@ -739,7 +687,7 @@ const statusView = computed(() => {
               @click="selectedChannel = 'ALIPAY_SANDBOX'"
             >
               <strong>支付宝沙箱支付</strong>
-              <span>{{ paymentChannels.alipaySandboxEnabled ? '支持沙箱账号在线真实流程付款' : '待配置 AI_ALIPAY_* 密钥启用' }}</span>
+              <span>{{ paymentChannels.alipaySandboxEnabled ? '支持沙箱账号在线流程付款' : '待配置 AI_ALIPAY_* 密钥启用' }}</span>
             </button>
             <button
               v-if="paymentChannels.mockEnabled"
@@ -751,7 +699,7 @@ const statusView = computed(() => {
               @click="selectedChannel = 'MOCK'"
             >
               <strong>本地快速模拟支付</strong>
-              <span>开发测试一键秒付，不产生真实扣款</span>
+              <span>开发测试一键秒付，不扣真实资金</span>
             </button>
           </div>
 
@@ -854,6 +802,10 @@ const statusView = computed(() => {
               <RouterLink to="/create" class="btn btn-secondary btn-lg">返回工作台</RouterLink>
             </template>
           </div>
+
+          <button type="button" class="step-detail-link" @click="storyDrawerOpen = true">
+            查看购买明细 ↗
+          </button>
         </template>
 
         <div v-else class="loading-row">
@@ -861,6 +813,49 @@ const statusView = computed(() => {
           <span>正在查询购买进度…</span>
         </div>
       </div>
+
+      <!-- Right: V2 Prism Summary Sheet -->
+      <aside class="sheet-card" aria-label="订单概要">
+        <img :src="'/welcome/hero-prism.jpg'" alt="" class="sheet-banner" />
+
+        <div class="sheet-title-row">
+          <h2>{{ localRecord?.packageTitle || '算力套餐' }}</h2>
+          <span v-if="statusData" class="tabular-nums sheet-pts">{{ statusData.credits }} 点</span>
+        </div>
+
+        <dl v-if="statusData || effectivePhase === 'LOAD_ERROR'" class="detail-list tabular-nums">
+          <div class="detail-row">
+            <dt>购买方式</dt>
+            <dd>{{ isSeckillFlow ? '限时抢购' : '常规购买' }}</dd>
+          </div>
+          <div class="detail-row">
+            <dt>{{ effectivePhase === 'QUEUED' || effectivePhase === 'REJECTED' ? '活动报价' : '套餐金额' }}</dt>
+            <dd>{{ statusData ? formatFenToYuan(statusData.amountFen) : localRecord ? formatFenToYuan(localRecord.amountFen) : '待确认' }}</dd>
+          </div>
+          <div class="detail-row">
+            <dt>支付状态</dt>
+            <dd>{{ paymentSummaryLabel }}</dd>
+          </div>
+          <div class="detail-row">
+            <dt>算力发放</dt>
+            <dd>{{ grantSummaryLabel }}</dd>
+          </div>
+          <div class="detail-row">
+            <dt>订单号</dt>
+            <dd class="mono">{{ statusData?.orderNo || '尚未生成' }}</dd>
+          </div>
+        </dl>
+        <div v-else class="sheet-loading" aria-hidden="true">
+          <span class="skeleton sk-row" />
+          <span class="skeleton sk-row" />
+          <span class="skeleton sk-row short" />
+        </div>
+
+        <div v-if="authStore.isLoggedIn && creditsStore.balance" class="sheet-balance tabular-nums">
+          <span>账户可用</span>
+          <strong>{{ creditsStore.balance.available }} 点</strong>
+        </div>
+      </aside>
     </section>
 
     <ConfirmModal
@@ -873,12 +868,62 @@ const statusView = computed(() => {
       @confirm="handleConfirmCancel"
       @cancel="cancelModalOpen = false"
     />
+
+    <!-- Purchase Story Drawer ("查看购买明细 ↗") -->
+    <Teleport to="body">
+      <div
+        v-if="storyDrawerOpen && statusData"
+        class="modal-backdrop drawer-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="购买明细"
+        @click.self="storyDrawerOpen = false"
+        @keydown.esc="storyDrawerOpen = false"
+      >
+        <div class="drawer-sheet">
+          <div class="drawer-head">
+            <h3>这笔购买的进度</h3>
+            <button type="button" class="close-ico" aria-label="关闭" @click="storyDrawerOpen = false">
+              <PhX :size="18" />
+            </button>
+          </div>
+          <div class="drawer-body">
+            <div class="drawer-pkg-row tabular-nums">
+              <strong>{{ localRecord?.packageTitle || '算力套餐' }} · {{ statusData.credits }} 点</strong>
+              <strong>{{ formatFenToYuan(statusData.amountFen) }}</strong>
+            </div>
+            <p class="drawer-mono mono">请求号 {{ statusData.requestId }} · 购买号 {{ statusData.purchaseNo }}</p>
+            <div class="story-timeline">
+              <div class="story-step">
+                <b>已收到购买请求</b>
+                <p>从购买记录回来，依然可以凭原请求号查看这笔购买状态。</p>
+              </div>
+              <div class="story-step">
+                <b>{{ paymentSummaryLabel }}</b>
+                <p>核对支付结果期间会暂停再次付款入口，避免重复扣款。</p>
+              </div>
+              <div class="story-step">
+                <b>{{ grantSummaryLabel }}</b>
+                <p>算力仅入账一次，重复查看此页不会重复发点。</p>
+              </div>
+            </div>
+            <RouterLink
+              :to="effectivePhase === 'PAID_GRANTED' ? '/credits?tab=ledger' : '/credits/orders'"
+              class="btn btn-secondary btn-block drawer-bottom-btn"
+              @click="storyDrawerOpen = false"
+            >
+              {{ effectivePhase === 'PAID_GRANTED' ? '查看算力流水' : '查看购买记录' }}
+            </RouterLink>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </main>
 </template>
 
 <style scoped>
 .purchase-page {
-  max-width: 1060px;
+  max-width: 1120px;
 }
 
 .back-row {
@@ -899,197 +944,173 @@ const statusView = computed(() => {
   text-decoration: underline;
 }
 
-/* Proposal 1 Screen 10: Light Neutral Split Card */
-.paths-shell {
+/* V2 1.45fr / 1fr Order Page */
+.orderpage {
   display: grid;
-  grid-template-columns: 296px minmax(0, 1fr);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: 22px;
-  box-shadow: 0 12px 36px rgba(24, 24, 27, 0.06);
-  overflow: hidden;
-}
-
-/* Left Soft Neutral Timeline Pane (replaces dark purple gradient) */
-.timeline-aside {
-  background: var(--bg-sidebar);
-  box-shadow: inset -1px 0 0 var(--border-subtle);
-  color: var(--text-primary);
-  padding: 28px 26px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
+  grid-template-columns: minmax(0, 1.45fr) minmax(300px, 1fr);
+  align-items: start;
   gap: 24px;
 }
 
-.aside-head small {
-  font-size: 12px;
-  font-weight: 550;
-  color: var(--text-muted);
-}
-
-.aside-head h2 {
-  margin: 6px 0 0;
-  font-size: 18px;
-  font-weight: 700;
-  line-height: 1.35;
-  color: var(--text-primary);
-}
-
-.order-stepper {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+.stepCard {
+  background: linear-gradient(145deg, #f0f5f3, #ffffff 76%);
+  border: 1px solid #e5eceb;
+  border-radius: 22px;
+  padding: clamp(24px, 3vw, 44px);
   display: grid;
+  gap: 16px;
 }
 
-.order-stepper li {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 13px;
-  min-height: 56px;
-  color: var(--text-muted);
-  font-size: 13.5px;
-  font-weight: 500;
+.stepCard.wait {
+  background: linear-gradient(150deg, #f8f2e8, #ffffff 75%);
+  border-color: #eee5d8;
 }
 
-.order-stepper li:not(:last-child)::before {
-  content: '';
-  position: absolute;
-  top: 50%;
-  bottom: -50%;
-  left: 14px;
-  width: 1px;
-  background: var(--border-default);
+.stepCard.closed {
+  background: linear-gradient(150deg, #f7f3f2, #ffffff 75%);
+  border-color: #ece3e1;
 }
 
-.step-dot {
-  position: relative;
-  z-index: 1;
-  width: 29px;
-  height: 29px;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  color: var(--text-muted);
-  font-size: 12px;
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-.order-stepper li.done {
-  color: var(--text-secondary);
-}
-
-.order-stepper li.done .step-dot {
-  background: var(--tone-success-bg);
-  border-color: var(--tone-success-border);
-  color: var(--tone-success-text);
-}
-
-.order-stepper li.current {
-  color: var(--text-primary);
-  font-weight: 650;
-}
-
-.order-stepper li.current .step-dot {
-  background: var(--brand-primary);
-  border-color: var(--brand-primary);
-  color: var(--brand-on-primary);
-  box-shadow: 0 0 0 4px rgba(24, 24, 27, 0.1);
-}
-
-.aside-foot {
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 16px;
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-}
-
-.aside-foot small {
-  font-size: 12.5px;
-  color: var(--text-muted);
-}
-
-.aside-foot strong {
-  font-size: 26px;
-  font-weight: 800;
-  letter-spacing: -0.025em;
-  color: var(--text-primary);
-}
-
-/* Right Action Body */
-.progress-body {
-  padding: clamp(22px, 3.2vw, 42px);
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 18px;
-  min-height: 490px;
-  background: var(--bg-surface);
-}
-
-.status-header {
+.step-top-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
 
-.status-symbol {
-  width: 50px;
-  height: 50px;
-  border-radius: 50%;
+.bigstate {
+  width: 56px;
+  height: 56px;
+  border-radius: 18px;
+  background: #ffffff;
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 4px 12px rgba(38, 38, 41, 0.05);
   display: grid;
   place-items: center;
-  background: var(--bg-subtle);
   color: var(--text-primary);
 }
 
-.status-symbol.success {
-  background: var(--tone-success-bg);
-  color: var(--tone-success-text);
-}
-
-.status-symbol.warning {
-  background: var(--tone-warning-bg);
-  color: var(--tone-warning-text);
-}
-
-.status-symbol.danger {
-  background: var(--tone-danger-bg);
-  color: var(--tone-danger-text);
-}
+.bigstate.success { color: var(--tone-good); }
+.bigstate.warning { color: #9b521a; }
+.bigstate.info { color: var(--tone-blue); }
+.bigstate.danger { color: var(--tone-warn); }
 
 .countdown-chip {
   padding: 5px 12px;
   border-radius: var(--radius-pill);
-  background: var(--tone-warning-bg);
-  border: 1px solid var(--tone-warning-border);
-  color: var(--tone-warning-text);
+  background: #ffffff;
+  border: 1px solid #ecdcc4;
+  color: #9b521a;
   font-size: 12.5px;
   font-weight: 700;
 }
 
+.order-mono {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .status-title {
-  margin: 0;
-  font-size: clamp(22px, 2vw, 27px);
-  font-weight: 750;
-  line-height: 1.3;
+  margin: 4px 0 0;
+  font-size: clamp(23px, 2vw, 32px);
+  font-weight: 700;
+  line-height: 1.28;
   letter-spacing: -0.025em;
   color: var(--text-primary);
 }
 
 .status-sub {
-  margin: 7px 0 0;
-  font-size: 13.5px;
-  color: var(--text-secondary);
-  line-height: 1.7;
+  margin: 0;
+  font-size: 14.5px;
+  color: #53585d;
+  line-height: 1.78;
   max-width: 54ch;
+}
+
+/* V2 Horizontal Top-Border Segmented Progress Steps */
+.pathlist {
+  display: flex;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+
+.pathlist div {
+  flex: 1;
+  padding-top: 9px;
+  font-size: 12.5px;
+  color: #737678;
+  border-top: 4px solid #dedfde;
+}
+
+.pathlist .met {
+  border-color: #57917c;
+  color: var(--tone-good);
+}
+
+.pathlist .current {
+  border-color: #19191c;
+  color: #171819;
+  font-weight: 650;
+}
+
+.channel-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.channel-option {
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border-default);
+  background: rgba(255, 255, 255, 0.92);
+  text-align: left;
+  display: grid;
+  gap: 3px;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.channel-option strong {
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.channel-option span {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.channel-option.selected {
+  border-color: var(--brand-primary);
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px var(--brand-primary);
+}
+
+.channel-option.disabled {
+  opacity: 0.55;
+}
+
+.action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.step-detail-link {
+  justify-self: start;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 550;
+  color: #565961;
+}
+
+.step-detail-link:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 4px;
 }
 
 .inline-link {
@@ -1098,14 +1119,67 @@ const statusView = computed(() => {
   text-decoration: underline;
 }
 
+.loading-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+}
+
+/* Right V2 Prism Summary Sheet */
+.sheet-card {
+  background: #ffffff;
+  border: 1px solid var(--border-default);
+  border-radius: 20px;
+  padding: 20px;
+  display: grid;
+  gap: 16px;
+}
+
+.sheet-banner {
+  width: 100%;
+  height: 130px;
+  border-radius: 12px;
+  object-fit: cover;
+}
+
+.sheet-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sheet-title-row h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.sheet-pts {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+
 .detail-list {
   margin: 0;
-  padding: 16px 18px;
-  border-radius: 12px;
-  background: var(--bg-canvas);
-  border: 1px solid var(--border-subtle);
   display: grid;
   gap: 10px;
+}
+
+.sheet-loading {
+  display: grid;
+  gap: 10px;
+}
+
+.sk-row {
+  height: 16px;
+  width: 100%;
+}
+
+.sk-row.short {
+  width: 65%;
 }
 
 .detail-row {
@@ -1113,7 +1187,7 @@ const statusView = computed(() => {
   align-items: baseline;
   justify-content: space-between;
   gap: 14px;
-  font-size: 13px;
+  font-size: 13.5px;
 }
 
 .detail-row dt {
@@ -1129,123 +1203,130 @@ const statusView = computed(() => {
   word-break: break-all;
 }
 
-.detail-row.muted-row {
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
-  font-size: 12px;
-  color: var(--text-muted);
+.sheet-balance {
+  border-top: 1px dashed #d2d3d4;
+  padding-top: 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 14px;
 }
 
-.detail-row.muted-row dd {
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-
-.highlight-balance {
-  color: var(--tone-success-text);
+.sheet-balance strong {
+  font-size: 18px;
   font-weight: 700;
 }
 
-.channel-picker {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 10px;
+/* Story Drawer */
+.drawer-backdrop {
+  justify-content: flex-end;
+  padding: 0;
 }
 
-.channel-option {
-  padding: 14px 16px;
-  border-radius: 12px;
-  border: 1.5px solid var(--border-default);
+.drawer-sheet {
+  width: min(400px, 96vw);
+  height: 100%;
   background: var(--bg-surface);
-  text-align: left;
-  display: grid;
-  gap: 4px;
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  border-left: 1px solid var(--border-default);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
 }
 
-.channel-option:hover:not(.disabled) {
-  border-color: var(--border-strong);
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
-.channel-option strong {
-  font-size: 14px;
-  color: var(--text-primary);
+.drawer-head h3 {
+  margin: 0;
+  font-size: 16px;
 }
 
-.channel-option span {
+.close-ico {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  display: inline-grid;
+  place-items: center;
+}
+
+.drawer-body {
+  padding: 18px 20px 20px;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.drawer-pkg-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 15px;
+}
+
+.drawer-mono {
+  margin: 0;
   font-size: 12px;
   color: var(--text-muted);
+  word-break: break-all;
 }
 
-.channel-option.selected {
-  border-color: var(--brand-primary);
-  background: var(--bg-surface);
-  box-shadow: inset 0 0 0 1px var(--brand-primary), 0 4px 12px rgba(24, 24, 27, 0.05);
+.story-timeline {
+  padding: 6px 0 0 6px;
 }
 
-.channel-option.disabled {
-  opacity: 0.55;
+.story-step {
+  position: relative;
+  padding: 0 0 20px 20px;
+  border-left: 1px solid #d3dcd6;
 }
 
-.demo-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--text-muted);
+.story-step:last-child {
+  border-left-color: transparent;
+  padding-bottom: 4px;
 }
 
-.action-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
+.story-step::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: -6px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--tone-good);
+  box-shadow: 0 0 0 4px #eef5f0;
 }
 
-.loading-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--text-muted);
+.story-step b {
+  display: block;
+  font-size: 14px;
 }
 
-@media (max-width: 820px) {
-  .paths-shell {
+.story-step p {
+  margin: 3px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.drawer-bottom-btn {
+  margin-top: auto;
+}
+
+@media (max-width: 825px) {
+  .orderpage {
     grid-template-columns: 1fr;
   }
 
-  .timeline-aside {
-    box-shadow: none;
-    border-bottom: 1px solid var(--border-subtle);
-    padding: 18px;
-    gap: 16px;
-  }
-
-  .order-stepper {
-    display: flex;
-    justify-content: space-between;
-    gap: 4px;
-  }
-
-  .order-stepper li {
-    flex: 1;
-    flex-direction: column;
-    justify-content: center;
-    text-align: center;
-    gap: 6px;
-    min-height: 0;
-    font-size: 11.5px;
-  }
-
-  .order-stepper li:not(:last-child)::before {
-    top: 14px;
-    bottom: auto;
-    left: 50%;
-    width: 100%;
-    height: 1px;
-  }
-
-  .progress-body {
-    min-height: 0;
+  .sheet-banner {
+    display: none;
   }
 
   .action-bar .btn {

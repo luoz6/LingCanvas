@@ -2,7 +2,6 @@
 import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
-  PhArrowLeft,
   PhArrowRight,
   PhArrowsLeftRight,
   PhArrowsOutSimple,
@@ -14,14 +13,14 @@ import {
   PhXCircle
 } from '@phosphor-icons/vue'
 import { ApiError } from '@/api/http'
-import { cancelBatch, downloadBatch, getBatch } from '@/api/templates'
+import { cancelBatch, downloadBatch, getBatch, listBatches } from '@/api/templates'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import PrivateImage from '@/components/PrivateImage.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useCreditsStore } from '@/stores/credits'
 import { useMediaStore } from '@/stores/media'
 import { useUiStore } from '@/stores/ui'
-import type { BatchDetail } from '@/types/templates'
+import type { BatchDetail, BatchSummary } from '@/types/templates'
 import { cropPng, ratios, type CropRatio } from '@/utils/crop'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 import { formatBatchDisplayTitle, formatTaskFailureReason, triggerBlobDownload } from '@/utils/format'
@@ -37,19 +36,32 @@ const loading = ref(false)
 const message = ref('')
 const actionMessage = ref('')
 const ratio = ref<CropRatio>('1:1')
-const cropRatio = computed(() => ratio.value.replace(':', ' / '))
 const exporting = ref('')
 const selected = ref<string[]>([])
 const compareMode = ref<'side' | 'slider'>('side')
 const sliderPercent = ref(50)
-const lightboxAsset = ref<{ assetId: string; label: string } | null>(null)
+const lightboxAsset = ref<{ assetId: string; label: string; taskId: string } | null>(null)
+const failureDetailItem = ref<BatchDetail['items'][number] | null>(null)
+const storyDrawerOpen = ref(false)
 const confirmCancel = ref(false)
 const cancelling = ref(false)
 const downloading = ref(false)
 const retryAfter = ref(0)
 
+// Topbar "切换作品" batch switcher drawer
+const switcherBatches = ref<BatchSummary[]>([])
+const switcherLoading = ref(false)
+
 const succeededItems = computed(() =>
   (batch.value?.items ?? []).filter((item) => item.status === 'SUCCEEDED' && Boolean(item.assetId))
+)
+
+const queuedItems = computed(() =>
+  (batch.value?.items ?? []).filter((item) => item.status === 'QUEUED')
+)
+
+const queuedRefundEstimate = computed(() =>
+  queuedItems.value.reduce((sum, item) => sum + item.costCredits, 0)
 )
 
 const comparison = computed(() =>
@@ -70,7 +82,6 @@ watch(canUseSlider, (allowed) => {
 })
 
 const finishedCount = computed(() => (batch.value ? batch.value.total - batch.value.pending : 0))
-
 const batchHeading = computed(() => (batch.value ? formatBatchDisplayTitle(batch.value) : '批次详情'))
 
 const status: Record<string, string> = {
@@ -118,6 +129,7 @@ let timer: number | undefined
 let interval = 0
 let cancelRequest: AbortController | undefined
 let archiveRequest: AbortController | undefined
+let switcherRequest: AbortController | undefined
 let retryTimer: number | undefined
 
 function itemLabel(item: BatchDetail['items'][number]): string {
@@ -194,6 +206,27 @@ async function load(): Promise<void> {
     }
   } finally {
     if (!current.signal.aborted) loading.value = false
+  }
+}
+
+async function loadSwitcherBatches(): Promise<void> {
+  if (!auth.isLoggedIn) {
+    switcherBatches.value = []
+    return
+  }
+  switcherRequest?.abort()
+  const current = new AbortController()
+  switcherRequest = current
+  switcherLoading.value = true
+  try {
+    const page = await listBatches(null, current.signal)
+    if (!current.signal.aborted) {
+      switcherBatches.value = page.items.slice(0, 12)
+    }
+  } catch {
+    // Keep drawer open even if fetch fails.
+  } finally {
+    if (!current.signal.aborted) switcherLoading.value = false
   }
 }
 
@@ -314,6 +347,15 @@ async function exportImage(assetId: string): Promise<void> {
 }
 
 watch(
+  () => ui.studioModal,
+  (modal) => {
+    if (modal === 'batches') {
+      void loadSwitcherBatches()
+    }
+  }
+)
+
+watch(
   [() => route.params.batchId, () => auth.session],
   () => {
     exporting.value = ''
@@ -321,6 +363,8 @@ watch(
     compareMode.value = 'side'
     sliderPercent.value = 50
     lightboxAsset.value = null
+    failureDetailItem.value = null
+    storyDrawerOpen.value = false
     stopActions()
     batch.value = undefined
     message.value = ''
@@ -340,6 +384,7 @@ onScopeDispose(() => {
   exporting.value = ''
   stop()
   stopActions()
+  switcherRequest?.abort()
   document.removeEventListener('visibilitychange', onVisibility)
 })
 </script>
@@ -367,405 +412,442 @@ onScopeDispose(() => {
       </div>
     </div>
 
-    <div v-else-if="batch" class="proof-shell">
-      <!-- Pure White Top Action Bar (matches Proposal 1 Screen 05) -->
-      <header class="proof-topbar">
-        <div class="topbar-left">
-          <RouterLink :to="{ path: '/library', query: { tab: 'batches' } }" class="back-link">
-            <PhArrowLeft :size="15" />
-            <span>任务中心</span>
-          </RouterLink>
-          <span class="crumb-sep" aria-hidden="true">/</span>
-          <h1 class="topbar-title">{{ batchHeading }}</h1>
-          <span class="mono batch-id-chip">{{ batch.batchId }}</span>
-        </div>
-
-        <div v-if="canUseSlider" class="mode-tabs" role="group" aria-label="对比显示方式">
-          <button
-            type="button"
-            :aria-pressed="compareMode === 'side'"
-            @click="compareMode = 'side'"
-          >
-            并排对比
-          </button>
-          <button
-            type="button"
-            :aria-pressed="compareMode === 'slider'"
-            @click="compareMode = 'slider'"
-          >
-            滑动对比
-          </button>
-        </div>
-
-        <div class="topbar-actions">
-          <button
-            v-if="succeededItems.length > 1"
-            type="button"
-            class="btn btn-secondary btn-sm"
-            @click="swapSides"
-          >
-            <PhArrowsLeftRight :size="14" />
-            <span>交换 A/B</span>
-          </button>
-          <button
-            v-if="batch.pending === 0 && batch.succeeded > 0"
-            type="button"
-            class="btn btn-primary btn-sm"
-            :disabled="downloading || retryAfter > 0"
-            @click="downloadArchive"
-          >
-            <PhDownloadSimple :size="15" weight="bold" />
-            <span>{{ downloading ? '下载中…' : '下载 ZIP' }}</span>
-          </button>
-        </div>
-      </header>
-
-      <div class="proof-layout">
-        <!-- Left: Light Micro-Dot Proofing Stage & Bottom Filmstrip -->
-        <section class="proof-stage studio-dot-canvas" aria-label="选片对比区">
-          <div v-if="message" class="notice-banner danger stage-alert" role="alert">
-            <span>{{ message }}</span>
-            <button type="button" class="btn btn-secondary btn-sm" @click="load">重新查询</button>
+    <!-- V2 Calm Proofing Lighttable (left #f5f5f3) + 324px Settlement Rail (right white) -->
+    <div v-else-if="batch" class="proof-layout">
+      <!-- Left: V2 Lighttable -->
+      <section class="lighttable" aria-label="选片对比区">
+        <div class="lighttable-head">
+          <div class="head-meta">
+            <h1>{{ batchHeading }}</h1>
+            <small class="head-sub">{{ batch.templateTitle || '多风格创作' }} / 批次 {{ batch.batchId }}</small>
           </div>
 
-          <!-- Explicit User-Selected Comparison Section (keeps test contract [aria-label="作品对比"] exact) -->
-          <section v-if="comparison.length" class="compare-stage" aria-label="作品对比">
-            <div v-if="compareMode === 'slider' && comparison.length === 2" class="slider-compare">
-              <div class="split-frame" :style="{ '--at': `${sliderPercent}%` }">
-                <div class="split-layer base">
-                  <PrivateImage :asset-id="comparison[1].assetId!" :alt="`B 位 · ${itemLabel(comparison[1])}`" fit="cover" />
-                </div>
-                <div class="split-layer overlay">
-                  <PrivateImage :asset-id="comparison[0].assetId!" :alt="`A 位 · ${itemLabel(comparison[0])}`" fit="cover" />
-                </div>
-                <div class="split-grip" aria-hidden="true">
-                  <span class="grip-knob"><PhArrowsLeftRight :size="16" /></span>
-                </div>
-                <span class="frame-stamp left"><i class="stamp-dot" aria-hidden="true" />A · {{ itemLabel(comparison[0]) }}</span>
-                <span class="frame-stamp right"><i class="stamp-dot" aria-hidden="true" />B · {{ itemLabel(comparison[1]) }}</span>
-                <input
-                  v-model.number="sliderPercent"
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="1"
-                  class="split-range"
-                  aria-label="拖动或使用方向键对比左右两张作品"
-                />
-              </div>
-              <div class="sr-figures" aria-hidden="true">
-                <figure v-for="item in comparison" :key="item.taskId" />
-              </div>
-            </div>
+          <div v-if="canUseSlider" class="mode-tabs" role="group" aria-label="对比显示方式">
+            <button
+              type="button"
+              :aria-pressed="compareMode === 'side'"
+              @click="compareMode = 'side'"
+            >
+              并排预览
+            </button>
+            <button
+              type="button"
+              :aria-pressed="compareMode === 'slider'"
+              @click="compareMode = 'slider'"
+            >
+              滑动对比
+            </button>
+          </div>
+        </div>
 
-            <div v-else class="compare-grid" :class="{ single: comparison.length === 1 }">
-              <figure v-for="(item, idx) in comparison" :key="item.taskId" class="compare-figure">
-                <div class="compare-preview">
-                  <PrivateImage :asset-id="item.assetId!" :alt="`第 ${item.index + 1} 张`" fit="cover" />
-                  <span class="frame-stamp left">
-                    <i class="stamp-dot" aria-hidden="true" />{{ idx === 0 ? 'A' : 'B' }} · {{ itemLabel(item) }}
-                  </span>
-                  <button
-                    type="button"
-                    class="expand-btn"
-                    :aria-label="`放大查看 ${itemLabel(item)}`"
-                    @click="lightboxAsset = { assetId: item.assetId!, label: itemLabel(item) }"
-                  >
-                    <PhArrowsOutSimple :size="15" />
-                  </button>
-                </div>
-                <figcaption>第 {{ item.index + 1 }} 张 · {{ itemLabel(item) }}</figcaption>
-              </figure>
-            </div>
-          </section>
+        <div v-if="message" class="notice-banner danger stage-alert" role="alert">
+          <span>{{ message }}</span>
+          <button type="button" class="btn btn-secondary btn-sm" @click="load">重新查询</button>
+        </div>
 
-          <!-- Default Proof Stage when no explicit compare subset toggled yet -->
-          <section v-else class="compare-stage" aria-label="成图预览">
-            <!-- Constraint #4: All failed -> lead with failure reasons, refund assurance, and requote -->
-            <div v-if="batch.succeeded === 0 && batch.pending === 0" class="stage-empty-state">
-              <PhWarningCircle :size="36" weight="duotone" class="empty-tone danger" />
-              <h2>本批次暂未交付作品</h2>
-              <p class="empty-desc">
-                {{ batch.failed }} 张失败、{{ batch.cancelled }} 张取消，已返还 {{ batch.releasedCredits }} 点至你的可用余额。
-                你可以针对单张失败画风重新确认报价并重试。
-              </p>
-              <div class="failed-shortcuts">
-                <RouterLink
-                  v-for="item in batch.items.filter((i) => i.status === 'FAILED')"
-                  :key="item.taskId"
-                  :to="{ path: '/create', query: { sourceTaskId: item.taskId } }"
-                  class="btn btn-primary btn-sm"
+        <!-- Explicit User-Selected Comparison Section (keeps [aria-label="作品对比"] + <figure> test contract) -->
+        <section v-if="comparison.length" class="showcase" aria-label="作品对比">
+          <div v-if="compareMode === 'slider' && comparison.length === 2" class="slider-wrap">
+            <div class="split-frame" :style="{ '--at': `${sliderPercent}%` }">
+              <div class="split-layer base">
+                <PrivateImage :asset-id="comparison[1].assetId!" :alt="`B 位 · ${itemLabel(comparison[1])}`" fit="cover" />
+              </div>
+              <div class="split-layer overlay">
+                <PrivateImage :asset-id="comparison[0].assetId!" :alt="`A 位 · ${itemLabel(comparison[0])}`" fit="cover" />
+              </div>
+              <div class="split-grip" aria-hidden="true">
+                <span class="grip-knob"><PhArrowsLeftRight :size="16" /></span>
+              </div>
+              <span class="frame-stamp left">A · {{ itemLabel(comparison[0]) }}</span>
+              <span class="frame-stamp right">B · {{ itemLabel(comparison[1]) }}</span>
+              <input
+                v-model.number="sliderPercent"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                class="split-range"
+                aria-label="拖动或使用方向键对比左右两张作品"
+              />
+            </div>
+            <div class="sr-figures" aria-hidden="true">
+              <figure v-for="item in comparison" :key="item.taskId" />
+            </div>
+          </div>
+
+          <div v-else class="twins" :class="{ solo: comparison.length === 1 }">
+            <figure v-for="(item, idx) in comparison" :key="item.taskId" class="twin-card">
+              <div class="twin-media">
+                <PrivateImage :asset-id="item.assetId!" :alt="`第 ${item.index + 1} 张`" fit="cover" />
+                <span class="frame-stamp left">{{ idx === 0 ? 'A' : 'B' }} · {{ itemLabel(item) }}</span>
+                <button
+                  type="button"
+                  class="expand-btn"
+                  :aria-label="`放大查看 ${itemLabel(item)}`"
+                  @click="lightboxAsset = { assetId: item.assetId!, label: itemLabel(item), taskId: item.taskId }"
                 >
-                  重新报价 · {{ itemLabel(item) }}
-                </RouterLink>
+                  <PhArrowsOutSimple :size="15" />
+                </button>
               </div>
-            </div>
+            </figure>
+          </div>
+        </section>
 
-            <!-- Still generating with 0 delivered so far -->
-            <div v-else-if="batch.succeeded === 0" class="stage-empty-state">
-              <PhSparkle :size="36" weight="duotone" class="empty-tone info" />
-              <h2>作品正在排队与绘制中</h2>
-              <p class="empty-desc">
-                当前 {{ batch.pending }} 张处理中（仍冻结 {{ batch.frozenCredits }} 点）。首张交付后将自动呈现在此画布上。
-              </p>
+        <!-- Default Showcase Stage -->
+        <section v-else class="showcase" aria-label="成图预览">
+          <!-- All failed -> lead with refund assurance & single-item requote -->
+          <div v-if="batch.succeeded === 0 && batch.pending === 0" class="stage-empty-state">
+            <PhWarningCircle :size="36" weight="duotone" class="empty-tone danger" />
+            <h2>本批次暂未交付作品</h2>
+            <p class="empty-desc">
+              {{ batch.failed }} 张失败、{{ batch.cancelled }} 张取消，已返还 {{ batch.releasedCredits }} 点至你的可用余额。
+              可针对单张失败画风重新确认报价并重试。
+            </p>
+            <div class="failed-shortcuts">
+              <RouterLink
+                v-for="item in batch.items.filter((i) => i.status === 'FAILED')"
+                :key="item.taskId"
+                :to="{ path: '/create', query: { sourceTaskId: item.taskId } }"
+                class="btn btn-primary btn-sm"
+              >
+                重新报价 · {{ itemLabel(item) }}
+              </RouterLink>
             </div>
+          </div>
 
-            <!-- Single succeeded image -> show large directly -->
-            <div v-else-if="stagePair.length === 1" class="single-hero-preview">
-              <figure class="compare-figure">
-                <div class="compare-preview">
-                  <PrivateImage :asset-id="stagePair[0].assetId!" :alt="itemLabel(stagePair[0])" fit="cover" />
-                  <span class="frame-stamp left"><i class="stamp-dot" aria-hidden="true" />{{ itemLabel(stagePair[0]) }}</span>
-                  <button
-                    type="button"
-                    class="expand-btn"
-                    :aria-label="`放大查看 ${itemLabel(stagePair[0])}`"
-                    @click="lightboxAsset = { assetId: stagePair[0].assetId!, label: itemLabel(stagePair[0]) }"
-                  >
-                    <PhArrowsOutSimple :size="15" />
-                  </button>
-                </div>
-                <figcaption>第 {{ stagePair[0].index + 1 }} 张 · {{ itemLabel(stagePair[0]) }}</figcaption>
-              </figure>
-            </div>
+          <!-- Generating with 0 delivered -->
+          <div v-else-if="batch.succeeded === 0" class="stage-empty-state">
+            <PhSparkle :size="36" weight="duotone" class="empty-tone info" />
+            <h2>作品正在排队与绘制中</h2>
+            <p class="empty-desc">
+              当前 {{ batch.pending }} 张处理中（仍冻结 {{ batch.frozenCredits }} 点）。首张交付后将自动呈现在此画布上。
+            </p>
+          </div>
 
-            <!-- Two or more succeeded images -> side-by-side or slider -->
-            <div v-else-if="compareMode === 'slider'" class="slider-compare">
-              <div class="split-frame" :style="{ '--at': `${sliderPercent}%` }">
-                <div class="split-layer base">
-                  <PrivateImage :asset-id="stagePair[1].assetId!" :alt="`B 位 · ${itemLabel(stagePair[1])}`" fit="cover" />
-                </div>
-                <div class="split-layer overlay">
-                  <PrivateImage :asset-id="stagePair[0].assetId!" :alt="`A 位 · ${itemLabel(stagePair[0])}`" fit="cover" />
-                </div>
-                <div class="split-grip" aria-hidden="true">
-                  <span class="grip-knob"><PhArrowsLeftRight :size="16" /></span>
-                </div>
-                <span class="frame-stamp left"><i class="stamp-dot" aria-hidden="true" />A · {{ itemLabel(stagePair[0]) }}</span>
-                <span class="frame-stamp right"><i class="stamp-dot" aria-hidden="true" />B · {{ itemLabel(stagePair[1]) }}</span>
-                <input
-                  v-model.number="sliderPercent"
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="1"
-                  class="split-range"
-                  aria-label="拖动或使用方向键对比左右两张作品"
-                />
+          <!-- 1 delivered -->
+          <div v-else-if="stagePair.length === 1" class="twins solo">
+            <figure class="twin-card">
+              <div class="twin-media">
+                <PrivateImage :asset-id="stagePair[0].assetId!" :alt="itemLabel(stagePair[0])" fit="cover" />
+                <span class="frame-stamp left">{{ itemLabel(stagePair[0]) }}</span>
+                <button
+                  type="button"
+                  class="expand-btn"
+                  :aria-label="`放大查看 ${itemLabel(stagePair[0])}`"
+                  @click="lightboxAsset = { assetId: stagePair[0].assetId!, label: itemLabel(stagePair[0]), taskId: stagePair[0].taskId }"
+                >
+                  <PhArrowsOutSimple :size="15" />
+                </button>
               </div>
-            </div>
+            </figure>
+          </div>
 
-            <div v-else class="compare-grid">
-              <figure v-for="(item, idx) in stagePair" :key="item.taskId" class="compare-figure">
-                <div class="compare-preview">
-                  <PrivateImage :asset-id="item.assetId!" :alt="`第 ${item.index + 1} 张`" fit="cover" />
-                  <span class="frame-stamp left">
-                    <i class="stamp-dot" aria-hidden="true" />{{ idx === 0 ? 'A' : 'B' }} · {{ itemLabel(item) }}
-                  </span>
-                  <button
-                    type="button"
-                    class="expand-btn"
-                    :aria-label="`放大查看 ${itemLabel(item)}`"
-                    @click="lightboxAsset = { assetId: item.assetId!, label: itemLabel(item) }"
-                  >
-                    <PhArrowsOutSimple :size="15" />
-                  </button>
-                </div>
-                <figcaption>第 {{ item.index + 1 }} 张 · {{ itemLabel(item) }}</figcaption>
-              </figure>
+          <!-- >=2 delivered: Slider or Side-by-side -->
+          <div v-else-if="compareMode === 'slider'" class="slider-wrap">
+            <div class="split-frame" :style="{ '--at': `${sliderPercent}%` }">
+              <div class="split-layer base">
+                <PrivateImage :asset-id="stagePair[1].assetId!" :alt="`B 位 · ${itemLabel(stagePair[1])}`" fit="cover" />
+              </div>
+              <div class="split-layer overlay">
+                <PrivateImage :asset-id="stagePair[0].assetId!" :alt="`A 位 · ${itemLabel(stagePair[0])}`" fit="cover" />
+              </div>
+              <div class="split-grip" aria-hidden="true">
+                <span class="grip-knob"><PhArrowsLeftRight :size="16" /></span>
+              </div>
+              <span class="frame-stamp left">A · {{ itemLabel(stagePair[0]) }}</span>
+              <span class="frame-stamp right">B · {{ itemLabel(stagePair[1]) }}</span>
+              <input
+                v-model.number="sliderPercent"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                class="split-range"
+                aria-label="拖动或使用方向键对比左右两张作品"
+              />
             </div>
-          </section>
+          </div>
 
-          <!-- Docked White Bottom Strip: All Batch Items + Crop Ratio Pills -->
-          <div v-if="batch.succeeded > 0" class="proof-bottom">
-            <div class="filmstrip-list" role="group" aria-label="挑选批次画作对比">
+          <div v-else class="twins">
+            <figure v-for="(item, idx) in stagePair" :key="item.taskId" class="twin-card">
+              <div class="twin-media">
+                <PrivateImage :asset-id="item.assetId!" :alt="`第 ${item.index + 1} 张`" fit="cover" />
+                <span class="frame-stamp left">{{ idx === 0 ? 'A' : 'B' }} · {{ itemLabel(item) }}</span>
+                <button
+                  type="button"
+                  class="expand-btn"
+                  :aria-label="`放大查看 ${itemLabel(item)}`"
+                  @click="lightboxAsset = { assetId: item.assetId!, label: itemLabel(item), taskId: item.taskId }"
+                >
+                  <PhArrowsOutSimple :size="15" />
+                </button>
+              </div>
+            </figure>
+          </div>
+        </section>
+
+        <!-- Bottom Filmstrip + Swap + Ratio Selector -->
+        <div v-if="batch.succeeded > 0" class="lighttable-foot">
+          <div class="foot-controls">
+            <div class="foot-label-row">
+              <span class="foot-hint">选择图片替换 B 位</span>
+              <button v-if="succeededItems.length > 1" type="button" class="swap-link" @click="swapSides">
+                <span>交换左右</span>
+                <PhArrowsLeftRight :size="14" />
+              </button>
+            </div>
+            <div class="choices" role="group" aria-label="挑选批次画作对比">
               <template v-for="item in batch.items" :key="item.taskId">
                 <button
                   v-if="item.status === 'SUCCEEDED' && item.assetId"
                   type="button"
-                  class="proof-thumb"
+                  class="choice-thumb"
                   :aria-pressed="stagePair.some((p) => p.assetId === item.assetId)"
                   :aria-label="`切换对比 ${itemLabel(item)}`"
                   @click="pickFromFilmstrip(item.assetId)"
                 >
                   <PrivateImage :asset-id="item.assetId" :alt="itemLabel(item)" fit="cover" compact />
-                  <span
-                    v-if="stagePair.findIndex((p) => p.assetId === item.assetId) >= 0"
-                    class="thumb-slot-badge"
-                  >
+                  <b v-if="stagePair.findIndex((p) => p.assetId === item.assetId) >= 0">
                     {{ stagePair.findIndex((p) => p.assetId === item.assetId) === 0 ? 'A' : 'B' }}
-                  </span>
+                  </b>
                 </button>
-                <div v-else class="proof-thumb-state" :class="itemTone(item.status)" :title="`${itemLabel(item)} · ${status[item.status] || item.status}`">
-                  <span class="thumb-state-dot" :class="itemTone(item.status)" aria-hidden="true" />
-                  <span>{{ item.status === 'FAILED' ? '已返还' : status[item.status] || item.status }}</span>
-                </div>
               </template>
             </div>
-
-            <div class="crop-tools" role="group" aria-label="导出比例">
-              <div class="ratio-group">
-                <button
-                  v-for="size in ratios"
-                  :key="size"
-                  type="button"
-                  class="ratio-btn"
-                  :aria-pressed="size === ratio"
-                  @click="ratio = size"
-                >
-                  {{ size === '1:1' ? '原图 1:1' : size }}
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Right: Pure White Settlement Rail -->
-        <aside class="settlement-rail" aria-label="算力结算">
-          <div class="settlement-scroll">
-            <div class="settlement-head">
-              <div class="head-row">
-                <h2>批次结算</h2>
-                <span class="status-badge" :class="batch.status === 'SUCCEEDED' ? 'success' : batch.pending > 0 ? 'info' : 'warning'">
-                  {{ status[batch.status] || batch.status }}
-                </span>
-              </div>
-
-              <div class="progress-summary">
-                <div class="progress-numbers tabular-nums">
-                  <strong>{{ finishedCount }} / {{ batch.total }} 已结束</strong>
-                  <span>{{ batch.succeeded }} 张已交付</span>
-                </div>
-                <div class="segmented-meter" aria-hidden="true">
-                  <span
-                    v-for="item in batch.items"
-                    :key="item.taskId"
-                    class="meter-seg"
-                    :class="itemTone(item.status)"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <!-- 3-Column Light Conservation Card (matches Proposal 1 Screen 05) -->
-            <div class="conservation-card">
-              <dl class="conservation-grid tabular-nums">
-                <div class="con-cell">
-                  <dt>已消费</dt>
-                  <dd>{{ batch.consumedCredits }} 点</dd>
-                </div>
-                <div class="con-cell">
-                  <dt>已返还</dt>
-                  <dd :class="{ danger: batch.releasedCredits > 0 }">{{ batch.releasedCredits }} 点</dd>
-                </div>
-                <div class="con-cell">
-                  <dt>仍冻结</dt>
-                  <dd :class="{ info: batch.frozenCredits > 0 }">{{ batch.frozenCredits }} 点</dd>
-                </div>
-              </dl>
-            </div>
-
-            <p v-if="actionMessage" class="notice-banner warning" role="alert">{{ actionMessage }}</p>
-
-            <!-- Per-Item List (.batch-items kept for test compatibility) -->
-            <ol class="batch-items" aria-label="逐图进度">
-              <li v-for="item in batch.items" :key="item.taskId" class="batch-item-row">
-                <div class="item-top">
-                  <RouterLink
-                    v-if="item.assetId"
-                    :to="{ name: 'work-detail', params: { assetId: item.assetId } }"
-                    class="item-thumb"
-                  >
-                    <PrivateImage :asset-id="item.assetId" :alt="`第 ${item.index + 1} 张作品`" fit="cover" compact />
-                  </RouterLink>
-                  <span v-else class="item-swatch" :class="itemTone(item.status)" aria-hidden="true">
-                    <PhSparkle v-if="item.status === 'RUNNING' || item.status === 'SUBMITTING' || item.status === 'DELIVERING'" :size="16" />
-                    <PhClockCountdown v-else-if="item.status === 'QUEUED'" :size="16" />
-                    <PhWarningCircle v-else-if="item.status === 'UNKNOWN'" :size="16" />
-                    <PhXCircle v-else :size="16" />
-                  </span>
-
-                  <div class="item-meta">
-                    <div class="item-title-row">
-                      <span class="row-dot" :class="itemTone(item.status)" aria-hidden="true" />
-                      <strong>第 {{ item.index + 1 }} 张 · {{ itemLabel(item) }}</strong>
-                    </div>
-                    <span class="item-status-line tabular-nums" :class="itemTone(item.status)">
-                      {{ status[item.status] || item.status }} · {{ itemCostVerb(item.status) }} {{ item.costCredits }} 点
-                    </span>
-                    <span v-if="item.reason" class="item-reason">
-                      {{ reasons[item.reason] || formatTaskFailureReason(item.reason) }}
-                    </span>
-                  </div>
-                </div>
-
-                <div class="item-actions">
-                  <button
-                    v-if="item.assetId && batch.succeeded > 1"
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    :aria-pressed="selected.includes(item.assetId)"
-                    :disabled="selected.length >= 2 && !selected.includes(item.assetId)"
-                    @click="toggleComparison(item.assetId)"
-                  >
-                    {{ selected.includes(item.assetId) ? '已选对比' : '对比' }}
-                  </button>
-                  <button
-                    v-if="item.assetId"
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    :disabled="!!exporting"
-                    @click="exportImage(item.assetId)"
-                  >
-                    {{ exporting === item.assetId ? '导出中…' : `导出 ${ratio} PNG` }}
-                  </button>
-                  <RouterLink
-                    v-if="item.assetId || item.status === 'FAILED'"
-                    :to="{ path: '/create', query: { sourceTaskId: item.taskId } }"
-                    :class="item.status === 'FAILED' ? 'btn btn-secondary btn-sm' : 'item-link'"
-                  >
-                    {{ item.status === 'FAILED' ? '重新报价并重试' : '使用参数' }}
-                  </RouterLink>
-                  <RouterLink
-                    :to="{ path: '/credits', query: { tab: 'ledger', task: item.taskId } }"
-                    class="item-link muted"
-                  >
-                    流水
-                  </RouterLink>
-                </div>
-              </li>
-            </ol>
           </div>
 
-          <div class="settlement-foot">
+          <div class="ratio-group" role="group" aria-label="导出比例">
             <button
-              v-if="batch.items.some((item) => item.status === 'QUEUED')"
+              v-for="size in ratios"
+              :key="size"
               type="button"
-              class="btn btn-secondary btn-block"
-              :disabled="cancelling"
-              @click="confirmCancel = true"
+              class="ratio-btn"
+              :aria-pressed="size === ratio"
+              @click="ratio = size"
             >
-              {{ cancelling ? '取消中…' : '取消排队项' }}
+              {{ size === '1:1' ? '原图' : size }}
             </button>
-            <RouterLink to="/library" class="board-link">
-              <span>返回任务看板</span>
-              <PhArrowRight :size="14" />
-            </RouterLink>
           </div>
-        </aside>
-      </div>
+        </div>
+      </section>
+
+      <!-- Right: V2 324px Settlement Rail -->
+      <aside class="settlement-rail" aria-label="交付与结算">
+        <div class="settlement-scroll">
+          <div class="settlement-head">
+            <div class="head-row">
+              <h2>交付与结算</h2>
+              <button type="button" class="text-link" @click="storyDrawerOpen = true">算力明细 ↗</button>
+            </div>
+
+            <div class="progress-summary">
+              <div class="progress-numbers tabular-nums">
+                <strong class="delivered-big">{{ batch.succeeded }} 张已交付</strong>
+                <span class="finished-sub">{{ finishedCount }} / {{ batch.total }} 已结束</span>
+              </div>
+              <div class="meterline" aria-hidden="true">
+                <i
+                  v-for="item in batch.items"
+                  :key="item.taskId"
+                  :class="itemTone(item.status)"
+                />
+              </div>
+            </div>
+          </div>
+
+          <!-- 3-Column V2 Soft Neutral Totals Card -->
+          <dl class="sums tabular-nums">
+            <div>
+              <dt>已消费</dt>
+              <dd>{{ batch.consumedCredits }} 点</dd>
+            </div>
+            <div>
+              <dt>仍冻结</dt>
+              <dd :class="{ blue: batch.frozenCredits > 0 }">{{ batch.frozenCredits }} 点</dd>
+            </div>
+            <div>
+              <dt>已返还</dt>
+              <dd :class="{ warn: batch.releasedCredits > 0 }">{{ batch.releasedCredits }} 点</dd>
+            </div>
+          </dl>
+
+          <p v-if="actionMessage" class="notice-banner warning" role="alert">{{ actionMessage }}</p>
+
+          <!-- Clean Per-Item List (.batch-items kept for batch.spec.ts contract) -->
+          <ol class="batch-items" aria-label="逐图进度">
+            <li v-for="item in batch.items" :key="item.taskId" class="result-row">
+              <div class="result-main">
+                <RouterLink
+                  v-if="item.assetId"
+                  :to="{ name: 'work-detail', params: { assetId: item.assetId } }"
+                  class="tiny-media"
+                >
+                  <PrivateImage :asset-id="item.assetId" :alt="`第 ${item.index + 1} 张作品`" fit="cover" compact />
+                </RouterLink>
+                <span v-else class="tiny-icon" :class="itemTone(item.status)" aria-hidden="true">
+                  <PhSparkle v-if="item.status === 'RUNNING' || item.status === 'SUBMITTING' || item.status === 'DELIVERING'" :size="16" />
+                  <PhClockCountdown v-else-if="item.status === 'QUEUED'" :size="16" />
+                  <PhWarningCircle v-else-if="item.status === 'UNKNOWN'" :size="16" />
+                  <PhXCircle v-else :size="16" />
+                </span>
+
+                <div class="result-copy">
+                  <strong>{{ itemLabel(item) }}</strong>
+                  <small class="tabular-nums" :class="itemTone(item.status)">
+                    {{ status[item.status] || item.status }} · {{ itemCostVerb(item.status) }} {{ item.costCredits }} 点
+                  </small>
+                </div>
+
+                <div class="result-right">
+                  <button
+                    v-if="item.assetId"
+                    type="button"
+                    class="icon-mini"
+                    :aria-label="`放大查看 ${itemLabel(item)}`"
+                    @click="lightboxAsset = { assetId: item.assetId!, label: itemLabel(item), taskId: item.taskId }"
+                  >
+                    <PhArrowsOutSimple :size="15" />
+                  </button>
+                  <button
+                    v-else-if="item.status === 'FAILED'"
+                    type="button"
+                    class="text-link warn-link"
+                    @click="failureDetailItem = item"
+                  >
+                    查看原因
+                  </button>
+                  <button
+                    v-else-if="item.status === 'QUEUED'"
+                    type="button"
+                    class="text-link"
+                    :disabled="cancelling"
+                    @click="confirmCancel = true"
+                  >
+                    取消排队
+                  </button>
+                </div>
+              </div>
+
+              <!-- Secondary compact row for delivered compare / export / reuse -->
+              <div v-if="item.assetId || item.status === 'FAILED'" class="result-sub-actions">
+                <button
+                  v-if="item.assetId && batch.succeeded > 1"
+                  type="button"
+                  class="mini-pill-btn"
+                  :aria-pressed="selected.includes(item.assetId)"
+                  :disabled="selected.length >= 2 && !selected.includes(item.assetId)"
+                  @click="toggleComparison(item.assetId)"
+                >
+                  {{ selected.includes(item.assetId) ? '已选对比' : '对比' }}
+                </button>
+                <button
+                  v-if="item.assetId"
+                  type="button"
+                  class="mini-pill-btn"
+                  :disabled="!!exporting"
+                  @click="exportImage(item.assetId)"
+                >
+                  {{ exporting === item.assetId ? '导出中…' : `导出 ${ratio}` }}
+                </button>
+                <RouterLink
+                  v-if="item.assetId || item.status === 'FAILED'"
+                  :to="{ path: '/create', query: { sourceTaskId: item.taskId } }"
+                  class="mini-link"
+                >
+                  {{ item.status === 'FAILED' ? '重新报价' : '用参数' }}
+                </RouterLink>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <div class="settlement-foot">
+          <button
+            v-if="batch.pending === 0 && batch.succeeded > 0"
+            type="button"
+            class="btn btn-primary btn-block"
+            :disabled="downloading || retryAfter > 0"
+            @click="downloadArchive"
+          >
+            <PhDownloadSimple :size="16" weight="bold" />
+            <span>{{ downloading ? '下载中…' : '下载 ZIP' }}</span>
+          </button>
+          <button
+            v-if="queuedItems.length > 0"
+            type="button"
+            class="btn btn-secondary btn-block"
+            :disabled="cancelling"
+            @click="confirmCancel = true"
+          >
+            {{ cancelling ? '取消中…' : '取消排队项' }}
+          </button>
+        </div>
+      </aside>
     </div>
 
+    <!-- Enhanced Cancel Queued Modal listing affected styles & refund -->
     <ConfirmModal
       :open="confirmCancel"
-      title="取消批次中的排队项？"
-      message="取消成功的图片会返还算力。已被模型领取的任务会继续处理。"
+      :title="`取消仍在排队的 ${queuedItems.length} 张？`"
+      :message="`已开始生成的作品会继续。以下排队项若成功取消，预计返还 ${queuedRefundEstimate} 点至可用余额。`"
       confirm-label="取消排队项"
       @confirm="cancelQueued"
       @cancel="confirmCancel = false"
-    />
+    >
+      <div v-if="queuedItems.length" class="cancel-list">
+        <div v-for="q in queuedItems" :key="q.taskId" class="cancel-row">
+          <strong>{{ itemLabel(q) }}</strong>
+          <span class="tabular-nums">{{ q.costCredits }} 点</span>
+        </div>
+      </div>
+    </ConfirmModal>
 
+    <!-- Single-Item Failure Reason Modal -> Isolated Requote -->
     <Teleport to="body">
+      <div
+        v-if="failureDetailItem"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="生成未完成说明"
+        @click.self="failureDetailItem = null"
+        @keydown.esc="failureDetailItem = null"
+      >
+        <div class="modal-card failure-dialog">
+          <div class="lightbox-head">
+            <h3>{{ itemLabel(failureDetailItem) }} · 生成未完成</h3>
+            <button type="button" class="close-ico" aria-label="关闭" @click="failureDetailItem = null">
+              <PhX :size="18" />
+            </button>
+          </div>
+          <div class="failure-body">
+            <p class="failure-reason">
+              {{ (failureDetailItem.reason && reasons[failureDetailItem.reason]) || formatTaskFailureReason(failureDetailItem.reason) || '本次生成未能完成。' }}
+            </p>
+            <p class="failure-refund">
+              已冻结的 {{ failureDetailItem.costCredits }} 点算力已返还到可用余额，不会重复扣费。
+            </p>
+            <div class="failure-actions">
+              <RouterLink
+                :to="{ path: '/create', query: { sourceTaskId: failureDetailItem.taskId } }"
+                class="btn btn-primary btn-block"
+                @click="failureDetailItem = null"
+              >
+                <span>只为这张重新报价</span>
+                <PhArrowRight :size="15" />
+              </RouterLink>
+              <RouterLink
+                :to="{ path: '/credits', query: { tab: 'ledger', task: failureDetailItem.taskId } }"
+                class="btn btn-secondary btn-block"
+                @click="failureDetailItem = null"
+              >
+                查看该任务算力流水
+              </RouterLink>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Lightbox -->
       <div
         v-if="lightboxAsset"
         class="modal-backdrop"
@@ -784,6 +866,119 @@ onScopeDispose(() => {
           </div>
           <div class="lightbox-body">
             <PrivateImage :asset-id="lightboxAsset.assetId" :alt="lightboxAsset.label" fit="contain" />
+            <div class="lightbox-foot">
+              <RouterLink
+                :to="{ name: 'work-detail', params: { assetId: lightboxAsset.assetId } }"
+                class="btn btn-secondary btn-sm"
+                @click="lightboxAsset = null"
+              >
+                作品详情
+              </RouterLink>
+              <RouterLink
+                :to="{ path: '/create', query: { sourceTaskId: lightboxAsset.taskId } }"
+                class="btn btn-primary btn-sm"
+                @click="lightboxAsset = null"
+              >
+                沿用这张的参数 →
+              </RouterLink>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- V2 Credit Settlement Story Drawer ("算力明细 ↗") -->
+      <div
+        v-if="storyDrawerOpen && batch"
+        class="modal-backdrop drawer-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="这组图用了多少算力"
+        @click.self="storyDrawerOpen = false"
+        @keydown.esc="storyDrawerOpen = false"
+      >
+        <div class="drawer-sheet">
+          <div class="lightbox-head">
+            <h3>这组图用了多少算力？</h3>
+            <button type="button" class="close-ico" aria-label="关闭" @click="storyDrawerOpen = false">
+              <PhX :size="18" />
+            </button>
+          </div>
+          <div class="drawer-body">
+            <div class="story-title-box">
+              <strong>{{ batchHeading }}</strong>
+              <small>{{ batch.templateTitle || '多风格批次' }} · 共 {{ batch.total }} 张</small>
+            </div>
+            <dl class="sums tabular-nums">
+              <div><dt>已消费</dt><dd>{{ batch.consumedCredits }} 点</dd></div>
+              <div><dt>仍冻结</dt><dd>{{ batch.frozenCredits }} 点</dd></div>
+              <div><dt>已返还</dt><dd>{{ batch.releasedCredits }} 点</dd></div>
+            </dl>
+            <div class="story-timeline">
+              <div class="story-step">
+                <b>受理时冻结 {{ batch.totalCredits }} 点</b>
+                <p>提交时按批次上限预冻结，受理后为每种画风单独结算进度。</p>
+              </div>
+              <div class="story-step">
+                <b>{{ batch.succeeded }} 张已经交付</b>
+                <p>从冻结中结算 {{ batch.consumedCredits }} 点，可用余额不会二次扣减。</p>
+              </div>
+              <div v-if="batch.releasedCredits > 0" class="story-step">
+                <b>已返还 {{ batch.releasedCredits }} 点</b>
+                <p>失败或取消的张数已自动解冻并退回可用余额。</p>
+              </div>
+              <div class="story-step">
+                <b>{{ batch.pending > 0 ? `仍有 ${batch.frozenCredits} 点冻结中` : '已全部结算' }}</b>
+                <p>{{ batch.pending > 0 ? `${batch.pending} 张仍在处理中，可以离开稍后查看。` : '该批次已无冻结中的算力。' }}</p>
+              </div>
+            </div>
+            <div v-if="credits.balance" class="story-balance tabular-nums">
+              <span>当前账户可用</span>
+              <strong>{{ credits.balance.available }} 点</strong>
+            </div>
+            <RouterLink to="/credits?tab=ledger" class="btn btn-secondary btn-block" @click="storyDrawerOpen = false">
+              查看算力流水
+            </RouterLink>
+          </div>
+        </div>
+      </div>
+
+      <!-- V2 TopBar "切换作品" Batch Switcher Drawer -->
+      <div
+        v-if="ui.studioModal === 'batches'"
+        class="modal-backdrop drawer-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="切换作品批次"
+        @click.self="ui.closeStudioModal()"
+        @keydown.esc="ui.closeStudioModal()"
+      >
+        <div class="drawer-sheet">
+          <div class="lightbox-head">
+            <h3>切换作品批次</h3>
+            <button type="button" class="close-ico" aria-label="关闭" @click="ui.closeStudioModal()">
+              <PhX :size="18" />
+            </button>
+          </div>
+          <div class="drawer-body">
+            <p v-if="switcherLoading" class="drawer-note">正在读取历史批次…</p>
+            <p v-else-if="!switcherBatches.length" class="drawer-note">暂无其他批次记录。</p>
+            <RouterLink
+              v-for="item in switcherBatches"
+              :key="item.batchId"
+              :to="{ name: 'batch-detail', params: { batchId: item.batchId } }"
+              class="switcher-row"
+              :class="{ current: item.batchId === batch?.batchId }"
+              @click="ui.closeStudioModal()"
+            >
+              <div>
+                <strong>{{ formatBatchDisplayTitle(item) }}</strong>
+                <small>{{ item.succeeded }} / {{ item.total }} 张交付 · {{ item.templateTitle || '多风格' }}</small>
+              </div>
+              <PhArrowRight :size="15" />
+            </RouterLink>
+            <RouterLink to="/library" class="btn btn-secondary btn-block drawer-bottom-btn" @click="ui.closeStudioModal()">
+              前往任务中心
+            </RouterLink>
           </div>
         </div>
       </div>
@@ -798,252 +993,169 @@ onScopeDispose(() => {
 }
 
 .state-box {
-  padding: 28px;
+  padding: 24px;
   display: grid;
-  gap: 14px;
+  gap: 12px;
   justify-items: start;
 }
 
-.proof-shell {
-  display: flex;
-  flex-direction: column;
+.proof-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 324px;
   min-height: calc(100dvh - var(--nav-height) - var(--preview-banner-h, 0px));
 }
 
-/* Pure White Top Action Bar */
-.proof-topbar {
+/* Left V2 Warm-Gray Lighttable */
+.lighttable {
+  background: var(--bg-lighttable, #f5f5f3);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 16px;
+  padding: 20px 3%;
+}
+
+.lighttable-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 12px 24px;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-subtle);
+  gap: 14px;
   flex-wrap: wrap;
 }
 
-.topbar-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.back-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 13.5px;
-  font-weight: 550;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.back-link:hover {
-  color: var(--text-primary);
-}
-
-.crumb-sep {
-  color: var(--border-strong);
-  font-size: 14px;
-}
-
-.topbar-title {
+.head-meta h1 {
   margin: 0;
-  font-size: 15.5px;
-  font-weight: 700;
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.batch-id-chip {
+.head-sub {
+  font-size: 12.5px;
   color: var(--text-muted);
-  font-size: 11.5px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
-  padding: 2px 7px;
-  border-radius: 6px;
-  white-space: nowrap;
 }
 
 .mode-tabs {
   display: inline-flex;
   gap: 3px;
-  padding: 3px;
-  border-radius: 10px;
-  background: var(--bg-subtle);
+  padding: 4px;
+  border-radius: 12px;
+  background: #ebebea;
 }
 
 .mode-tabs button {
-  min-height: 32px;
-  padding: 0 14px;
+  padding: 6px 12px;
   border: 0;
-  border-radius: 7px;
+  border-radius: 9px;
   background: transparent;
-  color: var(--text-muted);
+  color: #60626a;
   font-size: 13px;
   font-weight: 550;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
-}
-
-.mode-tabs button:hover {
-  color: var(--text-primary);
 }
 
 .mode-tabs button[aria-pressed='true'] {
-  background: var(--bg-surface);
+  background: #ffffff;
   color: var(--text-primary);
   font-weight: 650;
-  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.07);
-}
-
-.topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-/* Main Split */
-.proof-layout {
-  flex: 1;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
-  min-height: calc(100dvh - var(--nav-height) - var(--preview-banner-h, 0px) - 58px);
-}
-
-/* Left Light Micro-Dot Proofing Stage */
-.proof-stage {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+  box-shadow: 0 1px 4px rgba(24, 24, 27, 0.1);
 }
 
 .stage-alert {
-  margin: 16px 24px 0;
+  align-items: center;
 }
 
-.compare-stage {
+.showcase {
   flex: 1;
   display: grid;
+  align-items: center;
+  justify-items: center;
   align-content: center;
-  padding: 24px clamp(16px, 2.8vw, 36px);
+  min-height: 0;
 }
 
-.compare-grid {
+.twins {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 20px;
-  max-width: 960px;
-  width: 100%;
-  margin: 0 auto;
+  gap: 14px;
+  width: min(100%, max(500px, calc(190svh - 600px)));
 }
 
-.compare-grid.single,
-.single-hero-preview {
-  max-width: 520px;
-  width: 100%;
-  margin: 0 auto;
+.twins.solo {
   grid-template-columns: 1fr;
+  width: min(100%, max(340px, calc(96svh - 320px)));
 }
 
-.compare-figure {
+.twin-card {
   margin: 0;
-  min-width: 0;
 }
 
-.compare-preview {
+.twin-media {
   position: relative;
-  width: 100%;
-  aspect-ratio: v-bind(cropRatio);
-  border-radius: 14px;
+  aspect-ratio: 1;
+  border-radius: 12px;
   overflow: hidden;
-  background: var(--bg-surface);
-  border: 1px solid rgba(24, 24, 27, 0.08);
-  box-shadow: 0 16px 38px rgba(24, 24, 27, 0.11), 0 2px 6px rgba(24, 24, 27, 0.05);
+  background: #ffffff;
+  box-shadow: 0 9px 25px rgba(35, 36, 44, 0.08);
 }
 
-.compare-figure figcaption {
-  margin-top: 9px;
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--text-secondary);
+.twin-media :deep(img) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
-/* Crisp White Frosted A/B Stamp matching Proposal 1 Screen 05 */
 .frame-stamp {
   position: absolute;
-  top: 12px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  bottom: 12px;
   padding: 5px 11px;
-  border-radius: var(--radius-pill);
+  border-radius: 30px;
   background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(8px);
-  border: 1px solid rgba(24, 24, 27, 0.08);
-  box-shadow: 0 2px 8px rgba(24, 24, 27, 0.1);
+  backdrop-filter: blur(12px);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 650;
-  pointer-events: none;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(24, 24, 27, 0.1);
 }
 
-.stamp-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #10b981;
-  display: inline-block;
+.frame-stamp.left {
+  left: 12px;
 }
 
-.frame-stamp.left { left: 12px; }
-.frame-stamp.right { right: 12px; }
+.frame-stamp.right {
+  right: 12px;
+}
 
 .expand-btn {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: 10px;
+  right: 10px;
   width: 32px;
   height: 32px;
-  border-radius: 9px;
-  border: 1px solid rgba(24, 24, 27, 0.1);
+  border-radius: 50%;
+  border: 0;
   background: rgba(255, 255, 255, 0.92);
   color: var(--text-primary);
-  box-shadow: 0 2px 8px rgba(24, 24, 27, 0.08);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transition: background-color var(--transition-fast);
+  display: inline-grid;
+  place-items: center;
+  box-shadow: 0 2px 8px rgba(24, 24, 27, 0.1);
 }
 
 .expand-btn:hover {
   background: #ffffff;
 }
 
-/* Split Slider Compare */
-.slider-compare {
-  display: grid;
-  place-items: center;
+/* Slider Comparison */
+.slider-wrap {
+  width: min(100%, max(360px, calc(96svh - 320px)));
 }
 
 .split-frame {
   position: relative;
-  width: min(100%, max(320px, calc(100dvh - 300px)));
-  aspect-ratio: v-bind(cropRatio);
-  border-radius: 14px;
+  aspect-ratio: 1;
+  border-radius: 12px;
   overflow: hidden;
-  background: var(--bg-surface);
-  border: 1px solid rgba(24, 24, 27, 0.08);
-  box-shadow: 0 18px 42px rgba(24, 24, 27, 0.12);
-  --at: 50%;
-}
-
-.split-frame:focus-within {
-  outline: 2.5px solid var(--brand-primary);
-  outline-offset: 2px;
+  box-shadow: 0 10px 28px rgba(35, 36, 44, 0.1);
 }
 
 .split-layer {
@@ -1052,17 +1164,16 @@ onScopeDispose(() => {
 }
 
 .split-layer.overlay {
-  clip-path: inset(0 calc(100% - var(--at)) 0 0);
+  clip-path: inset(0 calc(100% - var(--at, 50%)) 0 0);
 }
 
 .split-grip {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: var(--at);
+  left: var(--at, 50%);
   width: 2px;
   background: #ffffff;
-  box-shadow: 0 0 8px rgba(24, 24, 27, 0.35);
   pointer-events: none;
 }
 
@@ -1078,7 +1189,7 @@ onScopeDispose(() => {
   color: var(--text-primary);
   display: grid;
   place-items: center;
-  box-shadow: 0 4px 16px rgba(24, 24, 27, 0.25);
+  box-shadow: 0 2px 10px rgba(24, 24, 27, 0.22);
 }
 
 .split-range {
@@ -1092,41 +1203,36 @@ onScopeDispose(() => {
 }
 
 .sr-figures {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
+  display: none;
 }
 
+/* Empty & Failed Stage States */
 .stage-empty-state {
-  max-width: 500px;
-  margin: 0 auto;
-  padding: 36px 28px;
-  border-radius: 16px;
-  background: var(--bg-surface);
+  max-width: 440px;
+  padding: 28px 24px;
+  border-radius: 18px;
+  background: #ffffff;
   border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-sm);
   text-align: center;
   display: grid;
   justify-items: center;
-  gap: 12px;
+  gap: 10px;
 }
 
 .stage-empty-state h2 {
   margin: 0;
-  font-size: 19px;
-  font-weight: 700;
+  font-size: 18px;
 }
 
 .empty-desc {
   margin: 0;
-  font-size: 14px;
+  font-size: 13.5px;
   color: var(--text-secondary);
-  line-height: 1.7;
+  line-height: 1.65;
 }
 
-.empty-tone.danger { color: var(--tone-danger-text); }
-.empty-tone.info { color: var(--tone-info-text); }
+.empty-tone.danger { color: var(--tone-warn); }
+.empty-tone.info { color: var(--tone-blue); }
 
 .failed-shortcuts {
   display: flex;
@@ -1136,249 +1242,227 @@ onScopeDispose(() => {
   margin-top: 6px;
 }
 
-/* Docked White Bottom Strip (Filmstrip + Crop Ratio Pills) */
-.proof-bottom {
+/* Lighttable Bottom Filmstrip */
+.lighttable-foot {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   flex-wrap: wrap;
-  padding: 14px 24px;
-  background: var(--bg-surface);
-  border-top: 1px solid var(--border-subtle);
+  padding-top: 4px;
 }
 
-.filmstrip-list {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.proof-thumb {
-  position: relative;
-  width: 56px;
-  height: 56px;
-  padding: 2px;
-  border-radius: 11px;
-  border: 1.5px solid var(--border-default);
-  background: var(--bg-surface);
-  overflow: hidden;
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-}
-
-.proof-thumb:hover {
-  border-color: var(--border-strong);
-}
-
-.proof-thumb[aria-pressed='true'] {
-  border-color: var(--brand-primary);
-  box-shadow: 0 0 0 1px var(--brand-primary);
-}
-
-.thumb-slot-badge {
-  position: absolute;
-  left: 4px;
-  bottom: 4px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(24, 24, 27, 0.85);
-  color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 700;
-}
-
-.proof-thumb-state {
-  width: 56px;
-  height: 56px;
-  border-radius: 11px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-sidebar);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 550;
-  color: var(--text-muted);
-}
-
-.thumb-state-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-muted);
-}
-
-.thumb-state-dot.danger { background: #ef4444; }
-.thumb-state-dot.info { background: #2563eb; }
-.thumb-state-dot.warning { background: #d97706; }
-
-.crop-tools {
-  display: flex;
-  align-items: center;
+.foot-controls {
+  display: grid;
   gap: 8px;
 }
 
-.ratio-group {
+.foot-label-row {
   display: flex;
-  gap: 6px;
+  align-items: center;
+  gap: 14px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.swap-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.swap-link:hover {
+  text-decoration: underline;
+}
+
+.choices {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
-.ratio-btn {
-  min-height: 32px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 600;
-  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+.choice-thumb {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  padding: 3px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
 }
 
-.ratio-btn:hover {
-  border-color: var(--border-strong);
+.choice-thumb[aria-pressed='true'] {
+  outline: 2px solid var(--brand-primary);
+}
+
+.choice-thumb :deep(img) {
+  border-radius: 7px;
+}
+
+.choice-thumb b {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  background: #ffffff;
   color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+}
+
+.ratio-group {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #ebebea;
+}
+
+.ratio-btn {
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 550;
 }
 
 .ratio-btn[aria-pressed='true'] {
-  background: var(--brand-primary);
-  color: var(--brand-on-primary);
-  border-color: var(--brand-primary);
+  background: #ffffff;
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
-/* Right Pure White Settlement Rail */
+/* Right V2 324px White Settlement Rail */
 .settlement-rail {
+  border-left: 1px solid var(--border-default);
   background: var(--bg-surface);
-  box-shadow: inset 1px 0 0 var(--border-default);
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
 
 .settlement-scroll {
-  flex: 1;
-  padding: 20px 22px;
+  padding: 20px 20px 14px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  flex: 1;
+  overflow-y: auto;
 }
 
 .settlement-head {
   display: grid;
-  gap: 10px;
+  gap: 12px;
 }
 
-.head-row,
-.progress-numbers {
+.head-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
 }
 
 .head-row h2 {
   margin: 0;
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 700;
+}
+
+.text-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #565961;
+  white-space: nowrap;
+}
+
+.text-link:hover {
   color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.warn-link {
+  color: var(--tone-warn);
+}
+
+.progress-summary {
+  display: grid;
+  gap: 8px;
 }
 
 .progress-numbers {
-  font-size: 13px;
-  color: var(--text-secondary);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.progress-numbers span {
-  color: var(--tone-success-text);
-  font-weight: 600;
+.delivered-big {
+  font-size: 23px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
 }
 
-.segmented-meter {
+.finished-sub {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.meterline {
   display: flex;
   gap: 4px;
-  margin: 8px 0 6px;
 }
 
-.meter-seg {
+.meterline i {
+  height: 5px;
   flex: 1;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--border-default);
+  border-radius: 3px;
+  background: #d4d4d8;
 }
 
-.meter-seg.success { background: #10b981; }
-.meter-seg.info { background: #2563eb; }
-.meter-seg.warning { background: #f59e0b; }
-.meter-seg.danger { background: #ef4444; }
+.meterline i.success { background: var(--tone-good); }
+.meterline i.info { background: var(--tone-blue); }
+.meterline i.warning { background: #7093c4; }
+.meterline i.danger { background: var(--tone-warn); }
 
-.batch-counts {
+.sums {
   margin: 0;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  background: #f7f7f6;
+  border-radius: 13px;
+  padding: 13px 14px;
+}
+
+.sums dt {
   font-size: 12px;
   color: var(--text-muted);
 }
 
-/* Light 3-Column Conservation Card */
-.conservation-card {
-  border-radius: 12px;
-  background: var(--bg-sidebar);
-  border: 1px solid var(--border-subtle);
-  padding: 14px 12px 10px;
-  display: grid;
-  gap: 10px;
-}
-
-.conservation-grid {
-  margin: 0;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  text-align: center;
-}
-
-.con-cell {
-  display: grid;
-  gap: 3px;
-  padding: 0 4px;
-}
-
-.con-cell + .con-cell {
-  box-shadow: inset 1px 0 0 var(--border-default);
-}
-
-.con-cell dt {
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.con-cell dd {
-  margin: 0;
-  font-size: 16px;
+.sums dd {
+  margin: 2px 0 0;
+  font-size: 18px;
   font-weight: 700;
   color: var(--text-primary);
 }
 
-.con-cell dd.danger { color: var(--tone-danger-text); }
-.con-cell dd.info { color: var(--tone-info-text); }
-
-.conservation-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 8px;
-  border-top: 1px solid var(--border-subtle);
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.retry-note {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.55;
-}
+.sums dd.blue { color: var(--tone-blue); }
+.sums dd.warn { color: var(--tone-warn); }
 
 .batch-items {
   list-style: none;
@@ -1387,149 +1471,176 @@ onScopeDispose(() => {
   display: grid;
 }
 
-.batch-item-row {
-  border-top: 1px solid var(--border-subtle);
-  padding: 12px 0;
+.result-row {
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 10px 0;
   display: grid;
-  gap: 8px;
+  gap: 6px;
 }
 
-.item-top {
+.result-main {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
 }
 
-.item-thumb,
-.item-swatch {
+.tiny-media,
+.tiny-icon {
   width: 40px;
   height: 40px;
-  border-radius: 9px;
+  border-radius: 8px;
   overflow: hidden;
   flex-shrink: 0;
-  border: 1px solid var(--border-subtle);
 }
 
-.item-swatch {
+.tiny-icon {
   display: grid;
   place-items: center;
+  background: #f4f5f6;
+  color: var(--text-secondary);
 }
 
-.item-swatch.info { background: var(--tone-info-bg); color: var(--tone-info-text); border-color: var(--tone-info-border); }
-.item-swatch.warning { background: var(--tone-warning-bg); color: var(--tone-warning-text); border-color: var(--tone-warning-border); }
-.item-swatch.danger { background: var(--tone-danger-bg); color: var(--tone-danger-text); border-color: var(--tone-danger-border); }
-.item-swatch.neutral { background: var(--bg-subtle); color: var(--text-muted); }
+.tiny-icon.info { color: var(--tone-blue); background: #eaf2fc; }
+.tiny-icon.warning { color: var(--tone-blue); background: #eef4fb; }
+.tiny-icon.danger { color: var(--tone-warn); background: #fff0e8; }
 
-.item-meta {
+.result-copy {
   flex: 1;
   min-width: 0;
   display: grid;
-  gap: 2px;
+  gap: 1px;
 }
 
-.item-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.row-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--text-muted);
-}
-
-.row-dot.success { background: #10b981; }
-.row-dot.info { background: #2563eb; }
-.row-dot.warning { background: #f59e0b; }
-.row-dot.danger { background: #ef4444; }
-
-.item-meta strong {
+.result-copy strong {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.item-status-line {
+.result-copy small {
   font-size: 12px;
+  color: var(--text-muted);
+}
+
+.result-copy small.success { color: var(--tone-good); }
+.result-copy small.info,
+.result-copy small.warning { color: var(--tone-blue); }
+.result-copy small.danger { color: var(--tone-warn); }
+
+.result-right {
+  flex-shrink: 0;
+}
+
+.icon-mini {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
   color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
 }
 
-.item-status-line.success { color: var(--tone-success-text); }
-.item-status-line.info { color: var(--tone-info-text); }
-.item-status-line.warning { color: var(--tone-warning-text); }
-.item-status-line.danger { color: var(--tone-danger-text); }
-
-.item-reason {
-  font-size: 12px;
-  color: var(--tone-danger-text);
-  line-height: 1.45;
+.icon-mini:hover {
+  background: #eeefef;
+  color: var(--text-primary);
 }
 
-.item-actions {
+.result-sub-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 7px;
+  padding-left: 50px;
+  flex-wrap: wrap;
 }
 
-.item-actions .btn-sm {
-  min-height: 28px;
-  padding: 0 10px;
-  font-size: 12px;
-}
-
-.item-actions button[aria-pressed='true'] {
-  border-color: var(--brand-primary);
-  background: var(--brand-primary);
-  color: var(--brand-on-primary);
-}
-
-.item-link {
-  font-size: 12px;
-  font-weight: 600;
+.mini-pill-btn {
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-default);
+  background: #ffffff;
   color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 550;
 }
 
-.item-link.muted {
+.mini-pill-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.mini-pill-btn[aria-pressed='true'] {
+  background: var(--brand-primary);
+  border-color: var(--brand-primary);
+  color: #ffffff;
+}
+
+.mini-link {
+  font-size: 11.5px;
   color: var(--text-muted);
-  font-weight: 500;
+  font-weight: 550;
 }
 
-.item-link:hover {
+.mini-link:hover {
   color: var(--text-primary);
   text-decoration: underline;
 }
 
 .settlement-foot {
-  padding: 14px 22px 18px;
+  padding: 14px 20px 18px;
   border-top: 1px solid var(--border-subtle);
   display: grid;
-  gap: 10px;
+  gap: 8px;
 }
 
-.board-link {
+/* Modals & Drawers */
+.cancel-list {
+  margin-top: 12px;
+  display: grid;
+  gap: 6px;
+}
+
+.cancel-row {
   display: flex;
-  align-items: center;
   justify-content: space-between;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: #f6f6f5;
   font-size: 13px;
-  font-weight: 600;
+}
+
+.failure-dialog {
+  max-width: 430px;
+}
+
+.failure-body {
+  padding: 18px 20px 20px;
+  display: grid;
+  gap: 12px;
+}
+
+.failure-reason {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+.failure-refund {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f6f6f4;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
-.board-link:hover {
-  color: var(--text-primary);
-  text-decoration: underline;
+.failure-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
 }
 
-/* Lightbox */
 .lightbox-card {
   max-width: min(820px, 92vw);
 }
@@ -1538,7 +1649,7 @@ onScopeDispose(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 15px 20px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -1550,47 +1661,159 @@ onScopeDispose(() => {
 .close-ico {
   width: 34px;
   height: 34px;
-  border-radius: 9px;
-  border: 1px solid var(--border-default);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  border: 0;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
 }
 
 .lightbox-body {
   padding: 18px 20px 20px;
+  display: grid;
+  gap: 12px;
 }
 
-@media (max-width: 980px) {
+.lightbox-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.drawer-backdrop {
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.drawer-sheet {
+  width: min(400px, 96vw);
+  height: 100%;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-default);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer-body {
+  padding: 18px 20px 20px;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.story-title-box {
+  display: grid;
+  gap: 2px;
+}
+
+.story-title-box small {
+  color: var(--text-muted);
+}
+
+.story-timeline {
+  padding: 4px 0 0 6px;
+}
+
+.story-step {
+  position: relative;
+  padding: 0 0 20px 20px;
+  border-left: 1px solid #d3dcd6;
+}
+
+.story-step:last-child {
+  border-left-color: transparent;
+  padding-bottom: 4px;
+}
+
+.story-step::before {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: -6px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--tone-good);
+  box-shadow: 0 0 0 4px #eef5f0;
+}
+
+.story-step:last-child::before {
+  background: #ffffff;
+  border: 2px solid var(--tone-good);
+}
+
+.story-step b {
+  font-size: 14px;
+  display: block;
+}
+
+.story-step p {
+  margin: 3px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.story-balance {
+  display: flex;
+  justify-content: space-between;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 14px;
+}
+
+.switcher-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  color: var(--text-primary);
+}
+
+.switcher-row:hover,
+.switcher-row.current {
+  background: #f6f6f5;
+}
+
+.switcher-row strong {
+  display: block;
+  font-size: 14px;
+}
+
+.switcher-row small {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.drawer-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.drawer-bottom-btn {
+  margin-top: auto;
+}
+
+@media (max-width: 1020px) {
+  .proof-layout {
+    grid-template-columns: minmax(0, 1fr) 288px;
+  }
+}
+
+@media (max-width: 820px) {
   .proof-layout {
     grid-template-columns: 1fr;
-    min-height: auto;
   }
 
   .settlement-rail {
-    box-shadow: none;
+    border-left: 0;
     border-top: 1px solid var(--border-default);
-    padding-bottom: calc(var(--mobile-tab-height) + 12px);
-  }
-}
-
-@media (max-width: 640px) {
-  .proof-topbar {
-    padding: 10px 14px;
-  }
-
-  .batch-id-chip {
-    display: none;
-  }
-
-  .compare-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .proof-bottom {
-    padding: 12px 14px;
   }
 }
 </style>

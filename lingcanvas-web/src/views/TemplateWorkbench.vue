@@ -1,25 +1,36 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  PhArrowRight,
   PhArrowsOutSimple,
+  PhCaretDown,
+  PhCheck,
   PhImageSquare,
   PhMinus,
+  PhPaintBrushBroad,
   PhPlus,
   PhShuffle,
   PhSparkle,
   PhX
 } from '@phosphor-icons/vue'
 import StylePresets from '@/components/StylePresets.vue'
-import { findBatchByRequest, listTemplates, listTemplateModels, previewBatch, submitBatch } from '@/api/templates'
+import { findBatchByRequest, listBatches, listTemplates, listTemplateModels, previewBatch, submitBatch } from '@/api/templates'
 import { ApiError, retryDeadline } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { useBatchDraftStore } from '@/stores/batchDraft'
 import { useCreditsStore } from '@/stores/credits'
-import type { BatchAccepted, BatchPreview, BatchPreviewInput, CreationTemplate, TemplateModel } from '@/types/templates'
+import type {
+  BatchAccepted,
+  BatchPreview,
+  BatchPreviewInput,
+  BatchSummary,
+  CreationTemplate,
+  TemplateModel
+} from '@/types/templates'
 import { formatApiErrorMessage } from '@/utils/errorMap'
-import { createIdempotencyKey } from '@/utils/format'
+import { createIdempotencyKey, formatBatchDisplayTitle } from '@/utils/format'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import RoutingPolicyField from '@/components/RoutingPolicyField.vue'
 import type { RoutingPolicy } from '@/types/api'
@@ -58,10 +69,20 @@ const submitError = ref('')
 const insufficientCredits = ref(false)
 const retryAt = ref(0)
 
-// V2 Canvas stage preview state (independent from checked styles so filmstrip clicks never change pricing)
+// V2 Canvas stage preview & inspector ergonomic state
 const previewStyleKey = ref<string>('')
 const zoom = ref(100)
 const lightboxOpen = ref(false)
+const themeMenuOpen = ref(false)
+const themeMenuRef = ref<HTMLElement | null>(null)
+const extrasOpen = ref(false)
+
+// Topbar studio modals ("找灵感" & "最近创作")
+const ideasSelectedId = ref<string>('')
+const recentTab = ref<'drafts' | 'submitted'>('drafts')
+const recentBatches = ref<BatchSummary[]>([])
+const recentBatchesLoading = ref(false)
+let suppressDraftSave = false
 
 const pending = computed(() => (batchDraft.pending?.userId === auth.session?.userId ? batchDraft.pending : null))
 const selectedModel = computed(() => models.value.find((model) => model.modelId === modelId.value))
@@ -83,16 +104,31 @@ const selectedStyles = computed(
 )
 const styleLabel = computed(() => new Map(template.value?.styles.map((style) => [style.key, style.label])))
 
-const quickTemplates = computed(() => {
-  const list = allTemplates.value
-  if (list.length <= 7) return list
-  const top = list.slice(0, 7)
-  const current = template.value
-  if (current && !top.some((item) => item.templateId === current.templateId)) {
-    return [...top.slice(0, 6), current]
-  }
-  return top
+const primaryField = computed(() => {
+  const list = template.value?.fields ?? []
+  return list.find((f) => f.required) ?? list[0] ?? null
 })
+
+const secondaryFields = computed(() => {
+  const list = template.value?.fields ?? []
+  const primaryKey = primaryField.value?.key
+  return list.filter((f) => f.key !== primaryKey)
+})
+
+const filledSecondaryCount = computed(() =>
+  secondaryFields.value.filter((f) => (fields.value[f.key] ?? '').trim().length > 0).length
+)
+
+const secondarySummaryLabel = computed(() => {
+  const names = secondaryFields.value.map((f) => f.label).join('、')
+  return filledSecondaryCount.value > 0 ? `补充${names} · 已填 ${filledSecondaryCount.value} 项` : `补充${names}`
+})
+
+const overLengthFields = computed(() =>
+  (template.value?.fields ?? []).filter((f) => (fields.value[f.key]?.length ?? 0) > f.maxLength)
+)
+
+const hasFieldLengthError = computed(() => overLengthFields.value.length > 0)
 
 const activeStageStyle = computed(() => {
   const list = template.value?.styles ?? []
@@ -101,9 +137,13 @@ const activeStageStyle = computed(() => {
 })
 
 const stageImageSrc = computed(() => activeStageStyle.value?.image || template.value?.cover || '')
-const stageCaption = computed(() =>
-  activeStageStyle.value ? activeStageStyle.value.label : template.value?.example?.description || '构图参考'
+const isStageStyleSelected = computed(() =>
+  Boolean(activeStageStyle.value && styles.value.includes(activeStageStyle.value.key))
 )
+const stageCaption = computed(() => {
+  if (!activeStageStyle.value) return template.value?.example?.description || '构图参考'
+  return `${activeStageStyle.value.label} · ${isStageStyleSelected.value ? '已选' : '仅预览'}`
+})
 
 const estimatedCost = computed(() => (unit.value != null ? styles.value.length * unit.value : null))
 const postFreezeAvailable = computed(() => {
@@ -111,10 +151,19 @@ const postFreezeAvailable = computed(() => {
   return credits.balance.available - estimatedCost.value
 })
 
+const ideasPreviewTemplate = computed(
+  () => allTemplates.value.find((t) => t.templateId === ideasSelectedId.value) ?? template.value ?? allTemplates.value[0]
+)
+
+const otherSavedDrafts = computed(() =>
+  batchDraft.recentTemplateDrafts.filter((item) => item.templateId !== template.value?.templateId)
+)
+
 let templateRequest: AbortController | undefined
 let modelsRequest: AbortController | undefined
 let previewRequest: AbortController | undefined
 let submissionRequest: AbortController | undefined
+let batchesRequest: AbortController | undefined
 
 function stepZoom(delta: number): void {
   zoom.value = Math.min(200, Math.max(75, zoom.value + delta))
@@ -141,11 +190,33 @@ function clearPreview(): void {
 }
 
 function resetDraft(): void {
+  suppressDraftSave = true
   fields.value = {}
   styles.value = []
   modelId.value = ''
   chosenPolicy.value = 'FIXED'
+  extrasOpen.value = false
   clearPreview()
+  suppressDraftSave = false
+}
+
+function persistCurrentTemplateDraft(): void {
+  if (suppressDraftSave || !template.value) return
+  batchDraft.saveTemplateDraft({
+    templateId: template.value.templateId,
+    templateTitle: template.value.title,
+    fields: fields.value,
+    styles: styles.value,
+    previewStyleKey: previewStyleKey.value,
+    cover: activeStageStyle.value?.image || template.value.cover
+  })
+}
+
+function switchTemplate(targetId: string): void {
+  themeMenuOpen.value = false
+  if (targetId === props.templateId) return
+  persistCurrentTemplateDraft()
+  void router.push({ path: '/create', query: { templateId: targetId } })
 }
 
 async function loadTemplate(preserveDraft = false): Promise<void> {
@@ -174,7 +245,9 @@ async function loadTemplate(preserveDraft = false): Promise<void> {
     template.value = next
     if (next) {
       previewStyleKey.value = next.styles[0]?.key ?? ''
+      ideasSelectedId.value = next.templateId
     }
+    suppressDraftSave = true
     if (next && preserveDraft) {
       fields.value = Object.fromEntries(next.fields.map((field) => [field.key, fields.value[field.key] ?? '']))
       styles.value = styles.value.filter((key) => next.styles.some((style) => style.key === key))
@@ -187,21 +260,53 @@ async function loadTemplate(preserveDraft = false): Promise<void> {
       chosenPolicy.value = saved.input.routingPolicy ?? 'FIXED'
       batchDraft.discardDraft()
     } else if (next && !preserveDraft) {
+      const handoff = batchDraft.consumeComposerHandoff(next.templateId, auth.session?.userId ?? '')
       const qDraft = typeof route.query.draft === 'string' ? route.query.draft.trim() : ''
       const qStyle = typeof route.query.style === 'string' ? route.query.style.trim() : ''
-      if (qDraft) {
-        const primaryField = next.fields.find((f) => f.key === 'subject') ?? next.fields[0]
-        if (primaryField && !fields.value[primaryField.key]) {
-          fields.value = { ...fields.value, [primaryField.key]: qDraft.slice(0, primaryField.maxLength) }
+      const incomingText = handoff?.text ?? qDraft
+      const incomingStyle = handoff?.styleKey ?? qStyle
+
+      if (incomingText) {
+        const primary = next.fields.find((f) => f.key === 'subject') ?? next.fields[0]
+        if (primary) {
+          // NEVER silently truncate user input; preserve full text & show inline warning if > maxLength
+          fields.value = { ...(handoff?.extras ?? {}), [primary.key]: incomingText }
+        }
+        if (incomingStyle && next.styles.some((s) => s.key === incomingStyle)) {
+          styles.value = [incomingStyle]
+          previewStyleKey.value = incomingStyle
+        } else if (next.recommended?.length) {
+          const validRec = next.recommended.filter((key) => next.styles.some((s) => s.key === key)).slice(0, demoLimit.value ?? 6)
+          if (validRec.length) {
+            styles.value = validRec
+            previewStyleKey.value = validRec[0]
+          }
+        }
+      } else {
+        const restored = batchDraft.getTemplateDraft(next.templateId)
+        if (restored) {
+          fields.value = Object.fromEntries(next.fields.map((field) => [field.key, restored.fields[field.key] ?? '']))
+          styles.value = restored.styles.filter((key) => next.styles.some((style) => style.key === key))
+          if (restored.previewStyleKey && next.styles.some((s) => s.key === restored.previewStyleKey)) {
+            previewStyleKey.value = restored.previewStyleKey
+          }
+        }
+        if (incomingStyle && next.styles.some((s) => s.key === incomingStyle) && !styles.value.includes(incomingStyle)) {
+          styles.value = [incomingStyle]
+          previewStyleKey.value = incomingStyle
         }
       }
-      if (qStyle && next.styles.some((s) => s.key === qStyle) && !styles.value.includes(qStyle)) {
-        styles.value = [qStyle]
-        previewStyleKey.value = qStyle
-      }
     }
+    if (next) {
+      const secondaryHasError = next.fields
+        .filter((f) => f.key !== (next.fields.find((x) => x.required) ?? next.fields[0])?.key)
+        .some((f) => (fields.value[f.key]?.length ?? 0) > f.maxLength)
+      if (secondaryHasError) extrasOpen.value = true
+    }
+    suppressDraftSave = false
     if (next && auth.isLoggedIn) void loadModels(!preserveDraft)
   } catch (err) {
+    suppressDraftSave = false
     if (!current.signal.aborted) templateError.value = formatApiErrorMessage(err, '暂时无法加载这个模板。')
   } finally {
     if (!current.signal.aborted) templateLoading.value = false
@@ -247,6 +352,7 @@ async function requestPreview(): Promise<void> {
     !selectedModel.value ||
     !styles.value.length ||
     styles.value.length > maxStyles.value ||
+    hasFieldLengthError.value ||
     templateChanged.value ||
     pending.value
   )
@@ -276,7 +382,12 @@ async function requestPreview(): Promise<void> {
     previewError.value = formatApiErrorMessage(err, '无法计算报价，请稍后重试。')
     if (err instanceof ApiError) {
       const detail = err.details
-      if (typeof detail?.field === 'string') errorField.value = detail.field
+      if (typeof detail?.field === 'string') {
+        errorField.value = detail.field
+        if (secondaryFields.value.some((f) => f.key === detail.field)) {
+          extrasOpen.value = true
+        }
+      }
       if (typeof detail?.itemIndex === 'number') errorIndex.value = detail.itemIndex
       if (err.code === 'TEMPLATE_CHANGED') templateChanged.value = true
       if (['MODEL_UNAVAILABLE', 'TRIAL_LIMIT', 'CAPABILITY_CHANGED'].includes(err.code)) {
@@ -300,6 +411,63 @@ function randomIdea(): void {
     Object.keys(idea).some((key) => idea[key] !== fields.value[key])
   )
   if (choices.length) fields.value = { ...fields.value, ...choices[Math.floor(Math.random() * choices.length)] }
+}
+
+function applyIdeaFromModal(keepMyPrompt: boolean): void {
+  const chosen = ideasPreviewTemplate.value
+  if (!chosen) return
+  ui.closeStudioModal()
+  if (chosen.templateId === template.value?.templateId && keepMyPrompt) {
+    ui.pushToast('已在当前主题，保留原有选择', 'neutral')
+    return
+  }
+  persistCurrentTemplateDraft()
+  const myPrimaryText = primaryField.value ? (fields.value[primaryField.value.key] ?? '').trim() : ''
+  if (keepMyPrompt && myPrimaryText) {
+    batchDraft.setComposerHandoff(
+      { templateId: chosen.templateId, text: myPrimaryText },
+      auth.session?.userId ?? ''
+    )
+    ui.pushToast('已保留描述，画风已更新', 'neutral')
+  } else {
+    const targetPrimary = chosen.fields.find((f) => f.required) ?? chosen.fields[0]
+    const sampleSubject = (targetPrimary && chosen.example.fields[targetPrimary.key]) || chosen.example.description
+    batchDraft.setComposerHandoff(
+      {
+        templateId: chosen.templateId,
+        text: sampleSubject,
+        extras: chosen.example.fields
+      },
+      auth.session?.userId ?? ''
+    )
+    ui.pushToast('已带入示例，原草稿可在「最近创作」中找回', 'neutral')
+  }
+  if (chosen.templateId === props.templateId) {
+    void loadTemplate(false)
+  } else {
+    void router.push({ path: '/create', query: { templateId: chosen.templateId } })
+  }
+}
+
+async function loadRecentBatches(): Promise<void> {
+  if (!auth.isLoggedIn) {
+    recentBatches.value = []
+    return
+  }
+  batchesRequest?.abort()
+  const current = new AbortController()
+  batchesRequest = current
+  recentBatchesLoading.value = true
+  try {
+    const page = await listBatches(null, current.signal)
+    if (!current.signal.aborted) {
+      recentBatches.value = page.items.slice(0, 8)
+    }
+  } catch {
+    // Keep drawer open even if recent batches fetch fails.
+  } finally {
+    if (!current.signal.aborted) recentBatchesLoading.value = false
+  }
 }
 
 function accepted(result: BatchAccepted): void {
@@ -425,10 +593,28 @@ function confirmBatch(): void {
   void sendPending(false)
 }
 
+function onOutsideClick(event: MouseEvent): void {
+  if (themeMenuRef.value && !themeMenuRef.value.contains(event.target as Node)) {
+    themeMenuOpen.value = false
+  }
+}
+
 watch(styles, (next, prev) => {
   const added = next.find((key) => !prev?.includes(key))
   if (added) previewStyleKey.value = added
 })
+
+watch(
+  () => ui.studioModal,
+  (modal) => {
+    if (modal === 'ideas' && template.value) {
+      ideasSelectedId.value = template.value.templateId
+    }
+    if (modal === 'recent') {
+      void loadRecentBatches()
+    }
+  }
+)
 
 watch(() => props.templateId, () => void loadTemplate(), { immediate: true })
 watch(
@@ -436,6 +622,7 @@ watch(
   (session, previous) => {
     modelsRequest?.abort()
     submissionRequest?.abort()
+    batchesRequest?.abort()
     submitting.value = false
     submitError.value = ''
     insufficientCredits.value = false
@@ -455,16 +642,29 @@ watch(
   },
   { flush: 'sync' }
 )
-watch([fields, styles, modelId, chosenPolicy], clearPreview, { deep: true, flush: 'sync' })
+watch(
+  [fields, styles, modelId, chosenPolicy],
+  () => {
+    clearPreview()
+    persistCurrentTemplateDraft()
+  },
+  { deep: true, flush: 'sync' }
+)
+
 onMounted(() => {
   auth.init()
+  document.addEventListener('click', onOutsideClick)
   void checkPending()
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onOutsideClick)
 })
 onScopeDispose(() => {
   templateRequest?.abort()
   modelsRequest?.abort()
   previewRequest?.abort()
   submissionRequest?.abort()
+  batchesRequest?.abort()
 })
 </script>
 
@@ -487,14 +687,13 @@ onScopeDispose(() => {
     </div>
 
     <form v-else class="studio-split" @submit.prevent="requestPreview">
-      <!-- Left: Recraft Light Micro-Dot Canvas Stage -->
+      <!-- Left: V2 Light Micro-Dot Canvas Stage -->
       <section class="studio-stage studio-dot-canvas" aria-label="画风参考预览画布">
         <div class="stage-bar">
           <div class="stage-title-group">
             <PhImageSquare :size="17" class="stage-icon" aria-hidden="true" />
             <h1>{{ template.title }}</h1>
-            <small class="mono tabular-nums stage-dim">768 × 768</small>
-            <span class="stage-ref-tag">参考图预览</span>
+            <small class="stage-dim">/ 参考图</small>
           </div>
 
           <div class="stage-controls" role="group" aria-label="画布缩放">
@@ -508,16 +707,16 @@ onScopeDispose(() => {
               <button type="button" class="zoom-cap-btn" aria-label="放大画布" :disabled="zoom >= 200" @click="stepZoom(25)">
                 <PhPlus :size="14" />
               </button>
+              <button
+                v-if="stageImageSrc"
+                type="button"
+                class="zoom-cap-btn"
+                aria-label="全图预览"
+                @click="lightboxOpen = true"
+              >
+                <PhArrowsOutSimple :size="15" />
+              </button>
             </div>
-            <button
-              v-if="stageImageSrc"
-              type="button"
-              class="stage-expand-btn"
-              aria-label="全图预览"
-              @click="lightboxOpen = true"
-            >
-              <PhArrowsOutSimple :size="15" />
-            </button>
           </div>
         </div>
 
@@ -535,7 +734,7 @@ onScopeDispose(() => {
           </div>
         </div>
 
-        <!-- Selected Styles Strip & Filmstrip (clicking filmstrip only previews without altering quote) -->
+        <!-- Selected Styles Strip (keeps figcaption test contract) & Filmstrip -->
         <div class="stage-bottom">
           <div v-if="!preview && selectedStyles.length" class="references" aria-label="风格参考对比">
             <figure v-for="s in selectedStyles" :key="s.key" class="selected-ref-chip" @click="previewStyleOnly(s.key)">
@@ -551,7 +750,7 @@ onScopeDispose(() => {
               type="button"
               class="film-thumb"
               :aria-pressed="activeStageStyle?.key === style.key"
-              :title="`预览 ${style.label}（不改变报价）`"
+              :title="`仅预览 · ${style.label}`"
               :aria-label="`预览 ${style.label}`"
               @click="previewStyleOnly(style.key)"
             >
@@ -563,69 +762,126 @@ onScopeDispose(() => {
         </div>
       </section>
 
-      <!-- Right: Studio Inspector Panel -->
+      <!-- Right: V2 Compact 720p-Ready Studio Inspector -->
       <aside class="studio-inspector">
         <div class="inspector-scroll">
-          <div class="inspector-top">
-            <nav class="mode-tabs" aria-label="创作方式">
-              <RouterLink to="/create" class="mode-tab">单图</RouterLink>
-              <strong class="mode-tab active">多风格</strong>
-            </nav>
+          <nav class="mode-tabs" aria-label="创作方式">
+            <RouterLink to="/create" class="mode-tab">单图</RouterLink>
+            <strong class="mode-tab active">多风格</strong>
+          </nav>
 
-            <div v-if="allTemplates.length > 1" class="template-pills" role="navigation" aria-label="切换模板主题">
-              <RouterLink
-                v-for="item in quickTemplates"
-                :key="item.templateId"
-                :to="{ path: '/create', query: { templateId: item.templateId } }"
-                class="tpl-pill"
-                :class="{ active: item.templateId === template.templateId }"
+          <!-- Compact Single-Row Theme Dropdown (replaces tall 8-pill wall; avoids native <select> before #template-model) -->
+          <div v-if="allTemplates.length > 1" ref="themeMenuRef" class="theme-row">
+            <span class="theme-label">创作主题</span>
+            <div class="theme-dropdown-wrap">
+              <button
+                type="button"
+                class="theme-trigger"
+                aria-haspopup="listbox"
+                :aria-expanded="themeMenuOpen"
+                @click="themeMenuOpen = !themeMenuOpen"
               >
-                {{ item.title }}
-              </RouterLink>
-              <RouterLink v-if="allTemplates.length > 7" to="/templates" class="tpl-pill more">
-                全部模板
-              </RouterLink>
-            </div>
-          </div>
-
-          <!-- Prompt Fields -->
-          <section class="inspector-section settings" aria-label="模板参数">
-            <div class="section-heading">
-              <h2>画面描述</h2>
-              <div class="shortcuts">
-                <button class="text-link" type="button" @click="applyExample">填入示例</button>
-                <button v-if="template.ideas?.length" class="text-link" type="button" @click="randomIdea">
-                  <PhShuffle :size="14" />随机灵感
+                <span>{{ template.title }}</span>
+                <PhCaretDown :size="13" aria-hidden="true" />
+              </button>
+              <div v-if="themeMenuOpen" class="theme-menu" role="listbox" aria-label="切换模板主题">
+                <button
+                  v-for="item in allTemplates"
+                  :key="item.templateId"
+                  type="button"
+                  role="option"
+                  class="theme-option"
+                  :aria-selected="item.templateId === template.templateId"
+                  @click="switchTemplate(item.templateId)"
+                >
+                  <span>{{ item.title }}</span>
+                  <PhCheck v-if="item.templateId === template.templateId" :size="14" weight="bold" />
                 </button>
               </div>
             </div>
+          </div>
 
-            <div class="prompt-fields">
-              <div v-for="field in template.fields" :key="field.key" class="field">
-                <label :for="`template-field-${field.key}`">
-                  {{ field.label }}{{ field.required ? '（必填）' : '' }}
-                </label>
-                <small :id="`template-length-${field.key}`" class="tabular-nums">
-                  {{ fields[field.key]?.length ?? 0 }} / {{ field.maxLength }}
-                </small>
-                <textarea
-                  :id="`template-field-${field.key}`"
-                  v-model="fields[field.key]"
-                  :rows="field.required ? 2 : 1"
-                  :placeholder="template.example?.fields[field.key] || (field.key === 'avoid' ? '如文字、水印、杂乱背景' : '')"
-                  :maxlength="field.maxLength"
-                  :aria-describedby="`template-length-${field.key}`"
-                  :aria-invalid="errorField === field.key || (fields[field.key]?.length ?? 0) > field.maxLength"
-                  :required="field.required"
-                />
+          <!-- Primary Prompt Field + Collapsed Optional Secondary Fields -->
+          <section class="inspector-section settings" aria-label="模板参数">
+            <div v-if="primaryField" class="field primary-prompt-field">
+              <div class="field-top-bar">
+                <label :for="`template-field-${primaryField.key}`">画面描述</label>
+                <div class="field-right-tools">
+                  <button class="text-link" type="button" @click="applyExample">填示例</button>
+                  <button v-if="template.ideas?.length" class="text-link" type="button" @click="randomIdea">
+                    <PhShuffle :size="13" />换灵感
+                  </button>
+                  <small
+                    :id="`template-length-${primaryField.key}`"
+                    class="tabular-nums"
+                    :class="{ over: (fields[primaryField.key]?.length ?? 0) > primaryField.maxLength }"
+                  >
+                    {{ fields[primaryField.key]?.length ?? 0 }} / {{ primaryField.maxLength }}
+                  </small>
+                </div>
               </div>
+              <textarea
+                :id="`template-field-${primaryField.key}`"
+                v-model="fields[primaryField.key]"
+                rows="2"
+                :placeholder="template.example?.fields[primaryField.key] || template.example?.description"
+                :aria-describedby="`template-length-${primaryField.key}`"
+                :aria-invalid="errorField === primaryField.key || (fields[primaryField.key]?.length ?? 0) > primaryField.maxLength"
+                :required="primaryField.required"
+              />
+              <p
+                v-if="(fields[primaryField.key]?.length ?? 0) > primaryField.maxLength"
+                class="field-over-warn"
+                role="alert"
+              >
+                超过 {{ primaryField.maxLength }} 字，原文已保留，请缩短后再预览报价。
+              </p>
             </div>
 
-            <!-- Style Checkboxes -->
+            <!-- Collapsible Optional Secondary Fields (keeps 720p above-the-fold clean!) -->
+            <details
+              v-if="secondaryFields.length"
+              class="extras-disclosure"
+              :open="extrasOpen"
+              @toggle="extrasOpen = ($event.target as HTMLDetailsElement).open"
+            >
+              <summary>{{ secondarySummaryLabel }}</summary>
+              <div class="extras-list">
+                <div v-for="field in secondaryFields" :key="field.key" class="extra-field">
+                  <div class="extra-label-row">
+                    <label :for="`template-field-${field.key}`">{{ field.label }}</label>
+                    <small
+                      :id="`template-length-${field.key}`"
+                      class="tabular-nums"
+                      :class="{ over: (fields[field.key]?.length ?? 0) > field.maxLength }"
+                    >
+                      {{ fields[field.key]?.length ?? 0 }} / {{ field.maxLength }}
+                    </small>
+                  </div>
+                  <input
+                    :id="`template-field-${field.key}`"
+                    v-model="fields[field.key]"
+                    type="text"
+                    :placeholder="template.example?.fields[field.key] || (field.key === 'avoid' ? '如文字、水印、杂乱背景' : '选填')"
+                    :aria-describedby="`template-length-${field.key}`"
+                    :aria-invalid="errorField === field.key || (fields[field.key]?.length ?? 0) > field.maxLength"
+                  />
+                  <p
+                    v-if="(fields[field.key]?.length ?? 0) > field.maxLength"
+                    class="field-over-warn"
+                    role="alert"
+                  >
+                    {{ field.label }}超过 {{ field.maxLength }} 字，原文已保留，请缩短。
+                  </p>
+                </div>
+              </div>
+            </details>
+
+            <!-- Style Checkboxes (4×2 compact V2 grid) -->
             <fieldset class="styles">
               <div class="section-heading">
                 <legend>
-                  画风
+                  选择画风
                   <span class="selection-limit tabular-nums">{{ styles.length }} / {{ maxStyles }}</span>
                 </legend>
                 <div class="shortcuts">
@@ -666,7 +922,7 @@ onScopeDispose(() => {
               </p>
             </fieldset>
 
-            <!-- Model & Routing -->
+            <!-- Model & Routing (kept as first <select> for batch.spec.ts contract) -->
             <div v-if="auth.isLoggedIn" class="field model-field">
               <label for="template-model">生成模型</label>
               <p v-if="modelsLoading" role="status" class="status-text">正在查询账号可用模型…</p>
@@ -693,118 +949,123 @@ onScopeDispose(() => {
               :strategies="selectedModel.strategies"
               :disabled="!!pending || submitting"
             />
+
+            <p class="dim-note">
+              画布胶片仅预览，勾选画风才计入报价 · 768 × 768 PNG
+            </p>
           </section>
         </div>
 
-        <!-- Pinned Quote & Submission Panel -->
+        <!-- Pinned Quote & Submission Bar -->
         <section class="inspector-section quote-panel" aria-label="预览报价">
-            <div v-if="pending || submitError" class="notice-banner warning state" role="status">
-              <div class="banner-stack">
-                <p>{{ submitError || '正在核对提交结果…' }}</p>
-                <p v-if="pending && !batchDraft.persisted">
-                  当前浏览器无法保存请求。请在关闭页面前核对，或记下请求号 {{ pending.requestId }}。
-                </p>
-                <div class="banner-actions">
-                  <button v-if="pending" type="button" class="btn btn-secondary btn-sm" :disabled="submitting" @click="checkPending">
-                    核对提交
-                  </button>
-                  <button
-                    v-if="pending && canResend"
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    :disabled="submitting"
-                    @click="sendPending()"
-                  >
-                    按原请求重发
-                  </button>
-                  <RouterLink
-                    v-if="insufficientCredits"
-                    class="btn btn-secondary btn-sm"
-                    :to="{ name: 'credits', query: { templateId: props.templateId } }"
-                  >
-                    前往算力中心
-                  </RouterLink>
-                </div>
-              </div>
-            </div>
-
-            <div v-if="templateChanged" class="notice-banner warning state" role="alert">
-              <span>模板已更新。加载最新版本后，请检查保留下来的参数。</span>
-              <button class="btn btn-secondary btn-sm" type="button" @click="loadTemplate(true)">加载最新模板</button>
-            </div>
-            <div v-else-if="previewError" class="notice-banner danger state" role="alert">
-              {{ errorIndex === undefined ? '' : `第 ${errorIndex + 1} 张 · ` }}{{ previewError }}
-            </div>
-
-            <div v-if="preview" class="verified-quote" role="status">
-              <div class="quote-total">
-                <span>预计总价</span>
-                <strong class="tabular-nums">{{ preview.totalCredits }} 点</strong>
-              </div>
-              <p class="quote-caption tabular-nums">
-                {{ preview.items.length }} 张 · {{ preview.unitCredits }} 点/张 · {{ preview.width }} × {{ preview.height }}
+          <div v-if="pending || submitError" class="notice-banner warning state" role="status">
+            <div class="banner-stack">
+              <p>{{ submitError || '正在核对提交结果…' }}</p>
+              <p v-if="pending && !batchDraft.persisted">
+                当前浏览器无法保存请求。请在关闭页面前核对，或记下请求号 {{ pending.requestId }}。
               </p>
-              <p v-if="previewInput?.routingPolicy" class="quote-caption">
-                {{ routingLabels[previewInput.routingPolicy] }}
-              </p>
-              <ol class="preview-items">
-                <li v-for="item in preview.items" :key="item.index">
-                  <strong>{{ styleLabel.get(item.style) ?? item.style }}</strong>
-                  <p>{{ item.prompt }}</p>
-                </li>
-              </ol>
-            </div>
-
-            <template v-else-if="!previewError && !templateChanged">
-              <div v-if="styles.length && unit != null && styles.length <= maxStyles" class="quote-total estimate" role="status">
-                <div class="estimate-meta">
-                  <span>{{ selectedModel ? '预计' : '演示估算' }} · {{ styles.length }} 张 × {{ unit }} 点</span>
-                  <small v-if="postFreezeAvailable !== null" class="tabular-nums">
-                    {{ postFreezeAvailable >= 0 ? `冻结后可用 ${postFreezeAvailable} 点` : `余额不足，差 ${Math.abs(postFreezeAvailable)} 点` }}
-                  </small>
-                </div>
-                <strong class="tabular-nums">{{ styles.length * unit }} 点</strong>
-              </div>
-            </template>
-
-            <div class="quote-actions">
-              <button
-                v-if="!auth.isLoggedIn"
-                type="button"
-                class="btn btn-primary btn-lg btn-block"
-                @click="ui.openLoginModal('登录后查看账号可用模型和报价。', undefined, { keepRoute: true })"
-              >
-                登录后预览
-              </button>
-              <template v-else>
-                <button
-                  type="submit"
-                  class="btn btn-lg btn-block"
-                  :class="preview ? 'btn-secondary' : 'btn-primary'"
-                  :disabled="
-                    previewLoading ||
-                    modelsLoading ||
-                    !selectedModel ||
-                    !styles.length ||
-                    styles.length > maxStyles ||
-                    templateChanged ||
-                    !!pending ||
-                    submitting
-                  "
-                >
-                  {{ previewLoading ? '正在计算报价…' : preview ? '重新获取报价' : '预览报价' }}
+              <div class="banner-actions">
+                <button v-if="pending" type="button" class="btn btn-secondary btn-sm" :disabled="submitting" @click="checkPending">
+                  核对提交
                 </button>
                 <button
-                  v-if="preview && !pending"
+                  v-if="pending && canResend"
                   type="button"
-                  class="btn btn-primary btn-lg btn-block batch-confirm"
+                  class="btn btn-secondary btn-sm"
                   :disabled="submitting"
-                  @click="confirmOpen = true"
+                  @click="sendPending()"
                 >
-                  确认生成 {{ preview.items.length }} 张
+                  按原请求重发
                 </button>
-              </template>
+                <RouterLink
+                  v-if="insufficientCredits"
+                  class="btn btn-secondary btn-sm"
+                  :to="{ name: 'credits', query: { templateId: props.templateId } }"
+                >
+                  前往算力中心
+                </RouterLink>
+              </div>
             </div>
+          </div>
+
+          <div v-if="templateChanged" class="notice-banner warning state" role="alert">
+            <span>模板已更新。加载最新版本后，请检查保留下来的参数。</span>
+            <button class="btn btn-secondary btn-sm" type="button" @click="loadTemplate(true)">加载最新模板</button>
+          </div>
+          <div v-else-if="previewError" class="notice-banner danger state" role="alert">
+            {{ errorIndex === undefined ? '' : `第 ${errorIndex + 1} 张 · ` }}{{ previewError }}
+          </div>
+
+          <div v-if="preview" class="verified-quote" role="status">
+            <div class="quote-total">
+              <span>预计总价</span>
+              <strong class="tabular-nums">{{ preview.totalCredits }} 点</strong>
+            </div>
+            <p class="quote-caption tabular-nums">
+              {{ preview.items.length }} 张 · {{ preview.unitCredits }} 点/张 · {{ preview.width }} × {{ preview.height }}
+            </p>
+            <p v-if="previewInput?.routingPolicy" class="quote-caption">
+              {{ routingLabels[previewInput.routingPolicy] }}
+            </p>
+            <ol class="preview-items">
+              <li v-for="item in preview.items" :key="item.index">
+                <strong>{{ styleLabel.get(item.style) ?? item.style }}</strong>
+                <p>{{ item.prompt }}</p>
+              </li>
+            </ol>
+          </div>
+
+          <template v-else-if="!previewError && !templateChanged">
+            <div v-if="styles.length && unit != null && styles.length <= maxStyles" class="quote-total estimate" role="status">
+              <div class="estimate-meta">
+                <span>{{ selectedModel ? '预计冻结' : '演示估算' }} · {{ styles.length }} 张 × {{ unit }} 点</span>
+                <small v-if="postFreezeAvailable !== null" class="tabular-nums">
+                  {{ postFreezeAvailable >= 0 ? `冻结后可用 ${postFreezeAvailable} 点` : `余额不足，差 ${Math.abs(postFreezeAvailable)} 点` }}
+                </small>
+              </div>
+              <strong class="tabular-nums">{{ styles.length * unit }} 点</strong>
+            </div>
+          </template>
+
+          <div class="quote-actions">
+            <button
+              v-if="!auth.isLoggedIn"
+              type="button"
+              class="btn btn-primary btn-lg btn-block"
+              @click="ui.openLoginModal('登录后查看账号可用模型和报价。', undefined, { keepRoute: true })"
+            >
+              登录后预览
+            </button>
+            <template v-else>
+              <button
+                type="submit"
+                class="btn btn-lg btn-block"
+                :class="preview ? 'btn-secondary' : 'btn-primary'"
+                :disabled="
+                  previewLoading ||
+                  modelsLoading ||
+                  !selectedModel ||
+                  !styles.length ||
+                  styles.length > maxStyles ||
+                  hasFieldLengthError ||
+                  templateChanged ||
+                  !!pending ||
+                  submitting
+                "
+              >
+                {{ previewLoading ? '正在计算报价…' : preview ? '重新获取报价' : '预览报价' }}
+              </button>
+              <button
+                v-if="preview && !pending"
+                type="button"
+                class="btn btn-primary btn-lg btn-block batch-confirm"
+                :disabled="submitting"
+                @click="confirmOpen = true"
+              >
+                确认生成 {{ preview.items.length }} 张
+              </button>
+            </template>
+          </div>
         </section>
       </aside>
     </form>
@@ -818,6 +1079,7 @@ onScopeDispose(() => {
       @cancel="confirmOpen = false"
     />
 
+    <!-- Fullscreen Reference Lightbox -->
     <Teleport to="body">
       <div
         v-if="lightboxOpen && stageImageSrc"
@@ -841,6 +1103,155 @@ onScopeDispose(() => {
           </div>
         </div>
       </div>
+
+      <!-- V2 TopBar "找灵感" In-Canvas Modal (browse without losing draft) -->
+      <div
+        v-if="ui.studioModal === 'ideas' && allTemplates.length"
+        class="modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="找灵感"
+        @click.self="ui.closeStudioModal()"
+        @keydown.esc="ui.closeStudioModal()"
+      >
+        <div class="modal-card idea-dialog">
+          <div class="lightbox-head">
+            <h3>找灵感</h3>
+            <button type="button" class="stage-btn" aria-label="关闭" @click="ui.closeStudioModal()">
+              <PhX :size="18" />
+            </button>
+          </div>
+          <div class="idea-body">
+            <p class="idea-hint">先看看，再决定是否带入画布。浏览不会改变当前草稿。</p>
+            <div class="idea-grid">
+              <button
+                v-for="item in allTemplates"
+                :key="item.templateId"
+                type="button"
+                class="idea-tile"
+                :aria-pressed="ideasPreviewTemplate?.templateId === item.templateId"
+                @click="ideasSelectedId = item.templateId"
+              >
+                <img :src="item.cover" :alt="item.title" loading="lazy" />
+                <span>{{ item.title }}</span>
+              </button>
+            </div>
+            <div v-if="ideasPreviewTemplate" class="idea-sample">
+              <img :src="ideasPreviewTemplate.cover" :alt="ideasPreviewTemplate.title" />
+              <div class="idea-sample-copy">
+                <strong>{{ ideasPreviewTemplate.title }}</strong>
+                <p>{{ ideasPreviewTemplate.example.description }}</p>
+                <small>{{ ideasPreviewTemplate.styles.slice(0, 4).map((s) => s.label).join(' · ') }}</small>
+              </div>
+            </div>
+            <div class="idea-actions">
+              <button type="button" class="btn btn-primary" @click="applyIdeaFromModal(true)">
+                用我的描述
+              </button>
+              <button type="button" class="btn btn-secondary" @click="applyIdeaFromModal(false)">
+                用示例开始
+              </button>
+            </div>
+            <small class="idea-foot-note">切换后原草稿会保留，可随时在「最近创作」中找回。</small>
+          </div>
+        </div>
+      </div>
+
+      <!-- V2 TopBar "最近创作" Slide-Over Drawer -->
+      <div
+        v-if="ui.studioModal === 'recent'"
+        class="modal-backdrop drawer-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="最近创作"
+        @click.self="ui.closeStudioModal()"
+        @keydown.esc="ui.closeStudioModal()"
+      >
+        <div class="drawer-sheet">
+          <div class="lightbox-head">
+            <h3>最近创作</h3>
+            <button type="button" class="stage-btn" aria-label="关闭" @click="ui.closeStudioModal()">
+              <PhX :size="18" />
+            </button>
+          </div>
+          <div class="drawer-body">
+            <div class="drawer-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="recentTab === 'drafts'"
+                @click="recentTab = 'drafts'"
+              >
+                草稿
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="recentTab === 'submitted'"
+                @click="recentTab = 'submitted'"
+              >
+                已提交
+              </button>
+            </div>
+
+            <div v-if="recentTab === 'drafts'" class="recent-list">
+              <button v-if="template" type="button" class="recent-one" @click="ui.closeStudioModal()">
+                <img :src="stageImageSrc || template.cover" :alt="template.title" />
+                <span class="recent-copy">
+                  <strong>{{ template.title }} · 当前画布</strong>
+                  <small>{{ (primaryField && fields[primaryField.key]) || '空白画布' }}</small>
+                </span>
+                <PhPaintBrushBroad :size="16" />
+              </button>
+
+              <button
+                v-for="item in otherSavedDrafts"
+                :key="item.templateId"
+                type="button"
+                class="recent-one"
+                @click="ui.closeStudioModal(); switchTemplate(item.templateId)"
+              >
+                <img v-if="item.cover" :src="item.cover" :alt="item.templateTitle" />
+                <span class="recent-copy">
+                  <strong>{{ item.templateTitle }} · 上次草稿</strong>
+                  <small>{{ Object.values(item.fields).find((v) => v.trim()) || `已选 ${item.styles.length} 种画风` }}</small>
+                </span>
+                <PhArrowRight :size="15" />
+              </button>
+
+              <p class="drawer-note">保留本次会话中各主题最近一份草稿，切换账号或退出时自动清空。</p>
+            </div>
+
+            <div v-else class="recent-list">
+              <p v-if="!auth.isLoggedIn" class="drawer-note">登录后可查看最近提交的批次记录。</p>
+              <p v-else-if="recentBatchesLoading" class="drawer-note">正在读取最近提交…</p>
+              <p v-else-if="!recentBatches.length" class="drawer-note">还没有已提交的批次创作。</p>
+              <RouterLink
+                v-for="b in recentBatches"
+                :key="b.batchId"
+                :to="{ name: 'batch-detail', params: { batchId: b.batchId } }"
+                class="recent-one"
+                @click="ui.closeStudioModal()"
+              >
+                <span class="recent-copy">
+                  <strong>{{ formatBatchDisplayTitle(b) }}</strong>
+                  <small>{{ b.succeeded }} / {{ b.total }} 张已交付 · {{ b.templateTitle || '多风格批次' }}</small>
+                </span>
+                <PhArrowRight :size="15" />
+              </RouterLink>
+            </div>
+
+            <button
+              type="button"
+              class="btn btn-secondary btn-block drawer-new-btn"
+              @click="ui.openStudioModal('new-creation')"
+            >
+              <PhPlus :size="15" />
+              <span>新建创作</span>
+            </button>
+          </div>
+        </div>
+      </div>
     </Teleport>
   </main>
 </template>
@@ -852,25 +1263,28 @@ onScopeDispose(() => {
 }
 
 .state {
-  padding: 20px;
+  padding: 16px;
 }
 
 .studio-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 376px;
+  grid-template-columns: minmax(0, 1fr) clamp(352px, 30vw, 430px);
   height: calc(100dvh - var(--nav-height) - var(--preview-banner-h, 0px));
-  min-height: 600px;
+  min-height: 580px;
   align-items: stretch;
   overflow: hidden;
 }
 
-/* Left Recraft Light Micro-Dot Canvas Stage */
+/* Left V2 Micro-Dot Canvas Stage */
 .studio-stage {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   height: 100%;
   min-width: 0;
   overflow: hidden;
+  background-color: #f4f5f5;
+  background-image: radial-gradient(rgba(34, 37, 52, 0.09) 0.9px, transparent 0.95px);
+  background-size: 18px 18px;
 }
 
 .stage-bar {
@@ -884,7 +1298,7 @@ onScopeDispose(() => {
 .stage-title-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
 }
 
@@ -900,8 +1314,6 @@ onScopeDispose(() => {
   letter-spacing: -0.015em;
   color: var(--text-primary);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .stage-dim {
@@ -910,39 +1322,27 @@ onScopeDispose(() => {
   white-space: nowrap;
 }
 
-.stage-ref-tag {
-  font-size: 11.5px;
-  font-weight: 550;
-  color: var(--text-secondary);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  padding: 2px 9px;
-  border-radius: var(--radius-pill);
-  white-space: nowrap;
-}
-
-/* Floating White Capsule Zoom Bar */
 .stage-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
 .zoom-capsule {
   display: inline-flex;
   align-items: center;
+  padding: 3px;
   background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: 10px;
-  box-shadow: 0 2px 6px rgba(24, 24, 27, 0.04);
-  overflow: hidden;
+  border-radius: 12px;
+  box-shadow: 0 2px 8px rgba(24, 33, 24, 0.06);
 }
 
 .zoom-cap-btn,
 .zoom-cap-scale {
-  min-height: 34px;
+  min-height: 31px;
   border: 0;
+  border-radius: 9px;
   background: transparent;
   color: var(--text-primary);
   display: inline-flex;
@@ -957,21 +1357,21 @@ onScopeDispose(() => {
 
 .zoom-cap-scale {
   padding: 0 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
+  color: var(--text-secondary);
 }
 
 .zoom-cap-btn:hover:not(:disabled),
 .zoom-cap-scale:hover {
-  background: var(--bg-subtle);
+  background: #eeefef;
 }
 
 .zoom-cap-btn:disabled {
-  opacity: 0.4;
+  opacity: 0.35;
   cursor: not-allowed;
 }
 
-.stage-expand-btn,
 .stage-btn {
   width: 34px;
   min-height: 34px;
@@ -979,37 +1379,32 @@ onScopeDispose(() => {
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
   color: var(--text-primary);
-  box-shadow: 0 2px 6px rgba(24, 24, 27, 0.04);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color var(--transition-fast), border-color var(--transition-fast);
 }
 
-.stage-expand-btn:hover,
 .stage-btn:hover {
   background: var(--bg-subtle);
-  border-color: var(--border-strong);
 }
 
 .stage-canvas-wrap {
   display: grid;
   place-items: center;
-  padding: 12px 24px;
+  padding: 10px 24px;
   min-height: 0;
   overflow: hidden;
 }
 
 .stage-picture {
   position: relative;
-  width: min(78%, 480px, calc(100dvh - 320px));
+  width: min(76%, 470px, calc(100dvh - 300px));
   max-height: 100%;
   aspect-ratio: 1;
-  border-radius: 16px;
+  border-radius: 14px;
   overflow: hidden;
   background: var(--bg-surface);
-  border: 1px solid rgba(24, 24, 27, 0.08);
-  box-shadow: 0 22px 48px rgba(24, 24, 27, 0.14), 0 2px 6px rgba(24, 24, 27, 0.05);
+  box-shadow: 0 18px 40px rgba(33, 40, 43, 0.14);
 }
 
 .stage-picture img {
@@ -1025,22 +1420,26 @@ onScopeDispose(() => {
   color: var(--text-muted);
 }
 
+/* V2 Bottom-Center Frosted Stage Pill */
 .stage-badge {
   position: absolute;
-  left: 14px;
+  left: 50%;
   bottom: 14px;
-  padding: 5px 11px;
-  border-radius: 8px;
-  background: rgba(24, 24, 27, 0.72);
-  backdrop-filter: blur(8px);
-  color: #ffffff;
+  transform: translateX(-50%);
+  padding: 6px 13px;
+  border-radius: 30px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(12px);
+  color: var(--text-primary);
   font-size: 12px;
-  font-weight: 550;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 2px 10px rgba(24, 24, 27, 0.1);
 }
 
-/* Clean Light Filmstrip Bottom */
+/* Bottom Filmstrip */
 .stage-bottom {
-  padding: 10px 24px 14px;
+  padding: 8px 20px 14px;
   display: grid;
   gap: 8px;
   justify-items: center;
@@ -1050,7 +1449,7 @@ onScopeDispose(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
@@ -1058,29 +1457,23 @@ onScopeDispose(() => {
   margin: 0;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 10px 3px 4px;
+  gap: 5px;
+  padding: 2px 9px 2px 3px;
   border-radius: var(--radius-pill);
-  background: var(--bg-surface);
+  background: rgba(255, 255, 255, 0.92);
   border: 1px solid var(--border-default);
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
   cursor: pointer;
-  transition: border-color var(--transition-fast);
-}
-
-.selected-ref-chip:hover {
-  border-color: var(--brand-primary);
 }
 
 .selected-ref-chip img {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
   object-fit: cover;
 }
 
 .selected-ref-chip figcaption {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -1089,32 +1482,29 @@ onScopeDispose(() => {
   display: flex;
   justify-content: center;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   flex-wrap: wrap;
 }
 
 .film-thumb {
   position: relative;
-  width: 56px;
-  height: 56px;
+  width: 58px;
+  height: 58px;
   padding: 3px;
-  border-radius: 11px;
-  border: 1.5px solid var(--border-default);
-  background: var(--bg-surface);
-  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.05);
-  opacity: 0.85;
-  transition: opacity var(--transition-fast), border-color var(--transition-fast), box-shadow var(--transition-fast);
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  opacity: 0.88;
+  transition: opacity var(--transition-fast), outline-color var(--transition-fast);
 }
 
 .film-thumb:hover {
   opacity: 1;
-  border-color: var(--border-strong);
 }
 
 .film-thumb[aria-pressed='true'] {
   opacity: 1;
-  border-color: var(--brand-primary);
-  box-shadow: 0 0 0 1px var(--brand-primary);
+  outline: 2px solid var(--brand-primary);
 }
 
 .film-thumb img {
@@ -1137,20 +1527,13 @@ onScopeDispose(() => {
   height: 8px;
   border-radius: 50%;
   background: var(--brand-primary);
-  box-shadow: 0 0 0 2px var(--bg-surface);
+  box-shadow: 0 0 0 2px #ffffff;
 }
 
-.film-hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--text-muted);
-  text-align: center;
-}
-
-/* Right White Studio Inspector */
+/* Right V2 Compact Studio Inspector */
 .studio-inspector {
   background: var(--bg-surface);
-  box-shadow: inset 1px 0 0 var(--border-default);
+  border-left: 1px solid var(--border-default);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1159,38 +1542,34 @@ onScopeDispose(() => {
 }
 
 .inspector-scroll {
-  padding: 14px 18px 14px;
+  padding: 16px 20px 14px;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: 13px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-}
-
-.inspector-top {
-  display: grid;
-  gap: 12px;
+  scrollbar-width: thin;
 }
 
 .mode-tabs {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  gap: 3px;
   padding: 4px;
-  border-radius: 11px;
-  background: var(--bg-subtle);
+  border-radius: 12px;
+  background: #f2f2f2;
 }
 
 .mode-tab {
-  min-height: 34px;
-  border-radius: 8px;
+  min-height: 32px;
+  border-radius: 9px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 550;
-  color: var(--text-muted);
+  color: #60626a;
   transition: color var(--transition-fast), background-color var(--transition-fast);
 }
 
@@ -1199,48 +1578,204 @@ onScopeDispose(() => {
 }
 
 .mode-tab.active {
-  background: var(--bg-surface);
+  background: #ffffff;
   color: var(--text-primary);
   font-weight: 650;
-  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.07);
+  box-shadow: 0 1px 4px rgba(24, 24, 27, 0.1);
 }
 
-.template-pills {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
+/* Compact Single-Row Theme Selector */
+.theme-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
 }
 
-.tpl-pill {
-  padding: 5px 6px;
-  border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 550;
-  text-align: center;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  transition: background-color var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-}
-
-.tpl-pill:hover {
-  border-color: var(--border-strong);
+.theme-label {
+  font-size: 13.5px;
+  font-weight: 650;
   color: var(--text-primary);
 }
 
-.tpl-pill.active {
-  background: var(--brand-primary);
-  border-color: var(--brand-primary);
-  color: var(--brand-on-primary);
-  font-weight: 600;
+.theme-dropdown-wrap {
+  position: relative;
+}
+
+.theme-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid #dedede;
+  background: #ffffff;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.theme-trigger:hover {
+  border-color: var(--border-strong);
+  background: #fafafa;
+}
+
+.theme-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 176px;
+  padding: 5px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-modal);
+  z-index: 25;
+  display: grid;
+  gap: 2px;
+}
+
+.theme-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-align: left;
+}
+
+.theme-option:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.theme-option[aria-selected='true'] {
+  background: #f2f2f1;
+  color: var(--text-primary);
+  font-weight: 650;
 }
 
 .inspector-section {
   display: grid;
   gap: 12px;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.field-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.field label {
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.field-right-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.field small {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.field small.over {
+  color: var(--tone-warn);
+  font-weight: 700;
+}
+
+.field textarea,
+.field select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #dedede;
+  border-radius: 11px;
+  padding: 9px 11px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.field textarea:focus,
+.field select:focus,
+.extra-field input:focus {
+  outline: none;
+  border-color: var(--brand-primary);
+  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
+}
+
+.field textarea[aria-invalid='true'],
+.extra-field input[aria-invalid='true'] {
+  border-color: var(--tone-warn);
+}
+
+.field-over-warn {
+  margin: 0;
+  font-size: 12px;
+  color: var(--tone-warn);
+  font-weight: 550;
+}
+
+/* Collapsible Optional Fields */
+.extras-disclosure {
+  font-size: 13px;
+}
+
+.extras-disclosure summary {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  user-select: none;
+}
+
+.extras-disclosure summary:hover {
+  color: var(--text-primary);
+}
+
+.extras-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.extra-field {
+  display: grid;
+  gap: 4px;
+}
+
+.extra-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.extra-field input {
+  width: 100%;
+  border: 1px solid #dedede;
+  border-radius: 9px;
+  padding: 7px 10px;
+  font-size: 13px;
+  background: #ffffff;
 }
 
 .section-heading,
@@ -1252,23 +1787,16 @@ onScopeDispose(() => {
   gap: 8px;
 }
 
-.section-heading h2 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 650;
-  color: var(--text-primary);
-}
-
 .text-link {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   border: 0;
   background: transparent;
-  padding: 2px 4px;
-  color: var(--text-secondary);
+  padding: 2px 3px;
+  color: #565961;
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 550;
 }
 
 .text-link.muted {
@@ -1278,80 +1806,21 @@ onScopeDispose(() => {
 .text-link:hover {
   color: var(--text-primary);
   text-decoration: underline;
-}
-
-.prompt-fields {
-  display: grid;
-  gap: 10px;
-}
-
-.field {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 5px;
-  font-size: 13px;
-}
-
-.field label {
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.field small {
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-
-.field textarea,
-.field select,
-.field > p,
-.field > div {
-  grid-column: 1 / -1;
-}
-
-.field textarea,
-.field select {
-  width: 100%;
-  min-width: 0;
-  border: 1px solid var(--border-default);
-  border-radius: 9px;
-  padding: 6px 10px;
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  font-size: 13px;
-  line-height: 1.45;
-  resize: none;
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-}
-
-.field textarea:focus,
-.field select:focus {
-  outline: none;
-  border-color: var(--brand-primary);
-  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
-}
-
-.field textarea[aria-invalid='true'] {
-  border-color: var(--tone-danger-text);
-}
-
-.field select option {
-  background: var(--bg-surface);
-  color: var(--text-primary);
+  text-underline-offset: 3px;
 }
 
 .styles {
   border: 0;
   padding: 0;
-  margin: 4px 0 0;
+  margin: 2px 0 0;
   min-width: 0;
   display: grid;
-  gap: 8px;
+  gap: 9px;
 }
 
 .styles legend {
   font-weight: 650;
-  font-size: 14px;
+  font-size: 13.5px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -1362,15 +1831,15 @@ onScopeDispose(() => {
 .selection-limit {
   margin: 0;
   font-size: 12.5px;
-  font-weight: 550;
+  font-weight: 500;
   color: var(--text-muted);
 }
 
 .selection-limit.warn {
-  color: var(--tone-danger-text);
+  color: var(--tone-warn);
 }
 
-/* 4-Column Square Style Cards matching Proposal 1 Screen 04 */
+/* V2 4×2 Style Grid */
 .style-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1381,8 +1850,8 @@ onScopeDispose(() => {
   display: grid;
   position: relative;
   overflow: hidden;
-  border: 1.5px solid var(--border-subtle);
-  border-radius: 10px;
+  border: 1px solid #ececec;
+  border-radius: 9px;
   background: var(--bg-surface);
   cursor: pointer;
   transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
@@ -1402,33 +1871,33 @@ onScopeDispose(() => {
   cursor: not-allowed;
 }
 
-.style-choice:focus-within {
-  outline: 2px solid var(--brand-primary);
-  outline-offset: 2px;
-}
-
 .style-choice img {
   width: 100%;
-  aspect-ratio: 1 / 1;
+  aspect-ratio: 1.2;
   object-fit: cover;
 }
 
 .style-choice strong {
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 550;
   text-align: center;
-  padding: 5px 3px;
-  color: var(--text-primary);
+  padding: 4px 3px;
+  color: #46484a;
   background: var(--bg-surface);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.style-choice:has(:checked) strong {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
 .style-choice input {
   position: absolute;
-  top: 5px;
-  right: 5px;
+  top: 4px;
+  right: 4px;
   margin: 0;
   width: 16px;
   height: 16px;
@@ -1436,15 +1905,11 @@ onScopeDispose(() => {
   cursor: pointer;
 }
 
-.style-note {
+.dim-note {
+  margin: 0;
   font-size: 12px;
   color: var(--text-muted);
-  margin: 0;
   line-height: 1.5;
-}
-
-.model-field {
-  margin-top: 2px;
 }
 
 .status-text {
@@ -1453,13 +1918,14 @@ onScopeDispose(() => {
   font-size: 13px;
 }
 
-/* Pinned White Quote & Charcoal CTA Footer */
+/* Pinned Bottom Quote Bar */
 .quote-panel {
   flex-shrink: 0;
-  padding: 14px 20px 18px;
+  padding: 13px 20px 16px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  gap: 9px;
+  box-shadow: 0 -8px 24px rgba(25, 25, 57, 0.025);
+  gap: 8px;
 }
 
 .banner-stack {
@@ -1486,7 +1952,7 @@ onScopeDispose(() => {
 }
 
 .quote-total strong {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--text-primary);
@@ -1494,9 +1960,9 @@ onScopeDispose(() => {
 
 .estimate-meta {
   display: grid;
-  gap: 2px;
+  gap: 1px;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
@@ -1507,41 +1973,45 @@ onScopeDispose(() => {
 }
 
 .quote-caption {
-  margin: 4px 0 0;
-  font-size: 12.5px;
+  margin: 3px 0 0;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
 .preview-items {
-  margin: 10px 0 0;
+  margin: 8px 0 0;
   padding-inline-start: 18px;
-  max-height: 168px;
+  max-height: 140px;
   overflow-y: auto;
   display: grid;
-  gap: 8px;
+  gap: 6px;
 }
 
 .preview-items li {
-  font-size: 12.5px;
+  font-size: 12px;
   border-top: 1px solid var(--border-subtle);
-  padding-top: 8px;
+  padding-top: 6px;
 }
 
 .preview-items p {
-  margin: 3px 0 0;
+  margin: 2px 0 0;
   color: var(--text-secondary);
-  line-height: 1.5;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
 .quote-actions {
   display: grid;
-  gap: 8px;
+  gap: 7px;
 }
 
-/* Fullscreen Lightbox */
+/* Lightbox & Studio Modals */
 .lightbox-card {
   max-width: min(820px, 92vw);
+}
+
+.idea-dialog {
+  max-width: min(600px, 94vw);
 }
 
 .lightbox-head {
@@ -1578,9 +2048,199 @@ onScopeDispose(() => {
   color: var(--text-muted);
 }
 
+.idea-body {
+  padding: 18px 20px 20px;
+  display: grid;
+  gap: 14px;
+}
+
+.idea-hint,
+.idea-foot-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.idea-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.idea-tile {
+  border: 1px solid #ededed;
+  border-radius: 11px;
+  overflow: hidden;
+  background: #ffffff;
+  padding: 0;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 2.2;
+  color: var(--text-primary);
+}
+
+.idea-tile[aria-pressed='true'] {
+  outline: 2px solid var(--brand-primary);
+  font-weight: 650;
+}
+
+.idea-tile img {
+  width: 100%;
+  aspect-ratio: 1.55;
+  object-fit: cover;
+}
+
+.idea-sample {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border-radius: 13px;
+  background: #f6f6f3;
+}
+
+.idea-sample img {
+  width: 78px;
+  height: 78px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.idea-sample-copy {
+  min-width: 0;
+}
+
+.idea-sample-copy p {
+  margin: 4px 0;
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.idea-sample-copy small {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.idea-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+/* Recent Drawer */
+.drawer-backdrop {
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.drawer-sheet {
+  width: min(400px, 96vw);
+  height: 100%;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-default);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer-body {
+  padding: 16px 20px 20px;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.drawer-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 4px;
+  border-radius: 11px;
+  background: #f2f2f2;
+}
+
+.drawer-tabs button {
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #60626a;
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.drawer-tabs button[aria-selected='true'] {
+  background: #ffffff;
+  color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: 0 1px 4px rgba(24, 24, 27, 0.1);
+}
+
+.recent-list {
+  display: grid;
+  gap: 6px;
+}
+
+.recent-one {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  text-align: left;
+  color: var(--text-primary);
+}
+
+.recent-one:hover {
+  background: #f6f7f8;
+}
+
+.recent-one img {
+  width: 48px;
+  height: 48px;
+  border-radius: 9px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.recent-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.recent-copy strong {
+  display: block;
+  font-size: 13.5px;
+}
+
+.recent-copy small {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.drawer-note {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.drawer-new-btn {
+  margin-top: auto;
+}
+
 @media (max-width: 1040px) {
   .studio-split {
-    grid-template-columns: minmax(0, 1fr) 334px;
+    grid-template-columns: minmax(0, 1fr) 338px;
   }
 }
 
@@ -1598,69 +2258,19 @@ onScopeDispose(() => {
     grid-template-rows: auto auto auto;
   }
 
-  .stage-bar {
-    padding: 12px 14px 6px;
-    flex-wrap: nowrap;
-  }
-
-  .stage-ref-tag {
-    display: none;
-  }
-
-  .stage-canvas-wrap {
-    padding: 10px 14px;
-  }
-
-  .stage-picture {
-    width: min(90%, 320px);
-  }
-
-  .stage-bottom {
-    padding: 8px 14px 12px;
-  }
-
   .studio-inspector {
     height: auto;
     overflow: visible;
-    box-shadow: none;
+    border-left: 0;
     border-top: 1px solid var(--border-default);
-    padding-bottom: calc(var(--mobile-tab-height) + 12px);
   }
 
   .inspector-scroll {
     overflow: visible;
-    padding: 16px 14px 12px;
   }
 
-  .quote-panel {
-    padding: 12px 14px 18px;
-  }
-
-  .film-thumb {
-    width: 48px;
-    height: 48px;
-  }
-}
-
-@media (max-width: 520px) {
-  .stage-dim {
-    display: none;
-  }
-
-  .zoom-cap-btn {
-    width: 28px;
-    min-height: 30px;
-  }
-
-  .zoom-cap-scale {
-    min-height: 30px;
-    padding: 0 6px;
-    font-size: 12px;
-  }
-
-  .stage-expand-btn {
-    width: 30px;
-    min-height: 30px;
+  .idea-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

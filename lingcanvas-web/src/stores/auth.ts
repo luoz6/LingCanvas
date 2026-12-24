@@ -139,6 +139,7 @@ export const useAuthStore = defineStore('auth', () => {
     if (initialized) return
     initialized = true
     creationStore.bindDraft(session.value?.userId ?? '')
+    batchDraftStore.bindOwner(session.value?.userId ?? '')
     restorePending()
     watch([session, () => creationStore.pendingSubmission, () => creditsStore.pendingPurchases],
       savePending, { immediate: true, flush: 'sync' })
@@ -165,6 +166,7 @@ export const useAuthStore = defineStore('auth', () => {
 
     if (snapshot && creationStore.pendingSubmission === null) creationStore.pendingSubmission = { ...snapshot, state: 'UNCERTAIN' }
     creationStore.bindDraft(nextSession.userId)
+    batchDraftStore.bindOwner(nextSession.userId)
     session.value = nextSession
     saveStoredSession(nextSession)
     hydrateAuthenticatedUser(nextSession)
@@ -317,6 +319,7 @@ export const useAuthStore = defineStore('auth', () => {
     // Spec: logging out clears draft, cached private images, balance, and page state
     clearUserStores(true)
     creationStore.bindDraft('')
+    batchDraftStore.bindOwner('')
     uiStore.pushToast('已退出登录', 'neutral')
   }
 

@@ -2,8 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  PhArrowLeft,
   PhBell,
   PhCaretDown,
+  PhClockCounterClockwise,
   PhCompass,
   PhHouseSimple,
   PhKanban,
@@ -15,7 +17,8 @@ import {
   PhSquaresFour,
   PhStack,
   PhUserCircle,
-  PhWallet
+  PhWallet,
+  PhX
 } from '@phosphor-icons/vue'
 import { useAuthStore } from '@/stores/auth'
 import { useCatalogStore } from '@/stores/catalog'
@@ -38,6 +41,9 @@ const router = useRouter()
 
 const simplified = computed(() => Boolean(route.meta.simplifiedHeader))
 const isStudioRail = computed(() => Boolean(route.meta.studioRail))
+const isPlaza = computed(() => route.name === 'plaza')
+const isCreateRoute = computed(() => route.name === 'create')
+const isBatchRoute = computed(() => route.name === 'batch-detail')
 const accountMenuOpen = ref(false)
 const canViewOps = ref(false)
 const canReviewOps = ref(false)
@@ -46,14 +52,23 @@ const canReconcileOps = ref(false)
 const menuRef = ref<HTMLElement | null>(null)
 
 const currentCrumb = computed(() => {
-  if (route.name === 'create' && typeof route.query.templateId === 'string') return '多风格工作台'
+  if (route.name === 'create' && typeof route.query.templateId === 'string') return '创作画布'
   return (route.meta?.title as string) || '发现广场'
 })
+
 const activeTaskCount = computed(() =>
   authStore.isLoggedIn
     ? creationStore.tasks.filter((task) => !isTerminalTaskStatus(task.status)).length
     : 0
 )
+
+const newCreationOpen = computed(() => uiStore.studioModal === 'new-creation')
+
+watch(newCreationOpen, (open) => {
+  if (open && !catalog.templates.length && !catalog.templatesLoading) {
+    void catalog.loadTemplates()
+  }
+})
 
 watch(
   [() => authStore.session, accountMenuOpen, simplified],
@@ -82,14 +97,31 @@ watch(
 )
 
 const navItems = [
-  { name: 'plaza', to: '/plaza', label: '发现广场', shortLabel: '发现', icon: PhSquaresFour },
-  { name: 'create', to: '/create', label: '创作画布', shortLabel: '创作', icon: PhPaintBrushBroad },
-  { name: 'templates', to: '/templates', label: '多风格模板', shortLabel: '模板', icon: PhStack },
-  { name: 'explore', to: '/explore', label: '灵感社区', shortLabel: '社区', icon: PhCompass },
-  { name: 'library', to: '/library', label: '任务中心', shortLabel: '任务', icon: PhKanban },
-  { name: 'credits', to: '/credits', label: '算力中心', shortLabel: '算力', icon: PhWallet },
-  { name: 'space', to: '/space', label: '个人空间', shortLabel: '空间', icon: PhUserCircle }
+  { name: 'plaza', to: '/plaza', label: '发现广场', railLabel: '发现广场', icon: PhSquaresFour },
+  { name: 'create', to: '/create', label: '创作画布', railLabel: '创作画布', icon: PhPaintBrushBroad },
+  { name: 'templates', to: '/templates', label: '多风格模板', railLabel: '风格模板', icon: PhStack },
+  { name: 'explore', to: '/explore', label: '灵感社区', railLabel: '灵感社区', icon: PhCompass },
+  { name: 'library', to: '/library', label: '任务中心', railLabel: '任务中心', icon: PhKanban },
+  { name: 'credits', to: '/credits', label: '算力中心', railLabel: '算力中心', icon: PhWallet },
+  { name: 'space', to: '/space', label: '个人空间', railLabel: '个人空间', icon: PhUserCircle }
 ]
+
+const fallbackThemes = [
+  { templateId: '1001', title: '商品场景', cover: '/samples/styles/daylight.webp' },
+  { templateId: '1002', title: '灵感插画', cover: '/samples/styles/collage.webp' },
+  { templateId: '1003', title: '人像写真', cover: '/samples/styles/breeze.webp' },
+  { templateId: '1004', title: '风景壁纸', cover: '/samples/styles/galaxy.webp' },
+  { templateId: '1005', title: '室内设计', cover: '/samples/styles/wabi.webp' },
+  { templateId: '1006', title: '萌宠创作', cover: '/samples/styles/clay.webp' },
+  { templateId: '1007', title: '国风艺术', cover: '/samples/styles/mineral.webp' },
+  { templateId: '1008', title: '创意海报', cover: '/samples/styles/gloss.webp' }
+]
+
+const themeChoices = computed(() =>
+  catalog.templates.length
+    ? catalog.templates.map((t) => ({ templateId: t.templateId, title: t.title, cover: t.cover }))
+    : fallbackThemes
+)
 
 const showBalanceSkeleton = computed(
   () => creditsStore.balanceLoading || creditsStore.balance === null
@@ -104,9 +136,22 @@ function isNavActive(name: string): boolean {
   if (name === 'explore' && route.name === 'explore-post') return true
   if (name === 'library' && ['work-detail', 'batch-detail'].includes(String(route.name))) return true
   if (name === 'credits' && ['purchase-history', 'purchase-progress'].includes(String(route.name))) return true
-  if (name === 'templates' && route.name === 'create' && typeof route.query.templateId === 'string') return true
-  if (name === 'create' && route.name === 'create' && typeof route.query.templateId === 'string') return false
+  if (name === 'create' && route.name === 'create') return true
   return route.name === name
+}
+
+function openNewCreation(): void {
+  uiStore.openStudioModal('new-creation')
+}
+
+function pickThemeForCreation(templateId: string): void {
+  uiStore.closeStudioModal()
+  void router.push({ path: '/create', query: { templateId } })
+}
+
+function openSingleCanvas(): void {
+  uiStore.closeStudioModal()
+  void router.push('/create')
 }
 
 function handleLoginClick(): void {
@@ -129,7 +174,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 </script>
 
 <template>
-  <!-- Desktop Browse Sidebar (216px Lovart-style light sidebar) -->
+  <!-- Desktop Browse Sidebar (216px V2 Calm Light Sidebar) -->
   <aside v-if="!simplified && !isStudioRail" class="light-sidebar" aria-label="主导航">
     <RouterLink to="/plaza" class="sidebar-brand" aria-label="灵绘发现广场">
       <span class="brand-badge" aria-hidden="true">
@@ -139,10 +184,10 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
       <span class="brand-en">LingCanvas</span>
     </RouterLink>
 
-    <RouterLink to="/create" class="sidebar-new-btn">
+    <button type="button" class="sidebar-new-btn" @click="openNewCreation">
       <PhPlus :size="15" weight="bold" aria-hidden="true" />
       <span>新建创作</span>
-    </RouterLink>
+    </button>
 
     <nav class="sidebar-nav">
       <RouterLink
@@ -188,14 +233,18 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
     </div>
   </aside>
 
-  <!-- Desktop Slim Studio Icon Rail (58px Recraft-style rail on canvas/proofing routes) -->
+  <!-- Desktop 78px V2 Labeled Slim Studio Rail (canvas & batch proofing routes) -->
   <nav v-else-if="!simplified && isStudioRail" class="slim-rail" aria-label="工作台快捷导航">
     <RouterLink to="/plaza" class="slim-brand" title="返回发现广场" aria-label="灵绘发现广场">
       <span class="brand-badge" aria-hidden="true">
         <img :src="'/mark.svg'" alt="" width="18" height="18" />
       </span>
-      <span class="slim-word">灵绘</span>
     </RouterLink>
+
+    <button type="button" class="slim-new-btn" title="新建创作" aria-label="新建创作" @click="openNewCreation">
+      <PhPlus :size="16" weight="bold" aria-hidden="true" />
+      <span>新建创作</span>
+    </button>
 
     <div class="slim-links">
       <RouterLink
@@ -208,16 +257,18 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
         :aria-label="item.label"
         :aria-current="isNavActive(item.name) ? 'page' : undefined"
       >
-        <component :is="item.icon" :size="19" :weight="isNavActive(item.name) ? 'fill' : 'regular'" />
+        <component :is="item.icon" :size="18" :weight="isNavActive(item.name) ? 'fill' : 'regular'" />
+        <span class="slim-label">{{ item.railLabel }}</span>
       </RouterLink>
     </div>
 
     <RouterLink to="/" class="slim-item slim-home" title="产品介绍" aria-label="产品介绍">
-      <PhHouseSimple :size="18" />
+      <PhHouseSimple :size="17" />
+      <span class="slim-label">产品介绍</span>
     </RouterLink>
   </nav>
 
-  <!-- Clean Minimal Top Utility Header -->
+  <!-- V2 Clean Context-Aware Top Utility Bar -->
   <header class="topbar" :class="{ simplified, 'studio-top': isStudioRail }">
     <div class="topbar-inner">
       <div class="topbar-left">
@@ -233,7 +284,43 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
           <span class="brand-name">灵绘</span>
           <span v-if="simplified" class="brand-sub">LingCanvas</span>
         </RouterLink>
-        <span v-if="!simplified && isStudioRail" class="topbar-crumb">{{ currentCrumb }}</span>
+
+        <template v-if="!simplified">
+          <RouterLink v-if="!isPlaza" to="/plaza" class="go-home-link">
+            <PhArrowLeft :size="15" aria-hidden="true" />
+            <span>回广场</span>
+          </RouterLink>
+
+          <strong class="topbar-crumb">{{ currentCrumb }}</strong>
+
+          <!-- Studio contextual quick tools (V2 continuity without losing drafts) -->
+          <template v-if="isCreateRoute">
+            <button type="button" class="top-act-btn" @click="uiStore.openStudioModal('ideas')">
+              <PhSparkle :size="15" aria-hidden="true" />
+              <span>找灵感</span>
+            </button>
+            <button type="button" class="top-act-btn" @click="uiStore.openStudioModal('recent')">
+              <PhClockCounterClockwise :size="15" aria-hidden="true" />
+              <span>最近创作</span>
+            </button>
+          </template>
+
+          <template v-else-if="isBatchRoute">
+            <RouterLink to="/create" class="top-act-btn">
+              <PhPaintBrushBroad :size="15" aria-hidden="true" />
+              <span>回画布</span>
+            </RouterLink>
+            <button type="button" class="top-act-btn" @click="uiStore.openStudioModal('batches')">
+              <PhClockCounterClockwise :size="15" aria-hidden="true" />
+              <span>切换作品</span>
+            </button>
+          </template>
+
+          <RouterLink v-else-if="!isPlaza" to="/create" class="top-act-btn desktop-only-act">
+            <PhPaintBrushBroad :size="15" aria-hidden="true" />
+            <span>回画布</span>
+          </RouterLink>
+        </template>
       </div>
 
       <div class="topbar-right">
@@ -417,31 +504,71 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
       </div>
     </div>
   </header>
+
+  <!-- V2 Global Theme Chooser Modal (+ 新建创作) -->
+  <Teleport to="body">
+    <div
+      v-if="newCreationOpen"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="选择创作主题"
+      @click.self="uiStore.closeStudioModal()"
+      @keydown.esc="uiStore.closeStudioModal()"
+    >
+      <div class="modal-card theme-picker-modal">
+        <div class="picker-head">
+          <h2>选择创作主题</h2>
+          <button type="button" class="picker-close" aria-label="关闭" @click="uiStore.closeStudioModal()">
+            <PhX :size="18" />
+          </button>
+        </div>
+        <p class="picker-sub">选择一个多风格主题进入画布，或直接进入单图自由创作。</p>
+        <div class="picker-grid">
+          <button
+            v-for="item in themeChoices"
+            :key="item.templateId"
+            type="button"
+            class="picker-tile"
+            @click="pickThemeForCreation(item.templateId)"
+          >
+            <img :src="item.cover" :alt="item.title" loading="lazy" />
+            <span>{{ item.title }}</span>
+          </button>
+        </div>
+        <div class="picker-foot">
+          <button type="button" class="btn btn-secondary btn-block" @click="openSingleCanvas">
+            进入自由单图画布
+          </button>
+        </div>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .brand-badge {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   background: #18181b;
   display: inline-grid;
   place-items: center;
-  padding: 3px;
+  padding: 4px;
   flex-shrink: 0;
 }
 
-/* 216px Lovart-style Light Sidebar */
+/* 216px V2 Calm Light Sidebar */
 .light-sidebar {
   position: fixed;
   inset: 0 auto 0 0;
   width: var(--sidebar-width);
   z-index: var(--z-rail);
   background: var(--bg-sidebar);
-  border-right: 1px solid var(--border-subtle);
+  border-right: 1px solid #eeeef0;
   display: flex;
   flex-direction: column;
-  padding: 16px 12px 14px;
+  padding: 16px 14px 14px;
   overflow-y: auto;
 }
 
@@ -449,12 +576,12 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 8px 16px;
+  padding: 2px 6px 18px;
   color: var(--text-primary);
 }
 
 .brand-title {
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
@@ -470,51 +597,50 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 38px;
+  height: 41px;
   margin-bottom: 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border-default);
-  background: #ffffff;
-  color: var(--text-primary);
+  border-radius: 11px;
+  border: 0;
+  background: #1a1a1e;
+  color: #ffffff;
   font-size: 13.5px;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
-  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+  transition: background-color var(--transition-fast), transform var(--transition-fast);
 }
 
 .sidebar-new-btn:hover {
-  background: var(--bg-subtle);
-  border-color: var(--border-strong);
+  background: #323236;
 }
 
 .sidebar-nav {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
 .sidebar-link {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 38px;
-  padding: 0 10px;
-  border-radius: 9px;
-  color: var(--text-secondary);
+  gap: 11px;
+  min-height: 40px;
+  padding: 0 12px;
+  border-radius: 11px;
+  color: #50515a;
   font-size: 13.5px;
   font-weight: 500;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+  transition: background-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
 }
 
 .sidebar-link:hover {
-  background: #eceef1;
+  background: #eeefef;
   color: var(--text-primary);
 }
 
 .sidebar-link.active {
-  background: #e6e8ec;
+  background: #ffffff;
   color: var(--text-primary);
   font-weight: 650;
+  box-shadow: 0 2px 9px rgba(32, 34, 42, 0.05), 0 0 0 1px rgba(23, 27, 36, 0.05);
 }
 
 .sidebar-link.subtle {
@@ -526,10 +652,10 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   margin-left: auto;
   min-width: 20px;
   padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: var(--brand-primary);
-  color: var(--brand-on-primary);
-  font-size: 11px;
+  border-radius: 7px;
+  background: #e4efe9;
+  color: var(--tone-good);
+  font-size: 11.5px;
   font-weight: 700;
   text-align: center;
 }
@@ -581,8 +707,8 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 }
 
 .user-avatar.small {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   font-size: 11px;
 }
 
@@ -607,74 +733,109 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   height: 12px;
 }
 
-/* 58px Recraft-style Slim Studio Icon Rail */
+/* 78px V2 Labeled Slim Studio Rail */
 .slim-rail {
   position: fixed;
   inset: 0 auto 0 0;
   width: var(--rail-width);
   z-index: var(--z-rail);
   background: var(--bg-rail);
-  border-right: 1px solid var(--border-default);
+  border-right: 1px solid #eeeef0;
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 12px 0;
-  gap: 6px;
+  padding: 14px 6px 12px;
+  gap: 4px;
   overflow-y: auto;
 }
 
 .slim-brand {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 4px;
-  margin-bottom: 10px;
+  justify-content: center;
+  padding: 2px 0 10px;
 }
 
-.slim-word {
-  font-size: 11px;
-  font-weight: 650;
-  color: var(--text-primary);
-}
-
-.slim-links {
+.slim-new-btn {
+  width: 100%;
+  padding: 8px 2px;
+  margin-bottom: 4px;
+  border: 0;
+  border-radius: 11px;
+  background: #1a1a1e;
+  color: #ffffff;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  transition: background-color var(--transition-fast);
+}
+
+.slim-new-btn:hover {
+  background: #323236;
+}
+
+.slim-links {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
 }
 
 .slim-item {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  display: grid;
-  place-items: center;
-  color: var(--text-secondary);
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+  width: 100%;
+  padding: 8px 2px;
+  border-radius: 11px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: #50515a;
+  transition: background-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.slim-label {
+  font-size: 10.5px;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .slim-item:hover {
-  background: var(--bg-subtle);
+  background: #eeefef;
   color: var(--text-primary);
 }
 
 .slim-item.active {
-  background: #eceef1;
+  background: #ffffff;
   color: var(--text-primary);
+  font-weight: 650;
+  box-shadow: 0 1px 6px rgba(37, 39, 41, 0.08);
 }
 
 .slim-home {
   margin-top: auto;
 }
 
-/* Minimal Clean Top Bar */
+@media (max-height: 700px) and (min-width: 961px) {
+  .slim-item,
+  .slim-new-btn {
+    padding: 5px 2px;
+    gap: 2px;
+  }
+}
+
+/* Clean Top Utility Bar */
 .topbar {
   position: sticky;
   top: 0;
   z-index: var(--z-header);
   height: var(--nav-height);
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.95);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--border-subtle);
@@ -694,13 +855,13 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 12px;
 }
 
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -724,11 +885,48 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   color: var(--text-muted);
 }
 
-.topbar-crumb {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
+.go-home-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px 6px 0;
+  border-right: 1px solid var(--border-default);
+  color: #3b4046;
+  font-size: 13px;
+  font-weight: 550;
   white-space: nowrap;
+  transition: color var(--transition-fast);
+}
+
+.go-home-link:hover {
+  color: var(--tone-good);
+}
+
+.topbar-crumb {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.top-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border-radius: 10px;
+  border: 0;
+  background: #f4f5f4;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.top-act-btn:hover {
+  background: #e9f0ee;
+  color: #146450;
 }
 
 .topbar-right {
@@ -742,9 +940,9 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 34px;
+  min-height: 36px;
   padding: 0 10px;
-  border-radius: var(--radius-sm);
+  border-radius: 10px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
@@ -761,10 +959,10 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 .activity-badge {
   min-width: 19px;
   padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: var(--brand-primary);
-  color: var(--brand-on-primary);
-  font-size: 11px;
+  border-radius: 7px;
+  background: #e4efe9;
+  color: var(--tone-good);
+  font-size: 11.5px;
   font-weight: 700;
   text-align: center;
 }
@@ -773,11 +971,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 34px;
-  padding: 0 11px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
+  min-height: 35px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  background: #f3f4f4;
+  border: 1px solid transparent;
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 600;
@@ -786,52 +984,49 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 }
 
 .wallet-link:hover {
-  background: var(--bg-subtle);
-  border-color: var(--border-strong);
+  background: #e9ebeb;
 }
 
 .deal-tag {
   padding: 1px 6px;
   border-radius: 5px;
   background: var(--tone-success-bg);
-  border: 1px solid var(--tone-success-border);
   color: var(--tone-success-text);
   font-size: 11px;
   font-weight: 700;
 }
 
 .frozen-chip {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--tone-warning-bg);
-  color: var(--tone-warning-text);
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-muted);
 }
 
 .balance-skeleton {
   width: 44px;
-  height: 13px;
+  height: 14px;
 }
 
 .inbox-link {
   position: relative;
-  min-width: 34px;
-  padding: 0 8px;
+  width: 36px;
+  padding: 0;
 }
 
 .inbox-count {
   position: absolute;
   top: 2px;
-  right: 1px;
+  right: 2px;
   min-width: 16px;
+  height: 16px;
   padding: 0 4px;
-  border-radius: 99px;
-  background: var(--brand-primary);
-  color: var(--brand-on-primary);
+  border-radius: var(--radius-pill);
+  background: #dc2626;
+  color: #ffffff;
   font-size: 10px;
   font-weight: 700;
-  line-height: 16px;
-  text-align: center;
+  display: grid;
+  place-items: center;
 }
 
 .account-wrap {
@@ -842,30 +1037,28 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-height: 34px;
-  padding: 0 9px 0 6px;
+  min-height: 35px;
+  padding: 0 10px 0 6px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 550;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 .account-trigger:hover {
   background: var(--bg-subtle);
-  border-color: var(--border-strong);
 }
 
 .account-dropdown {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  min-width: 192px;
+  width: 212px;
   padding: 6px;
-  border-radius: var(--radius-md);
+  border-radius: 14px;
   background: var(--bg-surface);
-  color: var(--text-primary);
   border: 1px solid var(--border-default);
   box-shadow: var(--shadow-modal);
   z-index: var(--z-modal);
@@ -876,14 +1069,14 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 }
 
 .dropdown-phone {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text-secondary);
 }
 
 .dropdown-divider {
   height: 1px;
-  margin: 5px 0;
+  margin: 4px 0;
   background: var(--border-subtle);
 }
 
@@ -894,12 +1087,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   gap: 8px;
   padding: 8px 10px;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 9px;
   background: transparent;
   color: var(--text-primary);
   font-size: 13px;
   text-align: left;
-  transition: background-color var(--transition-fast);
 }
 
 .dropdown-item:hover {
@@ -908,6 +1100,82 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 
 .dropdown-item.danger {
   color: var(--tone-danger-text);
+}
+
+/* Global Theme Picker Modal */
+.theme-picker-modal {
+  max-width: 520px;
+  padding: 22px;
+}
+
+.picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.picker-head h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.picker-close {
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
+}
+
+.picker-close:hover {
+  background: var(--bg-muted);
+  color: var(--text-primary);
+}
+
+.picker-sub {
+  margin: 8px 0 16px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.picker-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 10px;
+}
+
+.picker-tile {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-primary);
+  transition: transform var(--transition-fast);
+}
+
+.picker-tile:hover {
+  transform: translateY(-2px);
+}
+
+.picker-tile img {
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 11px;
+  object-fit: cover;
+  background: var(--bg-subtle);
+}
+
+.picker-foot {
+  margin-top: 16px;
 }
 
 @media (max-width: 960px) {
@@ -920,26 +1188,30 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
     display: inline-flex;
   }
 
-  .topbar-crumb {
+  .desktop-only-act,
+  .go-home-link {
     display: none;
   }
 }
 
-@media (max-width: 768px) {
-  .action-label,
+@media (max-width: 720px) {
   .desktop-only,
+  .action-label,
   .frozen-chip {
     display: none;
   }
 
-  .topbar-right {
-    gap: 6px;
+  .topbar-crumb {
+    display: none;
   }
 
-  .header-action,
-  .wallet-link,
-  .account-trigger {
-    min-height: 38px;
+  .top-act-btn {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+
+  .picker-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

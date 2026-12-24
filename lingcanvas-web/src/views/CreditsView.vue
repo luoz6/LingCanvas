@@ -88,11 +88,13 @@ const samplePackages = [
 
 const displayPackages = computed(() => (offline.value ? samplePackages : catalogStore.packages))
 
-// V2 Live Receipt Selection State
+// V2 Live Receipt Selection State (with expired-offer lock: never silently fall back to regular price)
 const selectedPackageId = ref<string>('')
 const chosenPriceMode = ref<'sale' | 'normal'>('sale')
 const userTouchedPriceMode = ref(false)
 const chosenCampaignId = ref<string>('')
+const hadActiveCampaignSelection = ref(false)
+const offerInvalidReason = ref('')
 
 watch(
   displayPackages,
@@ -123,28 +125,92 @@ const activeSelectedCampaign = computed<CampaignViewModel | null>(() => {
   return list.find((c) => c.campaignId === chosenCampaignId.value) ?? null
 })
 
-watch([selectedPackageId, selectedPkgCampaigns], () => {
-  const list = selectedPkgCampaigns.value
+watch(
+  selectedPackageId,
+  () => {
+    hadActiveCampaignSelection.value = false
+    offerInvalidReason.value = ''
+    userTouchedPriceMode.value = false
+    const list = selectedPkgCampaigns.value
+    chosenPriceMode.value = list.length > 0 ? 'sale' : 'normal'
+    chosenCampaignId.value = list.length === 1 ? list[0].campaignId : ''
+    if (list.length === 1) hadActiveCampaignSelection.value = true
+  },
+  { immediate: true }
+)
+
+watch(selectedPkgCampaigns, (list) => {
+  const hadPrevious = hadActiveCampaignSelection.value && chosenPriceMode.value === 'sale'
+  const prevId = chosenCampaignId.value
   if (!list.length) {
+    if (hadPrevious) {
+      chosenCampaignId.value = ''
+      offerInvalidReason.value =
+        '当前所选限时活动已结束、售罄或状态变更，系统不会自动按原价扣款。如需继续，请手动切换为原价购买。'
+      return
+    }
     chosenPriceMode.value = 'normal'
     chosenCampaignId.value = ''
-  } else if (list.length === 1) {
+    offerInvalidReason.value = ''
+    return
+  }
+
+  if (list.length === 1) {
+    if (hadPrevious && prevId && prevId !== list[0].campaignId) {
+      chosenCampaignId.value = ''
+      offerInvalidReason.value = '原活动场次已失效，请确认新场次或改用原价购买。'
+      return
+    }
     chosenCampaignId.value = list[0].campaignId
     if (!userTouchedPriceMode.value || chosenPriceMode.value !== 'normal') {
       chosenPriceMode.value = 'sale'
+      hadActiveCampaignSelection.value = true
     }
-  } else {
-    if (!userTouchedPriceMode.value) chosenPriceMode.value = 'sale'
-    if (!list.some((c) => c.campaignId === chosenCampaignId.value)) {
-      chosenCampaignId.value = ''
+    offerInvalidReason.value = ''
+    return
+  }
+
+  // >1 eligible campaigns
+  if (!userTouchedPriceMode.value) chosenPriceMode.value = 'sale'
+  if (prevId && !list.some((c) => c.campaignId === prevId)) {
+    chosenCampaignId.value = ''
+    if (hadPrevious) {
+      offerInvalidReason.value = '原活动场次已失效，请重新选择一个进行中的活动场次或改用原价购买。'
     }
   }
 })
 
-const receiptUsesCampaign = computed(() => chosenPriceMode.value === 'sale' && activeSelectedCampaign.value !== null)
-const receiptNeedsCampaignChoice = computed(
-  () => chosenPriceMode.value === 'sale' && selectedPkgCampaigns.value.length > 1 && !activeSelectedCampaign.value
+function switchToNormalMode(): void {
+  userTouchedPriceMode.value = true
+  chosenPriceMode.value = 'normal'
+  hadActiveCampaignSelection.value = false
+  offerInvalidReason.value = ''
+}
+
+function switchToSaleMode(): void {
+  userTouchedPriceMode.value = true
+  chosenPriceMode.value = 'sale'
+  offerInvalidReason.value = ''
+  if (selectedPkgCampaigns.value.length === 1) {
+    chosenCampaignId.value = selectedPkgCampaigns.value[0].campaignId
+    hadActiveCampaignSelection.value = true
+  }
+}
+
+function chooseCampaignSession(campaignId: string): void {
+  chosenCampaignId.value = campaignId
+  chosenPriceMode.value = 'sale'
+  hadActiveCampaignSelection.value = true
+  offerInvalidReason.value = ''
+}
+
+const receiptUsesCampaign = computed(
+  () => chosenPriceMode.value === 'sale' && !offerInvalidReason.value && activeSelectedCampaign.value !== null
 )
+const receiptNeedsCampaignChoice = computed(
+  () => chosenPriceMode.value === 'sale' && !offerInvalidReason.value && selectedPkgCampaigns.value.length > 1 && !activeSelectedCampaign.value
+)
+const receiptBlocked = computed(() => Boolean(offerInvalidReason.value) || receiptNeedsCampaignChoice.value)
 const receiptPayableFen = computed(() => {
   if (!selectedPackage.value) return 0
   return receiptUsesCampaign.value && activeSelectedCampaign.value
@@ -156,19 +222,104 @@ const receiptDiscountFen = computed(() => {
   return Math.max(0, selectedPackage.value.priceFen - activeSelectedCampaign.value.priceFen)
 })
 
+interface PackagePricePresentation {
+  eligible: CampaignViewModel[]
+  displayPriceFen: number
+  crossedPriceFen: number | null
+  multiSessionUnpicked: boolean
+  badgeText: string | null
+  badgeTone: 'success' | 'info' | null
+  unitText: string
+}
+
+function getPackagePresentation(pkg: CreditPackageViewModel): PackagePricePresentation {
+  const eligible = offline.value ? [] : catalogStore.eligibleCampaignsFor(pkg.packageId)
+  const isSelected = selectedPackage.value?.packageId === pkg.packageId
+  const forcedNormal = isSelected && chosenPriceMode.value === 'normal'
+
+  if (!forcedNormal && eligible.length === 1) {
+    const camp = eligible[0]
+    return {
+      eligible,
+      displayPriceFen: camp.priceFen,
+      crossedPriceFen: pkg.priceFen,
+      multiSessionUnpicked: false,
+      badgeText: '限时优惠',
+      badgeTone: 'success',
+      unitText: `约 ¥${(camp.priceFen / pkg.credits / 10).toFixed(2)}/张`
+    }
+  }
+
+  if (!forcedNormal && eligible.length > 1) {
+    const picked = isSelected ? activeSelectedCampaign.value : null
+    if (picked) {
+      return {
+        eligible,
+        displayPriceFen: picked.priceFen,
+        crossedPriceFen: pkg.priceFen,
+        multiSessionUnpicked: false,
+        badgeText: '限时优惠',
+        badgeTone: 'success',
+        unitText: `约 ¥${(picked.priceFen / pkg.credits / 10).toFixed(2)}/张`
+      }
+    }
+    return {
+      eligible,
+      displayPriceFen: eligible[0].priceFen,
+      crossedPriceFen: pkg.priceFen,
+      multiSessionUnpicked: true,
+      badgeText: `${eligible.length} 场限时活动`,
+      badgeTone: 'success',
+      unitText: '请在右侧选场次'
+    }
+  }
+
+  return {
+    eligible,
+    displayPriceFen: pkg.priceFen,
+    crossedPriceFen: null,
+    multiSessionUnpicked: false,
+    badgeText: pkg.recommended ? '最受欢迎' : null,
+    badgeTone: pkg.recommended ? 'info' : null,
+    unitText: `约 ¥${(pkg.priceFen / pkg.credits / 10).toFixed(2)}/张`
+  }
+}
+
 function selectPackageRow(pkg: CreditPackageViewModel): void {
   selectedPackageId.value = pkg.packageId
   userTouchedPriceMode.value = false
-  const eligible = catalogStore.eligibleCampaignsFor(pkg.packageId)
+  offerInvalidReason.value = ''
+  const eligible = offline.value ? [] : catalogStore.eligibleCampaignsFor(pkg.packageId)
   chosenPriceMode.value = eligible.length > 0 ? 'sale' : 'normal'
   chosenCampaignId.value = eligible.length === 1 ? eligible[0].campaignId : ''
+  hadActiveCampaignSelection.value = eligible.length === 1
+}
+
+function openPackageQuickBuy(pkg: CreditPackageViewModel): void {
+  if (offline.value || catalogStore.packagesError || catalogStore.packagesLoading) return
+  const wasSelected = selectedPackageId.value === pkg.packageId
+  if (!wasSelected) selectPackageRow(pkg)
+  const eligible = catalogStore.eligibleCampaignsFor(pkg.packageId)
+  if (chosenPriceMode.value === 'sale' && eligible.length === 1) {
+    openCampaignConfirm(eligible[0])
+    return
+  }
+  if (chosenPriceMode.value === 'sale' && eligible.length > 1) {
+    if (activeSelectedCampaign.value) {
+      openCampaignConfirm(activeSelectedCampaign.value)
+    } else {
+      uiStore.pushToast('当前套餐有多场限时活动，请在右侧订单卡片明确选择场次。', 'neutral')
+    }
+    return
+  }
+  openNormalConfirm(pkg)
 }
 
 function submitFromReceipt(): void {
-  if (!selectedPackage.value || offline.value) return
+  if (!selectedPackage.value || offline.value || receiptBlocked.value) return
   if (receiptUsesCampaign.value && activeSelectedCampaign.value) {
     openCampaignConfirm(activeSelectedCampaign.value)
-  } else if (!receiptNeedsCampaignChoice.value) {
+  } else {
     openNormalConfirm(selectedPackage.value)
   }
 }
@@ -723,11 +874,14 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
     <!-- Proposal 1 Screen 09: Clean Mercury / Tremor Light Fintech Split -->
     <div class="finance-grid">
       <div class="finance-main">
-        <!-- Always-mounted White Balance & Tremor Segmented Meter Card (.balance-panel kept for test contract) -->
-        <section class="balance-panel panel" aria-label="算力余额概览">
+        <!-- V2 Warm Prism Balance Card (.balance-panel kept mounted for test contract) -->
+        <section class="balance-panel" aria-label="算力余额概览">
+          <img :src="'/welcome/hero-prism.jpg'" alt="" class="wallet-prism" aria-hidden="true" />
           <div class="account-top">
             <span class="account-label">当前可用算力</span>
-            <button type="button" class="ledger-jump" @click="chooseTab('ledger')">查看流水 ↗</button>
+            <button type="button" class="btn btn-secondary btn-sm ledger-jump" @click="chooseTab('ledger')">
+              查看流水 ↗
+            </button>
           </div>
 
           <div v-if="!authStore.isLoggedIn" class="account-guest">
@@ -748,31 +902,13 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
                   <b class="avail-num">{{ creditsStore.balance!.available }}</b>
                   <span class="avail-unit">点</span>
                 </div>
-                <span class="frozen-pill">{{ creditsStore.balance!.frozen }} 点冻结中（进行中任务）</span>
+                <span class="frozen-pill">
+                  {{ creditsStore.balance!.frozen > 0 ? `另有 ${creditsStore.balance!.frozen} 点冻结中` : '当前无冻结算力' }}
+                </span>
               </template>
             </div>
-            <div v-if="!showBalanceSkeleton" class="balance-meter" aria-hidden="true">
-              <span
-                class="meter-avail"
-                :style="{
-                  flex: Math.max(1, creditsStore.balance!.available)
-                }"
-              />
-              <span
-                v-if="creditsStore.balance!.frozen > 0"
-                class="meter-frozen"
-                :style="{ flex: creditsStore.balance!.frozen }"
-              />
-              <span
-                v-if="creditsStore.balance!.consumed > 0"
-                class="meter-consumed"
-                :style="{ flex: Math.min(creditsStore.balance!.consumed, Math.max(10, creditsStore.balance!.available * 0.4)) }"
-              />
-            </div>
             <div v-if="!showBalanceSkeleton" class="account-sub tabular-nums">
-              <span><i class="dot dot-dark" aria-hidden="true" />当前可用 {{ creditsStore.balance!.available }} 点</span>
-              <span><i class="dot dot-slate" aria-hidden="true" />当前冻结 {{ creditsStore.balance!.frozen }} 点</span>
-              <span><i class="dot dot-emerald" aria-hidden="true" />累计到账 {{ creditsStore.balance!.granted }} 点 · 消费 {{ creditsStore.balance!.consumed }} 点</span>
+              <span>累计到账 {{ creditsStore.balance!.granted }} 点 · 累计消费 {{ creditsStore.balance!.consumed }} 点</span>
             </div>
           </template>
         </section>
@@ -875,12 +1011,12 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
                     <strong class="pkg-credits tabular-nums">{{ pkg.credits }} 点</strong>
                     <h2 class="pkg-title">{{ pkg.title }}</h2>
                     <span
-                      v-if="!offline && catalogStore.eligibleCampaignsFor(pkg.packageId).length > 0"
-                      class="status-badge success"
+                      v-if="getPackagePresentation(pkg).badgeText"
+                      class="status-badge"
+                      :class="getPackagePresentation(pkg).badgeTone === 'success' ? 'success' : 'info'"
                     >
-                      限时特惠 {{ formatFenToYuan(catalogStore.eligibleCampaignsFor(pkg.packageId)[0].priceFen) }}
+                      {{ getPackagePresentation(pkg).badgeText }}
                     </span>
-                    <span v-else-if="pkg.recommended" class="status-badge info">最受欢迎</span>
                   </div>
                   <p class="pkg-sub">{{ pkg.subtitle }}</p>
                 </div>
@@ -888,16 +1024,29 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
 
               <div class="pkg-right">
                 <div class="pkg-price tabular-nums">
-                  <b>{{ formatFenToYuan(pkg.priceFen) }}</b>
-                  <small>约 ¥{{ (pkg.priceFen / pkg.credits / 10).toFixed(2) }}/张</small>
+                  <div class="pkg-price-main">
+                    <del v-if="getPackagePresentation(pkg).crossedPriceFen !== null" class="pkg-crossed">
+                      {{ formatFenToYuan(getPackagePresentation(pkg).crossedPriceFen!) }}
+                    </del>
+                    <b>
+                      {{
+                        getPackagePresentation(pkg).multiSessionUnpicked
+                          ? '选场次'
+                          : formatFenToYuan(getPackagePresentation(pkg).displayPriceFen)
+                      }}
+                    </b>
+                  </div>
+                  <small>{{ getPackagePresentation(pkg).unitText }}</small>
                 </div>
                 <button
                   type="button"
-                  class="btn btn-secondary btn-sm pkg-buy-btn"
+                  class="pkg-quick-btn"
                   :disabled="!!catalogStore.packagesError || catalogStore.packagesLoading"
-                  @click.stop="selectPackageRow(pkg); openNormalConfirm(pkg)"
+                  :aria-label="offline ? '离线预览' : `下单 ${pkg.title}`"
+                  :title="offline ? '离线预览不可下单' : `确认下单 ${pkg.title}`"
+                  @click.stop="openPackageQuickBuy(pkg)"
                 >
-                  {{ offline ? '预览' : '原价买' }}
+                  <PhArrowRight :size="15" weight="bold" aria-hidden="true" />
                 </button>
               </div>
             </article>
@@ -1072,17 +1221,22 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
                 <button
                   type="button"
                   :aria-pressed="chosenPriceMode === 'sale'"
-                  @click="userTouchedPriceMode = true; chosenPriceMode = 'sale'"
+                  @click="switchToSaleMode"
                 >
-                  活动价 {{ formatFenToYuan(activeSelectedCampaign?.priceFen ?? selectedPkgCampaigns[0].priceFen) }}
+                  活动 {{ formatFenToYuan(activeSelectedCampaign?.priceFen ?? selectedPkgCampaigns[0].priceFen) }}
                 </button>
                 <button
                   type="button"
                   :aria-pressed="chosenPriceMode === 'normal'"
-                  @click="userTouchedPriceMode = true; chosenPriceMode = 'normal'"
+                  @click="switchToNormalMode"
                 >
                   原价 {{ formatFenToYuan(selectedPackage.priceFen) }}
                 </button>
+              </div>
+
+              <!-- Single active campaign live availability line (V2 .ticketline) -->
+              <div v-if="receiptUsesCampaign && activeSelectedCampaign" class="ticketline tabular-nums">
+                进行中 · 剩余 {{ activeSelectedCampaign.available }} 份 · 每人限 1 份
               </div>
 
               <!-- Multiple eligible campaigns for the same package: require explicit user choice -->
@@ -1094,14 +1248,24 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
                   type="button"
                   class="campaign-choice-btn"
                   :aria-pressed="chosenCampaignId === camp.campaignId"
-                  @click="chosenCampaignId = camp.campaignId"
+                  @click="chooseCampaignSession(camp.campaignId)"
                 >
                   <span>场次 #{{ camp.campaignId }} · 剩 {{ camp.available }} 份</span>
                   <strong class="tabular-nums">{{ formatFenToYuan(camp.priceFen) }}</strong>
                 </button>
               </div>
             </div>
-            <span v-else class="status-badge neutral">常规购买</span>
+            <span v-else-if="!offerInvalidReason" class="status-badge neutral">常规购买</span>
+
+            <!-- Expired / unavailable campaign lock notice (never silently fall back to regular price) -->
+            <div v-if="offerInvalidReason" class="notice-banner warning offer-lock-notice" role="alert">
+              <div class="offer-lock-stack">
+                <span>{{ offerInvalidReason }}</span>
+                <button type="button" class="btn btn-secondary btn-sm" @click="switchToNormalMode">
+                  改用原价 {{ formatFenToYuan(selectedPackage.priceFen) }} 购买
+                </button>
+              </div>
+            </div>
 
             <dl class="receipt-lines tabular-nums">
               <div class="r-line">
@@ -1124,24 +1288,26 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
 
             <div class="receipt-total tabular-nums">
               <span>应付</span>
-              <b>{{ formatFenToYuan(receiptPayableFen) }}</b>
+              <b>{{ receiptBlocked ? '待确认' : formatFenToYuan(receiptPayableFen) }}</b>
             </div>
 
             <button
               type="button"
               class="btn btn-primary btn-lg btn-block"
-              :disabled="offline || !!catalogStore.packagesError || catalogStore.packagesLoading || receiptNeedsCampaignChoice"
+              :disabled="offline || !!catalogStore.packagesError || catalogStore.packagesLoading || receiptBlocked"
               @click="submitFromReceipt"
             >
               <span>
                 {{
                   offline
                     ? '离线预览'
-                    : receiptNeedsCampaignChoice
-                      ? '请先选择活动场次'
-                      : receiptUsesCampaign
-                        ? '确认抢购'
-                        : '确认购买'
+                    : offerInvalidReason
+                      ? '请先确认价格方式'
+                      : receiptNeedsCampaignChoice
+                        ? '请先选择活动场次'
+                        : receiptUsesCampaign
+                          ? '确认抢购'
+                          : '确认购买'
                 }}
               </span>
               <PhArrowRight :size="16" weight="bold" />
@@ -1447,17 +1613,11 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
 }
 
 .pkg-right {
-  display: grid;
-  grid-template-columns: 92px 74px;
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 12px;
   flex-shrink: 0;
-}
-
-.pkg-buy-btn {
-  width: 74px;
-  padding: 0;
-  font-size: 12px;
 }
 
 .pkg-price {
@@ -1466,14 +1626,51 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
   gap: 2px;
 }
 
+.pkg-price-main {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.pkg-crossed {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
 .pkg-price b {
-  font-size: 19px;
+  font-size: 21px;
   font-weight: 700;
+  letter-spacing: -0.02em;
 }
 
 .pkg-price small {
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.pkg-quick-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.pkg-quick-btn:hover:not(:disabled) {
+  background: var(--brand-primary);
+  border-color: var(--brand-primary);
+  color: #ffffff;
+}
+
+.pkg-quick-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* Campaigns Rows (matches Package Rows rhythm with zero orphan gap) */
@@ -1680,48 +1877,61 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
   color: var(--text-muted);
 }
 
-/* Pure-White Balance Card with Tremor Segmented Meter (Proposal 1 Screen 09) */
+/* V2 Warm Prism Wallet Card */
 .balance-panel {
-  padding: 18px 22px;
-  margin-bottom: 16px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 16px;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: 22px 24px;
+  margin-bottom: 18px;
+  background: #f4f3ef;
+  border: 1px solid #e7e5df;
+  border-radius: 18px;
   display: grid;
-  gap: 10px;
+  gap: 8px;
+}
+
+.balance-panel::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: linear-gradient(96deg, #f4f3ef 24%, rgba(244, 243, 239, 0.88) 54%, rgba(255, 255, 255, 0.14));
+  pointer-events: none;
+}
+
+.wallet-prism {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 72%;
+  height: 100%;
+  object-fit: cover;
+  object-position: right 55%;
+  z-index: -2;
+  pointer-events: none;
 }
 
 .account-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12.5px;
-  color: var(--text-muted);
+  font-size: 13px;
+  color: #5b5953;
 }
 
 .account-label {
-  font-weight: 550;
-}
-
-.ledger-jump {
-  border: 0;
-  background: transparent;
-  padding: 0;
-  color: var(--text-secondary);
-  font-size: 12.5px;
   font-weight: 600;
 }
 
-.ledger-jump:hover {
-  color: var(--text-primary);
-  text-decoration: underline;
+.ledger-jump {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(24, 24, 27, 0.1);
 }
 
 .account-main {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 14px;
   flex-wrap: wrap;
 }
 
@@ -1732,73 +1942,50 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
 }
 
 .avail-num {
-  font-size: 34px;
+  font-size: 40px;
   line-height: 1.05;
-  font-weight: 800;
-  letter-spacing: -0.03em;
+  font-weight: 750;
+  letter-spacing: -0.035em;
   color: var(--text-primary);
 }
 
 .avail-unit {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--text-secondary);
 }
 
 .frozen-pill {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 550;
-  color: var(--text-secondary);
-}
-
-.balance-meter {
-  display: flex;
-  gap: 3px;
-  height: 6px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--bg-subtle);
-}
-
-.meter-avail {
-  background: #18181b;
-  border-radius: 999px;
-}
-
-.meter-frozen {
-  background: #a1a1aa;
-  border-radius: 999px;
-}
-
-.meter-consumed {
-  background: #10b981;
-  border-radius: 999px;
+  color: #5b5953;
 }
 
 .account-sub {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  font-size: 12px;
-  color: var(--text-muted);
+  font-size: 12.5px;
+  color: #6b6861;
 }
 
-.account-sub span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.ticketline {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: #315a4a;
+  background: #edf5f0;
+  border: 1px solid #d5e8dd;
+  padding: 10px 13px;
+  border-radius: 11px;
 }
 
-.dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  display: inline-block;
+.offer-lock-notice {
+  padding: 10px 12px;
 }
 
-.dot-dark { background: #18181b; }
-.dot-slate { background: #a1a1aa; }
-.dot-emerald { background: #10b981; }
+.offer-lock-stack {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  font-size: 12.5px;
+}
 
 .account-guest,
 .account-error {
@@ -1837,6 +2024,10 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
   padding: 20px 22px 22px;
   display: grid;
   gap: 12px;
+}
+
+.receipt-body > .status-badge {
+  justify-self: start;
 }
 
 .receipt-head {

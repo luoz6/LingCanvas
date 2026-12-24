@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { fetchApplications, fetchCampaignsPage, fetchPackages } from '@/api/catalog'
+import { listTemplates } from '@/api/templates'
+import type { CreationTemplate } from '@/types/templates'
 import type {
   ApiCampaign,
   ApplicationViewModel,
@@ -19,6 +21,9 @@ import { formatApiErrorMessage } from '@/utils/errorMap'
 
 export const useCatalogStore = defineStore('catalog', () => {
   const applications = ref<ApplicationViewModel[]>([])
+  const templates = ref<CreationTemplate[]>([])
+  const templatesLoading = ref(false)
+  const templatesError = ref('')
   const packages = ref<CreditPackageViewModel[]>([])
   const rawCampaigns = ref<ApiCampaign[]>([])
   const nextCampaignCursor = ref<CampaignCursor | null>(null)
@@ -153,12 +158,29 @@ export const useCatalogStore = defineStore('catalog', () => {
     }
   }
 
+  const loadTemplates = shared(async function loadTemplateCatalog(): Promise<void> {
+    templatesLoading.value = true
+    templatesError.value = ''
+    const controller = new AbortController()
+    try {
+      const data = await listTemplates(controller.signal)
+      templates.value = data.items
+    } catch (err) {
+      templatesError.value = formatApiErrorMessage(err, '模板目录加载失败，请稍后重试。')
+    } finally {
+      templatesLoading.value = false
+    }
+  })
+
   async function loadAllPublicCatalog(): Promise<void> {
     await Promise.all([loadApplications(), loadPackages(), loadCampaigns()])
   }
 
   return {
     applications,
+    templates,
+    templatesLoading,
+    templatesError,
     tools,
     clockMs,
     packages,
@@ -179,6 +201,7 @@ export const useCatalogStore = defineStore('catalog', () => {
     pauseCampaign,
     refreshClock,
     loadApplications,
+    loadTemplates,
     loadPackages,
     loadCampaigns,
     loadMoreCampaigns,
