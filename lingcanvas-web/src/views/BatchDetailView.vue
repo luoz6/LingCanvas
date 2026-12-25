@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   PhArrowRight,
@@ -374,10 +374,23 @@ watch(
   { flush: 'sync' }
 )
 
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  if (lightboxAsset.value) lightboxAsset.value = null
+  else if (failureDetailItem.value) failureDetailItem.value = null
+  else if (storyDrawerOpen.value) storyDrawerOpen.value = false
+  else if (ui.studioModal === 'batches') ui.closeStudioModal()
+}
+
 onMounted(() => {
   auth.init()
   document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('keydown', onWindowKeydown)
   void load()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWindowKeydown)
 })
 
 onScopeDispose(() => {
@@ -516,12 +529,17 @@ onScopeDispose(() => {
           </div>
 
           <!-- Generating with 0 delivered -->
-          <div v-else-if="batch.succeeded === 0" class="stage-empty-state">
-            <PhSparkle :size="36" weight="duotone" class="empty-tone info" />
+          <div v-else-if="batch.succeeded === 0" class="stage-empty-state generating-aura">
+            <div class="batch-aura-ring" aria-hidden="true">
+              <PhSparkle :size="26" weight="duotone" class="empty-tone info" />
+            </div>
             <h2>作品正在排队与绘制中</h2>
             <p class="empty-desc">
               当前 {{ batch.pending }} 张处理中（仍冻结 {{ batch.frozenCredits }} 点）。首张交付后将自动呈现在此画布上。
             </p>
+            <div class="batch-shimmer-track" aria-hidden="true">
+              <span class="batch-shimmer-bar" />
+            </div>
           </div>
 
           <!-- 1 delivered -->
@@ -1233,6 +1251,60 @@ onScopeDispose(() => {
 
 .empty-tone.danger { color: var(--tone-warn); }
 .empty-tone.info { color: var(--tone-blue); }
+
+.generating-aura {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(155deg, #ffffff 0%, #f8faf9 58%, #f6f4ef 100%);
+  box-shadow: 0 12px 32px -10px rgba(15, 23, 42, 0.1);
+}
+
+.batch-aura-ring {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle, rgba(22, 115, 93, 0.12) 0%, rgba(52, 88, 140, 0.06) 65%, transparent 100%);
+  border: 1px solid rgba(22, 115, 93, 0.16);
+  animation: batch-ring-breathe 2.4s ease-in-out infinite;
+}
+
+.batch-shimmer-track {
+  width: 220px;
+  height: 5px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.08);
+  overflow: hidden;
+}
+
+.batch-shimmer-bar {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(24, 24, 27, 0.14) 0%, #18181b 45%, #16735d 60%, rgba(24, 24, 27, 0.14) 100%);
+  background-size: 220% 100%;
+  animation: batch-bar-flow 1.6s linear infinite;
+}
+
+@keyframes batch-ring-breathe {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(22, 115, 93, 0.14); }
+  50% { transform: scale(1.06); box-shadow: 0 0 0 10px rgba(22, 115, 93, 0); }
+}
+
+@keyframes batch-bar-flow {
+  0% { background-position: 200% 0; }
+  100% { background-position: -20% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .batch-aura-ring,
+  .batch-shimmer-bar {
+    animation: none !important;
+  }
+}
 
 .failed-shortcuts {
   display: flex;
