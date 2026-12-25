@@ -61,13 +61,22 @@ function setMode(register: boolean) {
   })
 }
 
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (!uiStore.loginModal.open || captchaOpen.value) return
+  event.preventDefault()
+  close()
+}
+
 watch(
   () => uiStore.loginModal.open,
   (open) => {
     if (open) {
       lastActiveElement = document.activeElement as HTMLElement | null
+      window.addEventListener('keydown', onWindowKeydown)
       setMode(false)
     } else {
+      window.removeEventListener('keydown', onWindowKeydown)
       captchaOpen.value = false
       pendingCaptchaEmail.value = ''
       password.value = ''
@@ -82,7 +91,10 @@ watch(
   { immediate: true }
 )
 
-onBeforeUnmount(stopCooldown)
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWindowKeydown)
+  stopCooldown()
+})
 
 function close() {
   if (!submitting.value && !sendingCode.value && !captchaOpen.value) uiStore.closeLoginModal()
@@ -283,6 +295,18 @@ async function submit() {
           <button type="submit" class="btn btn-primary btn-lg btn-block" :disabled="submitting">
             {{ registering ? (submitting ? '验证并注册中…' : '验证并注册登录') : (submitting ? '登录中…' : '登录并继续') }}
           </button>
+
+          <div class="modal-foot-note">
+            <template v-if="!registering">
+              <span>首次使用灵绘？</span>
+              <button type="button" class="foot-switch-btn" :disabled="submitting" @click="setMode(true)">
+                邮箱注册即赠 30 点体验算力
+              </button>
+            </template>
+            <template v-else>
+              <span>密码需 8–128 位字符，作品默认仅自己可见。</span>
+            </template>
+          </div>
         </form>
       </div>
     </div>
@@ -389,6 +413,38 @@ async function submit() {
   flex: 1;
   letter-spacing: 0.14em;
   font-weight: 600;
+}
+
+.otp-input::placeholder {
+  letter-spacing: normal;
+  font-weight: 400;
+}
+
+.modal-foot-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+  padding-top: 2px;
+}
+
+.foot-switch-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.foot-switch-btn:hover {
+  color: var(--brand-hover);
 }
 
 .otp-send-btn {

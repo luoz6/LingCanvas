@@ -800,7 +800,10 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
     </RouterLink>
 
     <div class="page-header credits-header">
-      <h1 class="page-title">算力中心</h1>
+      <div>
+        <h1 class="page-title">算力中心</h1>
+        <p class="page-subtitle">透明计费 · 生成失败或取消排队自动全额返还算力</p>
+      </div>
       <div class="header-actions">
         <RouterLink :to="{ name: 'purchase-history', query: { templateId: returnTemplate } }" class="btn btn-secondary btn-sm">
           <PhReceipt :size="15" />
@@ -879,7 +882,12 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
           <img :src="'/welcome/hero-prism.jpg'" alt="" class="wallet-prism" aria-hidden="true" />
           <div class="account-top">
             <span class="account-label">当前可用算力</span>
-            <button type="button" class="btn btn-secondary btn-sm ledger-jump" @click="chooseTab('ledger')">
+            <button
+              v-if="authStore.isLoggedIn"
+              type="button"
+              class="btn btn-secondary btn-sm ledger-jump"
+              @click="chooseTab('ledger')"
+            >
               查看流水 ↗
             </button>
           </div>
@@ -1046,7 +1054,7 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
                   :title="offline ? '离线预览不可下单' : `确认下单 ${pkg.title}`"
                   @click.stop="openPackageQuickBuy(pkg)"
                 >
-                  <PhArrowRight :size="15" weight="bold" aria-hidden="true" />
+                  <span>{{ offline ? '离线' : getPackagePresentation(pkg).crossedPriceFen !== null ? '去抢购' : '去购买' }}</span>
                 </button>
               </div>
             </article>
@@ -1223,14 +1231,14 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
                   :aria-pressed="chosenPriceMode === 'sale'"
                   @click="switchToSaleMode"
                 >
-                  活动 {{ formatFenToYuan(activeSelectedCampaign?.priceFen ?? selectedPkgCampaigns[0].priceFen) }}
+                  限时特惠 {{ formatFenToYuan(activeSelectedCampaign?.priceFen ?? selectedPkgCampaigns[0].priceFen) }}
                 </button>
                 <button
                   type="button"
                   :aria-pressed="chosenPriceMode === 'normal'"
                   @click="switchToNormalMode"
                 >
-                  原价 {{ formatFenToYuan(selectedPackage.priceFen) }}
+                  常规原价 {{ formatFenToYuan(selectedPackage.priceFen) }}
                 </button>
               </div>
 
@@ -1650,19 +1658,34 @@ function campaignStartCountdown(camp: CampaignViewModel): string {
 }
 
 .pkg-quick-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
   border: 1px solid var(--border-default);
   background: var(--bg-surface);
-  color: var(--text-secondary);
-  display: inline-grid;
-  place-items: center;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
   transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
 }
 
 .pkg-quick-btn:hover:not(:disabled) {
+  background: var(--brand-primary);
+  border-color: var(--brand-primary);
+  color: #ffffff;
+}
+
+.package-card.selected .pkg-quick-btn:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+
+.package-card.selected .pkg-quick-btn:hover:not(:disabled) {
   background: var(--brand-primary);
   border-color: var(--brand-primary);
   color: #ffffff;

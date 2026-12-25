@@ -78,7 +78,9 @@ function destination(message: InboxMessage) {
 .inbox-filters button[aria-pressed="true"] { color: var(--brand-primary); box-shadow: inset 0 -2px var(--brand-primary); }
 .inbox-list { list-style: none; padding: 0; margin: 0; }
 .inbox-row { display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  min-height: 74px; padding: 12px 4px; border-bottom: 1px solid var(--border-subtle); }
+  min-height: 74px; padding: 12px 10px; border-radius: 10px; border-bottom: 1px solid var(--border-subtle);
+  transition: background-color var(--transition-fast); }
+.inbox-row:hover { background: var(--bg-subtle); }
 .inbox-content { min-width: 0; }
 .inbox-title { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 2px; }
 .inbox-title a { overflow-wrap: anywhere; }

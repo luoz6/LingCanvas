@@ -75,11 +75,10 @@ if (showcase) {
     (open) => {
       if (open) {
         taskDrawerOpen.value = false
-        if (!ui.loginModal.keepRoute && route.path !== '/') {
-          pendingReturnPath = ui.loginModal.returnTo || route.fullPath
-          void router.push('/')
-        } else if (route.path === '/' && !pendingReturnPath) {
+        if (route.path === '/' && !pendingReturnPath) {
           pendingReturnPath = ui.loginModal.returnTo || '/plaza'
+        } else if (ui.loginModal.returnTo) {
+          pendingReturnPath = ui.loginModal.returnTo
         }
       } else if (!authStore.isLoggedIn) {
         pendingReturnPath = null
@@ -90,10 +89,10 @@ if (showcase) {
   watch(
     () => authStore.isLoggedIn,
     (loggedIn) => {
-      if (loggedIn && route.path === '/') {
-        const target = pendingReturnPath || '/plaza'
+      if (loggedIn && pendingReturnPath) {
+        const target = pendingReturnPath
         pendingReturnPath = null
-        if (target !== '/') {
+        if (target !== route.fullPath) {
           void router.push(target)
         }
       }
@@ -136,7 +135,11 @@ onMounted(() => {
     <AppTopBar @open-tasks="taskDrawerOpen = true" />
 
     <div id="main-content" class="app-main">
-      <RouterView />
+      <RouterView v-slot="{ Component, route: currentRoute }">
+        <div :key="String(currentRoute.name ?? currentRoute.path)" class="route-stage">
+          <component :is="Component" />
+        </div>
+      </RouterView>
     </div>
 
     <MobileBottomNav />
@@ -181,6 +184,7 @@ onMounted(() => {
   background: var(--bg-canvas);
   color: var(--text-primary);
   position: relative;
+  transition: margin-left 260ms var(--ease-out);
 }
 
 .app-shell.has-sidebar {
@@ -194,6 +198,27 @@ onMounted(() => {
 .app-main {
   flex: 1;
   min-width: 0;
+}
+
+.route-stage {
+  min-width: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .route-stage {
+    animation: route-enter 220ms var(--ease-out) both;
+  }
+}
+
+@keyframes route-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 @media (max-width: 960px) {

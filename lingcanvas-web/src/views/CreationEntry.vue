@@ -3,6 +3,8 @@ import { computed, defineAsyncComponent } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { useCreationStore } from '@/stores/creation'
+import SingleImage from './CreateView.vue'
+import Templates from './TemplateWorkbench.vue'
 
 const route = useRoute()
 const auth = useAuthStore()
@@ -11,8 +13,6 @@ const communityRecipe = computed(() => {
   const draft = creation.communityDraft
   return draft && draft.userId === auth.session?.userId ? draft.recipe : undefined
 })
-const SingleImage = defineAsyncComponent(() => import('./CreateView.vue'))
-const Templates = defineAsyncComponent(() => import('./TemplateWorkbench.vue'))
 const Recipe = defineAsyncComponent(() => import('@/components/RecipeEditor.vue'))
 </script>
 

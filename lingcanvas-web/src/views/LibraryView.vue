@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   PhArrowRight,
@@ -200,10 +200,21 @@ onScopeDispose(() => {
   sidebarRequest?.abort()
 })
 
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && quickPreviewAsset.value) {
+    quickPreviewAsset.value = null
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', onWindowKeydown)
   if (!props.worksOnly && authStore.isLoggedIn) {
     void creationStore.refreshTasks()
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onWindowKeydown)
 })
 
 watch(

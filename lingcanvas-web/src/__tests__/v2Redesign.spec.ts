@@ -531,7 +531,7 @@ describe('V2 Redesign Constraints & Acceptance Tests', () => {
     }
   })
 
-  it('BusinessShell redirects to WelcomeView (/) when opening login and returns after sign-in', async () => {
+  it('BusinessShell opens login modal in-place without hijacking the route, and routes to /plaza when signing in from WelcomeView', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => json([]))
     const pinia = createPinia()
     setActivePinia(pinia)
@@ -545,7 +545,8 @@ describe('V2 Redesign Constraints & Acceptance Tests', () => {
         { path: '/explore', name: 'explore', component: { template: '<div />' } },
         { path: '/library', name: 'library', component: { template: '<div />' } },
         { path: '/credits', name: 'credits', component: { template: '<div />' } },
-        { path: '/space', name: 'space', component: { template: '<div />' } }
+        { path: '/space', name: 'space', component: { template: '<div />' } },
+        { path: '/messages', name: 'inbox', component: { template: '<div />' } }
       ]
     })
     await router.push('/plaza')
@@ -558,10 +559,19 @@ describe('V2 Redesign Constraints & Acceptance Tests', () => {
       ui.openLoginModal()
       await flushPromises()
 
-      expect(router.currentRoute.value.path).toBe('/')
+      // Stays on /plaza in-place; closing does not strand the user on /
+      expect(router.currentRoute.value.path).toBe('/plaza')
       expect(ui.loginModal.open).toBe(true)
       expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+      ui.closeLoginModal()
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe('/plaza')
 
+      // Opening login from WelcomeView (/) redirects to /plaza after sign-in
+      await router.push('/')
+      await flushPromises()
+      ui.openLoginModal('登录', undefined, { keepRoute: true, returnTo: '/plaza' })
+      await flushPromises()
       auth.session = session
       ui.completeLoginModal()
       await flushPromises()

@@ -126,6 +126,7 @@ const stockSummary = computed(() => {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  min-height: 76px;
   padding: 14px 18px;
   margin-bottom: 18px;
   border-radius: 16px;

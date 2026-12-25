@@ -169,18 +169,27 @@ function usePrompt() {
   min-height: 34px;
   border-radius: var(--radius-pill);
   padding: 0 14px;
-  background: var(--bg-subtle);
-  border: 1px solid transparent;
+  background: var(--btn-surface-bg);
+  border: 1px solid var(--btn-surface-border);
   color: var(--text-secondary);
   font-size: 13px;
   font-weight: 550;
+  box-shadow: var(--btn-surface-shadow);
+  transition: background 150ms var(--ease-out), color 150ms var(--ease-out), border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out), transform 130ms var(--ease-out);
 }
-.categories button:hover { color: var(--text-primary); background: var(--bg-muted); }
+.categories button:hover {
+  color: var(--text-primary);
+  background: var(--btn-surface-bg-hover);
+  border-color: var(--btn-surface-border-hover);
+  box-shadow: var(--btn-surface-shadow-hover);
+}
+.categories button:active { transform: scale(0.975); }
 .categories button[aria-pressed=true] {
   color: var(--brand-on-primary);
-  background: var(--brand-primary);
-  border-color: var(--brand-primary);
+  background: var(--btn-primary-bg);
+  border-color: #161619;
   font-weight: 600;
+  box-shadow: var(--btn-primary-shadow);
 }
 .wall { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 20px 18px; }
 .placeholder {
@@ -369,12 +378,12 @@ dialog::backdrop {
 }
 :global(body:has(dialog[open])) { overflow: hidden; }
 .detail { display: grid; grid-template-columns: 1.25fr 1fr; }
-.detail-media { position: relative; padding: 20px; display: flex; align-items: center; justify-content: center; }
+.detail-media { position: relative; padding: 24px; display: flex; align-items: center; justify-content: center; min-height: 360px; }
 .detail-media img {
-  width: 100%;
-  height: 100%;
-  min-height: 340px;
-  max-height: 78dvh;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 74dvh;
   object-fit: contain;
   border-radius: 12px;
   box-shadow: 0 16px 36px rgba(24, 24, 27, 0.14);

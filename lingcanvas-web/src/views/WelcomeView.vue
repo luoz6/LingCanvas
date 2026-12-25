@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getActivePinia } from 'pinia'
 import {
   PhArrowRight,
@@ -109,6 +109,16 @@ function openAuthModal(): void {
     returnTo: '/plaza'
   })
 }
+
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  if (lightboxOpen.value) lightboxOpen.value = false
+  else if (compareOpen.value) compareOpen.value = false
+  else if (practiceOpen.value) practiceOpen.value = false
+}
+
+onMounted(() => window.addEventListener('keydown', onWindowKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown))
 </script>
 
 <template>
@@ -427,8 +437,8 @@ function openAuthModal(): void {
   grid-template-columns: 1fr 1fr;
   align-items: center;
   gap: 6%;
-  min-height: calc(96svh - 84px);
-  padding: 2vh 0 5vh;
+  min-height: calc(100dvh - 84px);
+  padding: 2vh 0 6vh;
 }
 
 .flow {

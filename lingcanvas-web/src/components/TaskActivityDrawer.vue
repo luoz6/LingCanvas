@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   PhArrowRight,
@@ -51,22 +51,35 @@ const activeCount = computed(() =>
   creation.tasks.filter((task) => !isTerminalTaskStatus(task.status)).length
 )
 
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (props.open && event.key === 'Escape') {
+    event.preventDefault()
+    emit('close')
+  }
+}
+
 watch(
   () => props.open,
   async (opened) => {
     if (opened) {
+      window.addEventListener('keydown', onWindowKeydown)
       previousFocus = document.activeElement as HTMLElement | null
       if (auth.isLoggedIn) {
         void creation.refreshTasks()
       }
       await nextTick()
       closeBtnRef.value?.focus()
-    } else if (previousFocus) {
-      previousFocus.focus()
-      previousFocus = null
+    } else {
+      window.removeEventListener('keydown', onWindowKeydown)
+      if (previousFocus) {
+        previousFocus.focus()
+        previousFocus = null
+      }
     }
   }
 )
+
+onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown))
 
 function statusMeta(status: ApiTaskView['status']): {
   label: string

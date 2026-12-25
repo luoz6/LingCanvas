@@ -10,6 +10,7 @@ import {
   PhHouseSimple,
   PhKanban,
   PhLightning,
+  PhList,
   PhPaintBrushBroad,
   PhPlus,
   PhSignOut,
@@ -41,10 +42,11 @@ const router = useRouter()
 
 const simplified = computed(() => Boolean(route.meta.simplifiedHeader))
 const isStudioRail = computed(() => Boolean(route.meta.studioRail))
-const isPlaza = computed(() => route.name === 'plaza')
+const isCreditsRoute = computed(() => route.name === 'credits')
 const isCreateRoute = computed(() => route.name === 'create')
 const isBatchRoute = computed(() => route.name === 'batch-detail')
 const accountMenuOpen = ref(false)
+const mobileNavOpen = ref(false)
 const canViewOps = ref(false)
 const canReviewOps = ref(false)
 const canAuditOps = ref(false)
@@ -108,7 +110,7 @@ const navItems = [
 
 const fallbackThemes = [
   { templateId: '1001', title: '商品场景', cover: '/samples/styles/daylight.webp' },
-  { templateId: '1002', title: '灵感插画', cover: '/samples/styles/collage.webp' },
+  { templateId: '1002', title: '灵感插画', cover: '/samples/styles/watercolor.webp' },
   { templateId: '1003', title: '人像写真', cover: '/samples/styles/breeze.webp' },
   { templateId: '1004', title: '风景壁纸', cover: '/samples/styles/galaxy.webp' },
   { templateId: '1005', title: '室内设计', cover: '/samples/styles/wabi.webp' },
@@ -140,7 +142,15 @@ function isNavActive(name: string): boolean {
   return route.name === name
 }
 
+let prefetchedStudio = false
+function prefetchStudio(): void {
+  if (prefetchedStudio) return
+  prefetchedStudio = true
+  void import('@/views/CreationEntry.vue')
+}
+
 function openNewCreation(): void {
+  prefetchStudio()
   uiStore.openStudioModal('new-creation')
 }
 
@@ -169,24 +179,69 @@ function onClickOutside(event: MouseEvent): void {
   }
 }
 
-onMounted(() => document.addEventListener('click', onClickOutside))
-onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  if (newCreationOpen.value) {
+    uiStore.closeStudioModal()
+  } else if (mobileNavOpen.value) {
+    mobileNavOpen.value = false
+  } else if (accountMenuOpen.value) {
+    accountMenuOpen.value = false
+  }
+}
+
+watch(
+  () => route.fullPath,
+  () => {
+    mobileNavOpen.value = false
+    accountMenuOpen.value = false
+  }
+)
+
+onMounted(() => {
+  document.addEventListener('click', onClickOutside)
+  window.addEventListener('keydown', onWindowKeydown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('click', onClickOutside)
+  window.removeEventListener('keydown', onWindowKeydown)
+})
 </script>
 
 <template>
-  <!-- Desktop Browse Sidebar (216px V2 Calm Light Sidebar) -->
-  <aside v-if="!simplified && !isStudioRail" class="light-sidebar" aria-label="主导航">
-    <RouterLink to="/plaza" class="sidebar-brand" aria-label="灵绘发现广场">
+  <!-- Unified Persistent Desktop Sidebar (smoothly morphs 216px Browse <-> 78px Studio Rail) -->
+  <aside
+    v-if="!simplified"
+    class="light-sidebar"
+    :class="{ 'is-rail': isStudioRail }"
+    :aria-label="isStudioRail ? '工作台快捷导航' : '主导航'"
+  >
+    <RouterLink
+      to="/plaza"
+      class="sidebar-brand"
+      :title="isStudioRail ? '返回发现广场' : undefined"
+      aria-label="灵绘发现广场"
+    >
       <span class="brand-badge" aria-hidden="true">
         <img :src="'/mark.svg'" alt="" width="18" height="18" />
       </span>
-      <span class="brand-title">灵绘</span>
-      <span class="brand-en">LingCanvas</span>
+      <span class="brand-wordmark">
+        <span class="brand-title">灵绘</span>
+        <span class="brand-en">LingCanvas</span>
+      </span>
     </RouterLink>
 
-    <button type="button" class="sidebar-new-btn" @click="openNewCreation">
-      <PhPlus :size="15" weight="bold" aria-hidden="true" />
-      <span>新建创作</span>
+    <button
+      type="button"
+      class="sidebar-new-btn"
+      title="新建创作"
+      aria-label="新建创作"
+      @mouseenter="prefetchStudio"
+      @focus="prefetchStudio"
+      @click="openNewCreation"
+    >
+      <PhPlus :size="isStudioRail ? 16 : 15" weight="bold" aria-hidden="true" />
+      <span class="new-btn-label">新建创作</span>
     </button>
 
     <nav class="sidebar-nav">
@@ -196,12 +251,16 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
         :to="item.to"
         class="sidebar-link"
         :class="{ active: isNavActive(item.name) }"
+        :title="isStudioRail ? item.label : undefined"
+        :aria-label="isStudioRail ? item.label : undefined"
         :aria-current="isNavActive(item.name) ? 'page' : undefined"
+        @mouseenter="item.name === 'create' && prefetchStudio()"
+        @focus="item.name === 'create' && prefetchStudio()"
       >
         <component :is="item.icon" :size="18" :weight="isNavActive(item.name) ? 'fill' : 'regular'" />
-        <span>{{ item.label }}</span>
+        <span class="nav-text">{{ isStudioRail ? item.railLabel : item.label }}</span>
         <span
-          v-if="item.name === 'library' && activeTaskCount > 0"
+          v-if="!isStudioRail && item.name === 'library' && activeTaskCount > 0"
           class="sidebar-badge tabular-nums"
         >
           {{ activeTaskCount }}
@@ -210,68 +269,52 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
     </nav>
 
     <div class="sidebar-bottom">
-      <RouterLink to="/" class="sidebar-link subtle" title="查看欢迎介绍页">
+      <RouterLink to="/" class="sidebar-link subtle" title="查看欢迎介绍页" aria-label="产品介绍">
         <PhHouseSimple :size="17" />
-        <span>产品介绍</span>
+        <span class="nav-text">产品介绍</span>
       </RouterLink>
 
-      <div class="sidebar-account">
+      <div class="sidebar-account" :aria-hidden="isStudioRail || undefined">
         <template v-if="authStore.isLoggedIn">
-          <RouterLink to="/space" class="sidebar-user">
+          <RouterLink to="/space" class="sidebar-user" :tabindex="isStudioRail ? -1 : undefined">
             <span class="user-avatar">{{ userInitial }}</span>
             <span class="user-label tabular-nums">{{ authStore.session?.maskedLabel }}</span>
           </RouterLink>
-          <RouterLink to="/credits" class="sidebar-credits tabular-nums">
+          <RouterLink to="/credits" class="sidebar-credits tabular-nums" :tabindex="isStudioRail ? -1 : undefined">
             <span v-if="showBalanceSkeleton" class="skeleton mini-sk" />
             <template v-else>{{ creditsStore.balance!.available }} 点</template>
           </RouterLink>
         </template>
-        <button v-else type="button" class="btn btn-primary btn-sm btn-block" @click="handleLoginClick">
-          登录灵绘
-        </button>
+        <div v-else class="sidebar-guest-note">
+          <span class="guest-perk">新账号注册赠 30 点算力</span>
+          <button
+            type="button"
+            class="guest-link-btn"
+            :tabindex="isStudioRail ? -1 : undefined"
+            @click="handleLoginClick"
+          >
+            登录同步作品 →
+          </button>
+        </div>
       </div>
     </div>
   </aside>
-
-  <!-- Desktop 78px V2 Labeled Slim Studio Rail (canvas & batch proofing routes) -->
-  <nav v-else-if="!simplified && isStudioRail" class="slim-rail" aria-label="工作台快捷导航">
-    <RouterLink to="/plaza" class="slim-brand" title="返回发现广场" aria-label="灵绘发现广场">
-      <span class="brand-badge" aria-hidden="true">
-        <img :src="'/mark.svg'" alt="" width="18" height="18" />
-      </span>
-    </RouterLink>
-
-    <button type="button" class="slim-new-btn" title="新建创作" aria-label="新建创作" @click="openNewCreation">
-      <PhPlus :size="16" weight="bold" aria-hidden="true" />
-      <span>新建创作</span>
-    </button>
-
-    <div class="slim-links">
-      <RouterLink
-        v-for="item in navItems"
-        :key="item.name"
-        :to="item.to"
-        class="slim-item"
-        :class="{ active: isNavActive(item.name) }"
-        :title="item.label"
-        :aria-label="item.label"
-        :aria-current="isNavActive(item.name) ? 'page' : undefined"
-      >
-        <component :is="item.icon" :size="18" :weight="isNavActive(item.name) ? 'fill' : 'regular'" />
-        <span class="slim-label">{{ item.railLabel }}</span>
-      </RouterLink>
-    </div>
-
-    <RouterLink to="/" class="slim-item slim-home" title="产品介绍" aria-label="产品介绍">
-      <PhHouseSimple :size="17" />
-      <span class="slim-label">产品介绍</span>
-    </RouterLink>
-  </nav>
 
   <!-- V2 Clean Context-Aware Top Utility Bar -->
   <header class="topbar" :class="{ simplified, 'studio-top': isStudioRail }">
     <div class="topbar-inner">
       <div class="topbar-left">
+        <button
+          v-if="!simplified"
+          type="button"
+          class="nav-drawer-trigger"
+          aria-label="打开导航菜单"
+          :aria-expanded="mobileNavOpen"
+          @click="mobileNavOpen = true"
+        >
+          <PhList :size="20" aria-hidden="true" />
+        </button>
+
         <RouterLink
           to="/plaza"
           class="brand-link"
@@ -286,7 +329,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
         </RouterLink>
 
         <template v-if="!simplified">
-          <RouterLink v-if="!isPlaza" to="/plaza" class="go-home-link">
+          <RouterLink v-if="isStudioRail" to="/plaza" class="go-home-link">
             <PhArrowLeft :size="15" aria-hidden="true" />
             <span>回广场</span>
           </RouterLink>
@@ -315,11 +358,6 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
               <span>切换作品</span>
             </button>
           </template>
-
-          <RouterLink v-else-if="!isPlaza" to="/create" class="top-act-btn desktop-only-act">
-            <PhPaintBrushBroad :size="15" aria-hidden="true" />
-            <span>回画布</span>
-          </RouterLink>
         </template>
       </div>
 
@@ -355,7 +393,12 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
           </button>
 
           <template v-if="!authStore.isLoggedIn">
-            <RouterLink to="/credits" class="wallet-link" :class="{ sale: catalog.featuredCampaign }">
+            <RouterLink
+              v-if="!isCreditsRoute"
+              to="/credits"
+              class="wallet-link"
+              :class="{ sale: catalog.featuredCampaign }"
+            >
               <PhLightning :size="15" weight="fill" aria-hidden="true" />
               <span>购买算力</span>
               <span v-if="catalog.featuredCampaign" class="deal-tag">特惠</span>
@@ -405,10 +448,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
                 <span class="account-phone desktop-only tabular-nums">
                   {{ authStore.session?.maskedLabel }}
                 </span>
-                <PhCaretDown :size="12" class="desktop-only" aria-hidden="true" />
+                <PhCaretDown :size="12" class="desktop-only account-caret" :class="{ rotated: accountMenuOpen }" aria-hidden="true" />
               </button>
 
-              <div v-if="accountMenuOpen" class="account-dropdown" role="menu">
+              <Transition name="studio-pop-down">
+                <div v-if="accountMenuOpen" class="account-dropdown" role="menu">
                 <div class="dropdown-header">
                   <div class="dropdown-phone tabular-nums">{{ authStore.session?.maskedLabel }}</div>
                 </div>
@@ -498,6 +542,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
                   <span>退出登录</span>
                 </button>
               </div>
+              </Transition>
             </div>
           </template>
         </template>
@@ -505,8 +550,70 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
     </div>
   </header>
 
-  <!-- V2 Global Theme Chooser Modal (+ 新建创作) -->
+  <!-- Responsive Navigation Drawer (<=960px prevents tablet/half-screen nav dead-end) -->
   <Teleport to="body">
+    <div
+      v-if="mobileNavOpen && !simplified"
+      class="nav-drawer-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="主导航菜单"
+      @click.self="mobileNavOpen = false"
+    >
+      <aside class="nav-drawer-sheet">
+        <div class="nav-drawer-head">
+          <RouterLink to="/plaza" class="sidebar-brand drawer-brand" @click="mobileNavOpen = false">
+            <span class="brand-badge" aria-hidden="true">
+              <img :src="'/mark.svg'" alt="" width="18" height="18" />
+            </span>
+            <span class="brand-title">灵绘</span>
+            <span class="brand-en">LingCanvas</span>
+          </RouterLink>
+          <button type="button" class="picker-close" aria-label="关闭导航菜单" @click="mobileNavOpen = false">
+            <PhX :size="18" />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="sidebar-new-btn"
+          @click="mobileNavOpen = false; openNewCreation()"
+        >
+          <PhPlus :size="15" weight="bold" aria-hidden="true" />
+          <span>新建创作</span>
+        </button>
+
+        <nav class="sidebar-nav" aria-label="移动端完整导航">
+          <RouterLink
+            v-for="item in navItems"
+            :key="item.name"
+            :to="item.to"
+            class="sidebar-link"
+            :class="{ active: isNavActive(item.name) }"
+            :aria-current="isNavActive(item.name) ? 'page' : undefined"
+            @click="mobileNavOpen = false"
+          >
+            <component :is="item.icon" :size="18" :weight="isNavActive(item.name) ? 'fill' : 'regular'" />
+            <span>{{ item.label }}</span>
+            <span
+              v-if="item.name === 'library' && activeTaskCount > 0"
+              class="sidebar-badge tabular-nums"
+            >
+              {{ activeTaskCount }}
+            </span>
+          </RouterLink>
+        </nav>
+
+        <div class="sidebar-bottom">
+          <RouterLink to="/" class="sidebar-link subtle" @click="mobileNavOpen = false">
+            <PhHouseSimple :size="17" />
+            <span>产品介绍</span>
+          </RouterLink>
+        </div>
+      </aside>
+    </div>
+
+    <!-- V2 Global Theme Chooser Modal (+ 新建创作) -->
     <div
       v-if="newCreationOpen"
       class="modal-backdrop"
@@ -558,7 +665,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   flex-shrink: 0;
 }
 
-/* 216px V2 Calm Light Sidebar */
+/* Unified Persistent Desktop Sidebar (216px Browse <-> 78px Studio Rail) */
 .light-sidebar {
   position: fixed;
   inset: 0 auto 0 0;
@@ -570,6 +677,13 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   flex-direction: column;
   padding: 16px 14px 14px;
   overflow-y: auto;
+  overflow-x: hidden;
+  transition: width 260ms var(--ease-out), padding 260ms var(--ease-out);
+}
+
+.light-sidebar.is-rail {
+  width: var(--rail-width);
+  padding: 14px 6px 12px;
 }
 
 .sidebar-brand {
@@ -578,6 +692,29 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   gap: 8px;
   padding: 2px 6px 18px;
   color: var(--text-primary);
+  transition: padding 260ms var(--ease-out), justify-content 260ms var(--ease-out);
+}
+
+.light-sidebar.is-rail .sidebar-brand {
+  justify-content: center;
+  padding: 2px 0 12px;
+  gap: 0;
+}
+
+.brand-wordmark {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  max-width: 150px;
+  opacity: 1;
+  transition: max-width 220ms var(--ease-out), opacity 160ms var(--ease-out);
+}
+
+.light-sidebar.is-rail .brand-wordmark {
+  max-width: 0;
+  opacity: 0;
 }
 
 .brand-title {
@@ -597,25 +734,55 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 41px;
+  min-height: 41px;
+  padding: 8px 10px;
   margin-bottom: 14px;
   border-radius: 11px;
-  border: 0;
-  background: #1a1a1e;
+  border: 1px solid #161619;
+  background: var(--btn-primary-bg);
   color: #ffffff;
   font-size: 13.5px;
-  font-weight: 600;
-  transition: background-color var(--transition-fast), transform var(--transition-fast);
+  font-weight: 580;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: var(--btn-primary-shadow);
+  transition:
+    background 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    transform 140ms var(--ease-out),
+    padding 220ms var(--ease-out),
+    margin 220ms var(--ease-out);
+}
+
+.light-sidebar.is-rail .sidebar-new-btn {
+  flex-direction: column;
+  min-height: 48px;
+  padding: 8px 2px;
+  margin-bottom: 6px;
+  gap: 3px;
+  font-size: 10.5px;
 }
 
 .sidebar-new-btn:hover {
-  background: #323236;
+  background: var(--btn-primary-bg-hover);
+  box-shadow: var(--btn-primary-shadow-hover);
+  transform: translateY(-0.5px);
+}
+
+.sidebar-new-btn:active {
+  background: var(--btn-primary-bg-active);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.35);
+  transform: translateY(0.5px) scale(0.985);
 }
 
 .sidebar-nav {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.light-sidebar.is-rail .sidebar-nav {
+  gap: 3px;
 }
 
 .sidebar-link {
@@ -628,7 +795,25 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   color: #50515a;
   font-size: 13.5px;
   font-weight: 500;
-  transition: background-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+  white-space: nowrap;
+  transition: background-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast), padding 220ms var(--ease-out), gap 220ms var(--ease-out);
+}
+
+.light-sidebar.is-rail .sidebar-link {
+  flex-direction: column;
+  justify-content: center;
+  min-height: 48px;
+  padding: 7px 2px;
+  gap: 4px;
+}
+
+.nav-text {
+  line-height: 1.2;
+  transition: font-size 180ms var(--ease-out);
+}
+
+.light-sidebar.is-rail .nav-text {
+  font-size: 10.5px;
 }
 
 .sidebar-link:hover {
@@ -668,6 +853,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   gap: 10px;
 }
 
+.light-sidebar.is-rail .sidebar-bottom {
+  gap: 0;
+  padding-top: 8px;
+}
+
 .sidebar-account {
   padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
@@ -675,6 +865,18 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  max-height: 110px;
+  opacity: 1;
+  overflow: hidden;
+  transition: max-height 220ms var(--ease-out), opacity 160ms var(--ease-out), padding-top 220ms var(--ease-out), border-color 160ms var(--ease-out);
+}
+
+.light-sidebar.is-rail .sidebar-account {
+  max-height: 0;
+  opacity: 0;
+  padding-top: 0;
+  border-top-color: transparent;
+  pointer-events: none;
 }
 
 .sidebar-user {
@@ -728,102 +930,99 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   border-color: var(--border-strong);
 }
 
+.sidebar-guest-note {
+  width: 100%;
+  padding: 10px 11px;
+  border-radius: 11px;
+  background: #ffffff;
+  border: 1px solid var(--border-subtle);
+  display: grid;
+  gap: 5px;
+}
+
+.guest-perk {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.guest-link-btn {
+  justify-self: start;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.guest-link-btn:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.nav-drawer-trigger {
+  display: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color var(--transition-fast);
+}
+
+.nav-drawer-trigger:hover {
+  background: var(--bg-subtle);
+}
+
+.nav-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-drawer);
+  background: rgba(24, 24, 27, 0.36);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: flex;
+  animation: fade-in 150ms var(--ease-out);
+}
+
+.nav-drawer-sheet {
+  width: min(272px, 84vw);
+  height: 100%;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border-default);
+  box-shadow: var(--shadow-modal);
+  padding: 16px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.nav-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.drawer-brand {
+  padding: 2px 4px;
+}
+
 .mini-sk {
   width: 34px;
   height: 12px;
 }
 
-/* 78px V2 Labeled Slim Studio Rail */
-.slim-rail {
-  position: fixed;
-  inset: 0 auto 0 0;
-  width: var(--rail-width);
-  z-index: var(--z-rail);
-  background: var(--bg-rail);
-  border-right: 1px solid #eeeef0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 14px 6px 12px;
-  gap: 4px;
-  overflow-y: auto;
-}
-
-.slim-brand {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px 0 10px;
-}
-
-.slim-new-btn {
-  width: 100%;
-  padding: 8px 2px;
-  margin-bottom: 4px;
-  border: 0;
-  border-radius: 11px;
-  background: #1a1a1e;
-  color: #ffffff;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  font-size: 10.5px;
-  font-weight: 600;
-  transition: background-color var(--transition-fast);
-}
-
-.slim-new-btn:hover {
-  background: #323236;
-}
-
-.slim-links {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-}
-
-.slim-item {
-  width: 100%;
-  padding: 8px 2px;
-  border-radius: 11px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  color: #50515a;
-  transition: background-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
-}
-
-.slim-label {
-  font-size: 10.5px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.slim-item:hover {
-  background: #eeefef;
-  color: var(--text-primary);
-}
-
-.slim-item.active {
-  background: #ffffff;
-  color: var(--text-primary);
-  font-weight: 650;
-  box-shadow: 0 1px 6px rgba(37, 39, 41, 0.08);
-}
-
-.slim-home {
-  margin-top: auto;
-}
-
 @media (max-height: 700px) and (min-width: 961px) {
-  .slim-item,
-  .slim-new-btn {
+  .light-sidebar.is-rail .sidebar-link,
+  .light-sidebar.is-rail .sidebar-new-btn {
+    min-height: 40px;
     padding: 5px 2px;
     gap: 2px;
   }
@@ -913,20 +1112,52 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 11px;
-  border-radius: 10px;
-  border: 0;
-  background: #f4f5f4;
+  min-height: 33px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--btn-surface-border);
+  background: var(--btn-surface-bg);
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 550;
+  font-size: 12.5px;
+  font-weight: 560;
   white-space: nowrap;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+  box-shadow: var(--btn-surface-shadow);
+  transition:
+    background 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out),
+    transform 130ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .go-home-link,
+  .top-act-btn {
+    animation: top-tool-in 200ms var(--ease-out) both;
+  }
+}
+
+@keyframes top-tool-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
 }
 
 .top-act-btn:hover {
-  background: #e9f0ee;
+  background: linear-gradient(180deg, #ffffff 0%, #f1f7f5 100%);
+  border-color: rgba(22, 115, 93, 0.28);
   color: #146450;
+  box-shadow: var(--btn-surface-shadow-hover);
+  transform: translateY(-0.5px);
+}
+
+.top-act-btn:active {
+  transform: translateY(0.5px) scale(0.985);
 }
 
 .topbar-right {
@@ -972,28 +1203,42 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   align-items: center;
   gap: 6px;
   min-height: 35px;
-  padding: 0 13px;
+  padding: 0 12px;
   border-radius: var(--radius-pill);
-  background: #f3f4f4;
-  border: 1px solid transparent;
+  background: var(--btn-surface-bg);
+  border: 1px solid var(--btn-surface-border);
   color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 580;
   white-space: nowrap;
-  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+  box-shadow: var(--btn-surface-shadow);
+  transition:
+    background 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out),
+    transform 130ms var(--ease-out);
 }
 
 .wallet-link:hover {
-  background: #e9ebeb;
+  background: var(--btn-surface-bg-hover);
+  border-color: var(--btn-surface-border-hover);
+  box-shadow: var(--btn-surface-shadow-hover);
+  transform: translateY(-0.5px);
+}
+
+.wallet-link:active {
+  transform: translateY(0.5px) scale(0.985);
 }
 
 .deal-tag {
-  padding: 1px 6px;
-  border-radius: 5px;
+  padding: 2px 6px;
+  border-radius: 999px;
   background: var(--tone-success-bg);
+  border: 1px solid rgba(22, 115, 93, 0.16);
   color: var(--tone-success-text);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.2;
 }
 
 .frozen-chip {
@@ -1040,27 +1285,46 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
   min-height: 35px;
   padding: 0 10px 0 6px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  border: 1px solid var(--btn-surface-border);
+  background: var(--btn-surface-bg);
   color: var(--text-primary);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 580;
+  box-shadow: var(--btn-surface-shadow);
+  transition: background 150ms var(--ease-out), border-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
 }
 
 .account-trigger:hover {
-  background: var(--bg-subtle);
+  background: var(--btn-surface-bg-hover);
+  border-color: var(--btn-surface-border-hover);
+  box-shadow: var(--btn-surface-shadow-hover);
+}
+
+.account-caret {
+  color: var(--text-muted);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms ease;
+}
+
+.account-trigger[aria-expanded='true'] .account-caret,
+.account-caret.rotated {
+  transform: rotate(180deg);
+  color: var(--text-primary);
 }
 
 .account-dropdown {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  width: 212px;
+  width: 216px;
   padding: 6px;
   border-radius: 14px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-modal);
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(24, 24, 27, 0.09);
+  box-shadow:
+    0 14px 34px -8px rgba(15, 23, 42, 0.16),
+    0 4px 12px -2px rgba(15, 23, 42, 0.06);
   z-index: var(--z-modal);
 }
 
@@ -1179,9 +1443,12 @@ onBeforeUnmount(() => document.removeEventListener('click', onClickOutside))
 }
 
 @media (max-width: 960px) {
-  .light-sidebar,
-  .slim-rail {
+  .light-sidebar {
     display: none;
+  }
+
+  .nav-drawer-trigger {
+    display: inline-flex;
   }
 
   .brand-link.mobile-brand-only {
