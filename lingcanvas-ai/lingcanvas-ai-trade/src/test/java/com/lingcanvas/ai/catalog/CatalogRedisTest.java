@@ -16,6 +16,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import static com.lingcanvas.ai.catalog.CatalogCache.Kind.APPLICATIONS;
 import static com.lingcanvas.ai.catalog.CatalogCache.Kind.PACKAGES;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -93,5 +94,37 @@ class CatalogRedisTest {
         assertFalse(redis.hasKey(key + ":loading"));
         assertFalse(redis.hasKey(key));
         assertEquals(List.of(new Price(5)), second.list(PACKAGES, TYPE, () -> List.of(new Price(5))));
+    }
+
+    @Test
+    void invalidationBroadcastsAcrossReplicasOverRedisPubSub() throws Exception {
+        var container = new CatalogConfiguration().catalogEvictionListener(second);
+        container.afterPropertiesSet();
+        container.start();
+        try {
+            long subscribeDeadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            while (!container.isRunning() && System.nanoTime() < subscribeDeadline) {
+                Thread.sleep(20);
+            }
+            Thread.sleep(100);
+
+            var initial = List.of(new Price(990));
+            var updated = List.of(new Price(1290));
+            assertEquals(initial, first.list(APPLICATIONS, TYPE, () -> initial));
+            assertEquals(initial, second.list(APPLICATIONS, TYPE, () -> fail("expected Redis hit")));
+
+            first.invalidate(APPLICATIONS);
+
+            long evictDeadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+            List<Price> observed = initial;
+            while (System.nanoTime() < evictDeadline) {
+                observed = second.list(APPLICATIONS, TYPE, () -> updated);
+                if (updated.equals(observed)) break;
+                Thread.sleep(25);
+            }
+            assertEquals(updated, observed, "second replica should evict L1 via Redis Pub/Sub before 5s TTL");
+        } finally {
+            container.destroy();
+        }
     }
 }

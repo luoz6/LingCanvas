@@ -17,6 +17,7 @@ import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 
@@ -82,6 +83,7 @@ public final class CatalogCache {
     private final StringRedisTemplate redis;
     private final ObjectMapper json;
     private final String prefix;
+    private final String instanceId = UUID.randomUUID().toString();
     private final Ticker ticker;
     private final Cache<Kind, Entry> local;
 
@@ -105,6 +107,18 @@ public final class CatalogCache {
 
     private String key(Kind kind) {
         return prefix + "{" + kind.name().toLowerCase(Locale.ROOT) + "}";
+    }
+
+    String evictChannel() {
+        return prefix + "evict";
+    }
+
+    String instanceId() {
+        return instanceId;
+    }
+
+    RedisConnectionFactory connectionFactory() {
+        return redis == null ? null : redis.getConnectionFactory();
     }
 
     // One DTO type per kind. Caffeine coalesces concurrent loads on this JVM.
@@ -175,9 +189,37 @@ public final class CatalogCache {
     }
 
     void invalidate(Kind kind) {
+        if (redis == null) {
+            local.invalidate(kind);
+            return;
+        }
         String key = key(kind);
         // A single DEL revokes both the value and any in-flight writer, including on another JVM.
-        try { redis.delete(List.of(key, key + ":loading")); }
-        finally { local.invalidate(kind); }
+        try {
+            redis.delete(List.of(key, key + ":loading"));
+        } finally {
+            local.invalidate(kind);
+        }
+        try {
+            redis.convertAndSend(evictChannel(), instanceId + ":" + kind.name());
+        } catch (DataAccessException unavailable) {
+            LOG.warn("Catalog L1 broadcast failed kind={}", kind);
+        }
+    }
+
+    void onEvictMessage(String payload) {
+        if (payload == null || payload.isBlank()) return;
+        String raw = payload.trim();
+        String kindName = raw;
+        int separator = raw.indexOf(':');
+        if (separator >= 0) {
+            if (instanceId.equals(raw.substring(0, separator))) return;
+            kindName = raw.substring(separator + 1);
+        }
+        try {
+            local.invalidate(Kind.valueOf(kindName));
+        } catch (IllegalArgumentException ignored) {
+            LOG.debug("Ignoring unknown catalog eviction message payload={}", raw);
+        }
     }
 }

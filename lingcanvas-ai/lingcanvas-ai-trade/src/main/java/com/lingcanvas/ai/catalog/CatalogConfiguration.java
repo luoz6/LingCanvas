@@ -3,11 +3,15 @@ package com.lingcanvas.ai.catalog;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lingcanvas.ai.mq.RocketTransport;
 import jakarta.annotation.PreDestroy;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Objects;
 import org.apache.rocketmq.client.apis.ClientException;
 import org.apache.rocketmq.client.apis.consumer.FilterExpression;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
@@ -16,9 +20,12 @@ import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.listener.ChannelTopic;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 
 @Configuration(proxyBeanMethods = false)
 public class CatalogConfiguration {
+    private static final Logger LOG = LoggerFactory.getLogger(CatalogConfiguration.class);
     private LettuceConnectionFactory dedicated;
 
     @Bean
@@ -41,6 +48,20 @@ public class CatalogConfiguration {
     @PreDestroy
     void close() {
         if (dedicated != null) dedicated.destroy();
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "AI_CATALOG_CACHE_ENABLED", havingValue = "true")
+    RedisMessageListenerContainer catalogEvictionListener(CatalogCache cache) {
+        var container = new RedisMessageListenerContainer();
+        container.setConnectionFactory(Objects.requireNonNull(cache.connectionFactory(),
+                "Catalog Redis connection factory is required"));
+        container.setRecoveryInterval(5_000L);
+        container.setErrorHandler(error -> LOG.warn("Catalog eviction listener error", error));
+        container.addMessageListener(
+                (message, pattern) -> cache.onEvictMessage(new String(message.getBody(), StandardCharsets.UTF_8)),
+                ChannelTopic.of(cache.evictChannel()));
+        return container;
     }
 
     @Bean(destroyMethod = "close")

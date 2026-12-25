@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
@@ -54,6 +55,8 @@ class CatalogCacheTest {
         assertEquals(SUCCESS, consumer.consume(payload));
         String key = "lc:test:catalog:v1:{" + collection + "}";
         verify(redis, times(2)).delete(List.of(key, key + ":loading"));
+        verify(redis, times(2)).convertAndSend("lc:test:catalog:v1:evict",
+                cache.instanceId() + ":" + collection.toUpperCase(Locale.ROOT));
         verifyNoMoreInteractions(redis);
     }
 
@@ -132,5 +135,42 @@ class CatalogCacheTest {
         assertEquals(List.of("db"), cache.list(APPLICATIONS, TYPE, () -> List.of("db")));
         clock.set(Duration.ofMillis(1500).toNanos());
         assertEquals(List.of("restored"), cache.list(APPLICATIONS, TYPE, () -> fail("unexpected SQL")));
+    }
+
+    @Test
+    void broadcastEvictionEvictsRemoteReplicaLocalCacheAndSkipsSelfEcho() {
+        String appKey = "lc:test:catalog:v1:{applications}";
+        when(redis.execute(CatalogCache.READ, List.of(appKey)))
+                .thenReturn(List.of("[\"v1\"]", 250000L))
+                .thenReturn(List.of("[\"v2\"]", 250000L))
+                .thenReturn(List.of("[\"v3\"]", 250000L));
+        assertEquals(List.of("v1"), cache.list(APPLICATIONS, TYPE, () -> fail("unexpected SQL")));
+
+        cache.onEvictMessage(cache.instanceId() + ":APPLICATIONS");
+        cache.onEvictMessage(null);
+        cache.onEvictMessage("   ");
+        cache.onEvictMessage("other-node:UNKNOWN");
+        assertEquals(List.of("v1"), cache.list(APPLICATIONS, TYPE, () -> fail("unexpected SQL")));
+
+        cache.onEvictMessage("other-node:APPLICATIONS");
+        assertEquals(List.of("v2"), cache.list(APPLICATIONS, TYPE, () -> fail("unexpected SQL")));
+
+        cache.onEvictMessage("APPLICATIONS");
+        assertEquals(List.of("v3"), cache.list(APPLICATIONS, TYPE, () -> fail("unexpected SQL")));
+        verify(redis, times(3)).execute(CatalogCache.READ, List.of(appKey));
+    }
+
+    @Test
+    void broadcastFailureDoesNotBlockEvictionOrFailConsumption() {
+        when(redis.execute(CatalogCache.READ, List.of(KEY)))
+                .thenReturn(List.of("[\"old\"]", 25000L))
+                .thenReturn(List.of("[\"new\"]", 25000L));
+        doThrow(new RedisConnectionFailureException("pubsub offline"))
+                .when(redis).convertAndSend(eq("lc:test:catalog:v1:evict"), anyString());
+        assertEquals(List.of("old"), cache.list(PACKAGES, TYPE, () -> fail("unexpected SQL")));
+        assertEquals(SUCCESS, campaign.consume(event("ai_campaign_db", "credit_package", "UPDATE")));
+        assertEquals(List.of("new"), cache.list(PACKAGES, TYPE, () -> fail("unexpected SQL")));
+        verify(redis).delete(List.of(KEY, KEY + ":loading"));
+        verify(redis, times(2)).execute(CatalogCache.READ, List.of(KEY));
     }
 }
