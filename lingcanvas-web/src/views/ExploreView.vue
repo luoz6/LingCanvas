@@ -110,7 +110,7 @@ onScopeDispose(() => request?.abort())
         <button type="button" :aria-pressed="!hot && !inspiration" @click="changeSort('new')"><PhClock :size="18" />最新</button>
         <button type="button" :aria-pressed="hot" @click="changeSort('hot')"><PhFire :size="18" :weight="hot ? 'fill' : 'regular'" />热门</button>
         <RouterLink :to="{ path: '/explore', query: { ...route.query, tab: 'inspiration' } }"
-          :aria-current="inspiration ? 'page' : undefined"><PhImages :size="18" />灵感图库</RouterLink>
+          :aria-current="inspiration ? 'page' : undefined"><PhImages :size="18" />提示词灵感库</RouterLink>
       </nav>
       <div v-if="!inspiration && (items.length || route.query.category || route.query.tag)" class="filters" aria-label="筛选作品">
         <StudioSelect
@@ -169,13 +169,13 @@ onScopeDispose(() => request?.abort())
         ((!loading || items.length) &&
           !route.query.category &&
           !route.query.tag &&
-          (!items.length || hot || (items.length < 4 && !next)))
+          (!items.length || (items.length < 4 && !next)))
       "
       class="references"
     >
       <div v-if="!inspiration" class="reference-heading">
-        <h2>{{ hot ? '图库人气榜' : items.length ? '精选灵感参考' : '灵感图库' }}</h2>
-        <RouterLink v-if="hot || items.length" to="/explore?tab=inspiration">浏览全部图库 →</RouterLink>
+        <h2>{{ hot ? '图库人气榜' : items.length ? '提示词灵感参考' : '提示词灵感库' }}</h2>
+        <RouterLink v-if="hot || items.length" to="/explore?tab=inspiration">浏览全部提示词灵感库 →</RouterLink>
       </div>
       <InspirationGallery :key="hot ? 1 : 0" :ranked="hot" :compact="!inspiration && !hot && items.length > 0" :hide-heading="!inspiration && !hot && items.length > 0" />
     </section>

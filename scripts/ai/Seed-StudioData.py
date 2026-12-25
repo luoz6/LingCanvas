@@ -49,9 +49,16 @@ def convert_styles_webp_to_jpg() -> int:
     for src in sorted(STYLES_WEBP_DIR.glob("*.webp")):
         dst = STYLES_JPG_DIR / f"{src.stem}.jpg"
         if not dst.exists() or dst.stat().st_mtime < src.stat().st_mtime:
-            with Image.open(src) as img:
-                rgb = img.convert("RGB")
-                rgb.save(dst, format="JPEG", quality=92, optimize=True)
+            try:
+                with Image.open(src) as img:
+                    rgb = img.convert("RGB")
+                    rgb.save(dst, format="JPEG", quality=92, optimize=True)
+            except OSError:
+                # Fallback to ffmpeg when local Pillow lacks libwebp support
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-q:v", "2", str(dst)],
+                    check=True,
+                )
         count += 1
     return count
 
@@ -137,14 +144,15 @@ def s3_put_object(
 
 
 def render_png_and_thumb(src_path: pathlib.Path) -> tuple[bytes, bytes, bytes, bytes]:
+    resample = getattr(Image, "Resampling", Image).LANCZOS
     with Image.open(src_path) as img:
         rgb = img.convert("RGB")
-        full = ImageOps.fit(rgb, (768, 768), method=Image.Resampling.LANCZOS)
+        full = ImageOps.fit(rgb, (768, 768), method=resample)
         png_buf = io.BytesIO()
         full.save(png_buf, format="PNG", optimize=True)
         png_bytes = png_buf.getvalue()
 
-        thumb = ImageOps.fit(rgb, (480, 480), method=Image.Resampling.LANCZOS)
+        thumb = ImageOps.fit(rgb, (480, 480), method=resample)
         jpg_buf = io.BytesIO()
         thumb.save(jpg_buf, format="JPEG", quality=88, optimize=True)
         jpg_bytes = jpg_buf.getvalue()
@@ -191,14 +199,14 @@ CURATED_POSTS = [
     },
     {
         "idx": 3,
-        "src": "inspiration/amber.jpg",
-        "title": "琥珀滴管·窗影香氛",
+        "src": "samples/styles-jpg/daylight.jpg",
+        "title": "自然侧光·白瓷晨咖",
         "alias": "微光陈列室",
         "category": "PRODUCT",
         "tags": ["daylight", "studio", "minimal"],
-        "likes": 97,
-        "hours_ago": 9,
-        "prompt": "琥珀色极简玻璃香水滴管瓶置于冷灰岩石台面，午后清澈自然侧光穿透液体投下通透光斑，克制留白的高级商业棚拍",
+        "likes": 134,
+        "hours_ago": 3,
+        "prompt": "哑光白瓷浓缩咖啡杯置于浅米色洞石台面，清晨窗边自然侧光投下柔和植物叶影，克制留白的高级商业静物棚拍",
     },
     {
         "idx": 4,
@@ -224,14 +232,14 @@ CURATED_POSTS = [
     },
     {
         "idx": 6,
-        "src": "inspiration/audio.jpg",
-        "title": "极简声学·金属头戴",
-        "alias": "微光陈列室",
+        "src": "samples/styles-jpg/gloss.jpg",
+        "title": "立体行星·鎏金视觉",
+        "alias": "浮光平面",
         "category": "PRODUCT",
         "tags": ["studio", "minimal", "contrast"],
-        "likes": 76,
-        "hours_ago": 22,
-        "prompt": "工业设计极简头戴式耳机，拉丝冷银铝合金与雾面哑光耳罩，干净棚拍漫射柔光勾勒曲面金属高光，极简杂志大片",
+        "likes": 96,
+        "hours_ago": 11,
+        "prompt": "温润磨砂金橙色带环行星悬浮在深蓝几何山脊上方，高级立体雕塑质感，精致渐变柔光，极简无文字视觉主图",
     },
     {
         "idx": 7,
@@ -290,14 +298,14 @@ CURATED_POSTS = [
     },
     {
         "idx": 12,
-        "src": "inspiration/time.jpg",
-        "title": "精密机械·冷钢表盘",
+        "src": "samples/styles-jpg/editorial.jpg",
+        "title": "杂志留白·器物光影",
         "alias": "光影构图师",
         "category": "PRODUCT",
         "tags": ["studio", "contrast", "editorial"],
-        "likes": 44,
-        "hours_ago": 53,
-        "prompt": "高定极简机械腕表特写，冷调深蓝放射纹表盘与精钢表壳，微距棚拍精准控制金属反光线条，杂志级商业静物",
+        "likes": 62,
+        "hours_ago": 38,
+        "prompt": "极简器物静物杂志大片，干净石材台面与克制构图留白，柔光勾勒柔和轮廓，高端商业设计摄影",
     },
     {
         "idx": 13,
@@ -342,6 +350,94 @@ CURATED_POSTS = [
         "likes": 17,
         "hours_ago": 76,
         "prompt": "瑞士国际主义复古丝网印刷展览海报，克制几何色块与精致半调网点纹理，冷蓝与炭黑套印，美术馆典藏风格",
+    },
+    {
+        "idx": 17,
+        "src": "samples/styles-jpg/sunny.jpg",
+        "title": "晴空高山·孤帆镜湖",
+        "alias": "星野画室",
+        "category": "ILLUSTRATION",
+        "tags": ["daylight", "pastel", "minimal"],
+        "likes": 146,
+        "hours_ago": 2,
+        "prompt": "群山环抱的碧蓝高山湖泊上，一叶白色小帆船静静驶过，远处雪山与层叠白云在清澈晴空下倒映水面",
+    },
+    {
+        "idx": 18,
+        "src": "samples/styles-jpg/breeze.jpg",
+        "title": "晴日海风·胶片人像",
+        "alias": "林深绘梦",
+        "category": "ILLUSTRATION",
+        "tags": ["daylight", "editorial", "pastel"],
+        "likes": 121,
+        "hours_ago": 5,
+        "prompt": "穿米白风衣的短发成年女性站在海边木栈道上，海风轻拂发丝，清透浅蓝日光人像写真，自然胶片质感",
+    },
+    {
+        "idx": 19,
+        "src": "samples/styles-jpg/clay.jpg",
+        "title": "黏土手作·花田橘猫",
+        "alias": "林深绘梦",
+        "category": "ILLUSTRATION",
+        "tags": ["warm", "pastel", "minimal"],
+        "likes": 112,
+        "hours_ago": 8,
+        "prompt": "一只白胸小橘猫坐在开满雏菊的微缩花园中好奇望向镜头，手捏黏土微缩布景质感，柔和糖果色自然布光",
+    },
+    {
+        "idx": 20,
+        "src": "samples/styles-jpg/detective.jpg",
+        "title": "侦探物语·英伦橘猫",
+        "alias": "林深绘梦",
+        "category": "ILLUSTRATION",
+        "tags": ["warm", "editorial", "gouache"],
+        "likes": 105,
+        "hours_ago": 12,
+        "prompt": "拟人化白胸橘猫小侦探，戴英伦格纹猎鹿帽与短斗篷，手持放大镜，温暖复古绘本细节质感",
+    },
+    {
+        "idx": 21,
+        "src": "samples/styles-jpg/wash.jpg",
+        "title": "水墨写意·松间仙鹤",
+        "alias": "墨韵研习社",
+        "category": "ILLUSTRATION",
+        "tags": ["ink", "watercolor", "minimal"],
+        "likes": 109,
+        "hours_ago": 15,
+        "prompt": "传统宣纸水墨写意画，浓淡墨色勾勒远山近松，一只丹顶鹤优雅展翅掠过云雾溪谷，大幅空灵留白",
+    },
+    {
+        "idx": 22,
+        "src": "samples/styles-jpg/scifi.jpg",
+        "title": "星际地平·科幻主图",
+        "alias": "星野画室",
+        "category": "PRODUCT",
+        "tags": ["contrast", "poster", "editorial"],
+        "likes": 101,
+        "hours_ago": 19,
+        "prompt": "巨大炽橙色带环行星从异星崎岖山脉地平线升起，电影级青橙对比体积光，史诗宽银幕视觉主图",
+    },
+    {
+        "idx": 23,
+        "src": "samples/styles-jpg/lacquer.jpg",
+        "title": "黑金漆艺·金箔丹鹤",
+        "alias": "青瓷工坊",
+        "category": "ILLUSTRATION",
+        "tags": ["contrast", "ink", "editorial"],
+        "likes": 88,
+        "hours_ago": 24,
+        "prompt": "东方传统大漆黑金工艺画，深邃黑漆底色上以细腻描金与金箔肌理呈现展翅丹顶鹤与层叠山川",
+    },
+    {
+        "idx": 24,
+        "src": "samples/styles-jpg/dusk.jpg",
+        "title": "落日熔金·暮光孤帆",
+        "alias": "雾屿视觉",
+        "category": "ILLUSTRATION",
+        "tags": ["warm", "contrast", "minimal"],
+        "likes": 83,
+        "hours_ago": 29,
+        "prompt": "橙金色斜阳洒在静谧高山湖面，一叶白帆划开闪烁的金色波光，远山剪影柔和渐隐",
     },
 ]
 
@@ -475,7 +571,7 @@ INSERT INTO community_post(
   {post_id}, {asset_id}, {owner_id}, 1, 1, '{sql_escape(item["title"])}', '{item["category"]}',
   '{sql_escape(item["alias"])}', 'LIVE', 1, '{sql_escape(recipe_json)}', '{pub_dt}', '{pub_dt}', 1
 ) ON DUPLICATE KEY UPDATE
-  title=VALUES(title), category=VALUES(category), alias=VALUES(alias),
+  revision=revision+1, title=VALUES(title), category=VALUES(category), alias=VALUES(alias),
   status='LIVE', allow_remix=1, recipe_json=VALUES(recipe_json),
   published_at=VALUES(published_at), author_listed=1, share_version=1;
 """
@@ -484,7 +580,8 @@ INSERT INTO community_post(
         for tag in item["tags"]:
             sql_lines.append(f"INSERT INTO post_tag(post_id, tag) VALUES ({post_id}, '{tag}');")
 
-        # Seed realistic likes
+        # Seed realistic likes (preserve any real user likes with user_id < 930000000000)
+        sql_lines.append(f"DELETE FROM post_like WHERE post_id={post_id} AND user_id >= 930000000000;")
         like_values = ", ".join(
             f"({post_id}, {930000000000 + u}, '{pub_dt}')" for u in range(1, item["likes"] + 1)
         )
@@ -526,7 +623,7 @@ INSERT IGNORE INTO campaign(
     )
 
     run_mysql(db_pw, "\n".join(sql_lines))
-    print("[3/4] Seeded 16 live community works, 20 ranked inspiration items, and multi-phase flash campaigns in MySQL")
+    print(f"[3/4] Seeded {len(CURATED_POSTS)} live community works, 20 ranked inspiration items, and multi-phase flash campaigns in MySQL")
     print("[4/4] Done!")
     return 0
 
