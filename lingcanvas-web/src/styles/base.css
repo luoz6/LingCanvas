@@ -6,6 +6,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scroll-behavior: smooth;
+}
+
 html,
 body {
   margin: 0;
@@ -14,8 +18,12 @@ body {
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.56;
+  line-height: 1.58;
+  letter-spacing: -0.004em;
   font-variant-numeric: tabular-nums;
+  font-optical-sizing: auto;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -163,7 +171,7 @@ a {
   box-shadow: var(--shadow-subtle);
 }
 
-/* Buttons */
+/* Buttons (Tactile Studio Finish) */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -176,27 +184,36 @@ a {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
   font-size: 13.5px;
-  font-weight: 600;
+  font-weight: 580;
+  letter-spacing: 0.006em;
   line-height: 1;
   white-space: nowrap;
-  transition: background-color var(--transition-fast), border-color var(--transition-fast),
-    color var(--transition-fast), transform var(--transition-fast), opacity var(--transition-fast),
-    box-shadow var(--transition-fast);
+  user-select: none;
+  transition:
+    background 160ms var(--ease-out),
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    transform 140ms var(--ease-out),
+    opacity 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out);
 }
 
 .btn:active:not(:disabled) {
-  transform: translateY(1px) scale(0.985);
+  transform: translateY(0.5px) scale(0.986);
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  opacity: 0.44;
   cursor: not-allowed;
+  box-shadow: none;
 }
 
 .btn-lg {
   min-height: 46px;
   padding: 0 22px;
   font-size: 14.5px;
+  font-weight: 600;
   border-radius: 11px;
 }
 
@@ -204,34 +221,48 @@ a {
   min-height: 34px;
   padding: 0 12px;
   font-size: 12.5px;
-  border-radius: var(--radius-sm);
+  font-weight: 560;
+  border-radius: 9px;
 }
 
 .btn-primary {
-  background: var(--brand-primary);
-  border-color: var(--brand-primary);
+  background: var(--btn-primary-bg);
+  border-color: #161619;
   color: var(--brand-on-primary);
+  box-shadow: var(--btn-primary-shadow);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--brand-hover);
-  border-color: var(--brand-hover);
+  background: var(--btn-primary-bg-hover);
+  border-color: #202025;
+  box-shadow: var(--btn-primary-shadow-hover);
+  transform: translateY(-0.5px);
 }
 
 .btn-primary:active:not(:disabled) {
-  background: var(--brand-active);
+  background: var(--btn-primary-bg-active);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.35);
+  transform: translateY(0.5px) scale(0.986);
 }
 
 .btn-secondary {
-  background: var(--bg-surface);
+  background: var(--btn-surface-bg);
   color: var(--text-primary);
-  border-color: var(--border-default);
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.04);
+  border-color: var(--btn-surface-border);
+  box-shadow: var(--btn-surface-shadow);
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: var(--bg-subtle);
-  border-color: var(--border-strong);
+  background: var(--btn-surface-bg-hover);
+  border-color: var(--btn-surface-border-hover);
+  box-shadow: var(--btn-surface-shadow-hover);
+  transform: translateY(-0.5px);
+}
+
+.btn-secondary:active:not(:disabled) {
+  background: #f0f0ee;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+  transform: translateY(0.5px) scale(0.986);
 }
 
 .btn-ghost {
@@ -240,27 +271,32 @@ a {
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: var(--bg-subtle);
+  background: rgba(24, 24, 27, 0.055);
   color: var(--text-primary);
 }
 
 .btn-danger-outline {
-  background: var(--bg-surface);
+  background: var(--btn-surface-bg);
   color: var(--tone-danger-text);
   border-color: var(--tone-danger-border);
+  box-shadow: var(--btn-surface-shadow);
 }
 
 .btn-danger-outline:hover:not(:disabled) {
   background: var(--tone-danger-bg);
+  border-color: #e8b099;
 }
 
 .btn-danger {
-  background: #dc2626;
+  background: var(--btn-danger-bg);
+  border-color: #b91c1c;
   color: #ffffff;
+  box-shadow: var(--btn-danger-shadow);
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: #b91c1c;
+  background: var(--btn-danger-bg-hover);
+  transform: translateY(-0.5px);
 }
 
 .btn-block {
@@ -307,6 +343,11 @@ a {
   min-height: 40px;
   padding: 0 12px;
   font-size: 13.5px;
+}
+
+.field-select {
+  padding-right: 12px;
+  cursor: pointer;
 }
 
 .field-select option {
@@ -535,6 +576,37 @@ a {
 
 .icon-spin {
   animation: spin-slow 1.6s linear infinite;
+}
+
+/* Shared Floating Popover Transitions (StudioSelect & Account Menu) */
+.studio-pop-down-enter-active,
+.studio-pop-down-leave-active,
+.studio-pop-up-enter-active,
+.studio-pop-up-leave-active {
+  transition:
+    opacity 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.studio-pop-down-enter-from,
+.studio-pop-down-leave-to {
+  opacity: 0;
+  transform: translateY(-5px) scale(0.985);
+}
+
+.studio-pop-up-enter-from,
+.studio-pop-up-leave-to {
+  opacity: 0;
+  transform: translateY(5px) scale(0.985);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio-pop-down-enter-active,
+  .studio-pop-down-leave-active,
+  .studio-pop-up-enter-active,
+  .studio-pop-up-leave-active {
+    transition: none;
+  }
 }
 
 @media (max-width: 768px) {

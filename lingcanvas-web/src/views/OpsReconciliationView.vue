@@ -5,6 +5,7 @@ import { changeDiscrepancy, getDiscrepancy, listDiscrepancies, type CaseAction,
   type CaseDetail, type Discrepancy } from '@/api/reconciliation'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 import { createIdempotencyKey, formatLocalDateTime } from '@/utils/format'
 
@@ -13,6 +14,14 @@ const kinds: Record<string, string> = {
   FROZEN_OVERDUE: '冻结超期', COST_UNKNOWN: '渠道成本待核对', OUTBOX_FAILED: 'Outbox 异常'
 }
 const statuses = { OPEN: '待核对', CHECKING: '核对中', RESOLVED: '已关闭', MANUAL: '人工处理' }
+const kindOptions: StudioSelectOption[] = [
+  { value: '', label: '全部' },
+  ...Object.entries(kinds).map(([value, label]) => ({ value, label }))
+]
+const statusOptions: StudioSelectOption[] = [
+  { value: '', label: '全部' },
+  ...Object.entries(statuses).map(([value, label]) => ({ value, label }))
+]
 const sources: Record<string, string> = {
   ORDER: '订单', PAY: '支付', CAMPAIGN: '营销', CREATION: '创作', TASK: '任务', ATTEMPT: '尝试'
 }
@@ -203,12 +212,8 @@ onScopeDispose(reset)
       <form class="panel filters" @submit.prevent="search">
         <label>起始日期<input v-model="start" type="date" required /></label>
         <label>截止日期（含当天）<input v-model="end" type="date" required /></label>
-        <label>差异类型<select v-model="kind"><option value="">全部</option>
-          <option v-for="(label, value) in kinds" :key="value" :value="value">{{ label }}</option>
-        </select></label>
-        <label>处理状态<select v-model="caseStatus"><option value="">全部</option>
-          <option v-for="(label, value) in statuses" :key="value" :value="value">{{ label }}</option>
-        </select></label>
+        <label>差异类型<StudioSelect v-model="kind" :options="kindOptions" size="sm" aria-label="差异类型" /></label>
+        <label>处理状态<StudioSelect v-model="caseStatus" :options="statusOptions" size="sm" aria-label="处理状态" /></label>
         <button class="btn btn-primary" type="submit" :disabled="loading">查询</button>
       </form>
       <p v-if="error" class="notice-banner danger" role="alert">{{ error }}</p>

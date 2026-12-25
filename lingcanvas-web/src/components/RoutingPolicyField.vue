@@ -1,17 +1,37 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { RoutingPolicy } from '@/types/api'
 import { routingLabels } from '@/utils/routing'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 
-defineProps<{ id: string; strategies: RoutingPolicy[]; disabled?: boolean }>()
+const props = defineProps<{ id: string; strategies: RoutingPolicy[]; disabled?: boolean }>()
 const selected = defineModel<RoutingPolicy>({ required: true })
+
+const strategyDescriptions: Partial<Record<RoutingPolicy, string>> = {
+  FIXED: '按默认绑定渠道稳定调度',
+  AUTO: '按实时成本与可用性智能选路'
+}
+
+const strategyOptions = computed<StudioSelectOption[]>(() =>
+  props.strategies.map((strategy) => ({
+    value: strategy,
+    label: routingLabels[strategy],
+    description: strategyDescriptions[strategy]
+  }))
+)
 </script>
 
 <template>
   <div class="routing-field">
     <label :for="id">选路策略</label>
-    <select :id="id" v-model="selected" :disabled="disabled" :aria-describedby="`${id}-hint`">
-      <option v-for="strategy in strategies" :key="strategy" :value="strategy">{{ routingLabels[strategy] }}</option>
-    </select>
+    <StudioSelect
+      :id="id"
+      v-model="selected"
+      :options="strategyOptions"
+      :disabled="disabled"
+      :aria-describedby="`${id}-hint`"
+      aria-label="选路策略"
+    />
     <p :id="`${id}-hint`">成本优先按平台预估成本选路，点数按确认报价结算。</p>
   </div>
 </template>
@@ -27,24 +47,6 @@ const selected = defineModel<RoutingPolicy>({ required: true })
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
-}
-
-.routing-field select {
-  min-height: 40px;
-  width: 100%;
-  padding: 0 12px;
-  color: var(--text-primary);
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: 10px;
-  font: inherit;
-  font-size: 13.5px;
-}
-
-.routing-field select:focus {
-  outline: none;
-  border-color: var(--brand-primary);
-  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
 }
 
 .routing-field p {

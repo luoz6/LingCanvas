@@ -7,6 +7,7 @@ import {
   type ReviewAction, type ReviewDetail, type ReviewInput, type ReviewItem, type ReviewKind
 } from '@/api/ops'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { createIdempotencyKey, formatLocalDateTime } from '@/utils/format'
@@ -286,9 +287,14 @@ onBeforeUnmount(resetSession)
           </div>
           <div class="queue-filter">
             <label for="review-status">状态</label>
-            <select id="review-status" v-model="status" :disabled="sending">
-              <option v-for="option in statuses" :key="option" :value="option">{{ labels[option] }}</option>
-            </select>
+            <StudioSelect
+              id="review-status"
+              v-model="status"
+              :options="statuses.map((option): StudioSelectOption => ({ value: option, label: labels[option] ?? option }))"
+              :disabled="sending"
+              size="sm"
+              aria-label="审核状态"
+            />
             <button type="button" class="btn btn-secondary btn-sm" :disabled="queueLoading || sending" aria-label="刷新队列"
               @click="refreshSelection"><PhArrowsClockwise :size="16" aria-hidden="true" /></button>
           </div>
@@ -376,7 +382,7 @@ onBeforeUnmount(resetSession)
 .queue { padding: 1rem; }
 .queue-tabs, .queue-filter, .decision-actions { display: flex; align-items: center; gap: 0.5rem; }
 .queue-filter { margin: 0.75rem 0; color: var(--text-secondary); font-size: 0.85rem; }
-.queue-filter select { min-width: 0; flex: 1; padding: 0.45rem; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--bg-surface); }
+.queue-filter > :deep(.studio-select) { flex: 1; min-width: 0; }
 .queue-list, .review-history ol { list-style: none; padding: 0; margin: 0; }
 .queue-item { width: 100%; text-align: left; padding: 0.65rem 0.5rem; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--bg-surface); color: var(--text-primary); cursor: pointer; }
 .queue-item[aria-pressed="true"] { background: var(--brand-soft); border-color: var(--brand-soft-border); }

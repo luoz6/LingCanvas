@@ -45,6 +45,35 @@
   --brand-soft-border: #d4d4d8;
   --brand-soft-text: #18181b;
 
+  /* Tactile Button Surfaces & Specular Highlights */
+  --btn-primary-bg: linear-gradient(180deg, #2b2b31 0%, #151518 100%);
+  --btn-primary-bg-hover: linear-gradient(180deg, #36363e 0%, #1d1d22 100%);
+  --btn-primary-bg-active: linear-gradient(180deg, #121215 0%, #1c1c20 100%);
+  --btn-primary-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 1px 2px rgba(9, 9, 11, 0.24),
+    0 4px 12px -4px rgba(9, 9, 11, 0.28);
+  --btn-primary-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 2px 5px rgba(9, 9, 11, 0.22),
+    0 8px 18px -6px rgba(9, 9, 11, 0.34);
+  --btn-surface-bg: linear-gradient(180deg, #ffffff 0%, #fafaf9 100%);
+  --btn-surface-bg-hover: linear-gradient(180deg, #ffffff 0%, #f3f3f1 100%);
+  --btn-surface-border: rgba(24, 24, 27, 0.12);
+  --btn-surface-border-hover: rgba(24, 24, 27, 0.22);
+  --btn-surface-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 1px 2px rgba(15, 23, 42, 0.05);
+  --btn-surface-shadow-hover:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    0 2px 6px rgba(15, 23, 42, 0.08);
+  --btn-danger-bg: linear-gradient(180deg, #e53935 0%, #c62828 100%);
+  --btn-danger-bg-hover: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
+  --btn-danger-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2px rgba(153, 27, 27, 0.28),
+    0 4px 10px -4px rgba(185, 28, 28, 0.32);
+
   /* Floating Overlay Surfaces (used selectively over imagery/modals) */
   --glass-bg: rgba(255, 255, 255, 0.9);
   --glass-bg-strong: rgba(255, 255, 255, 0.97);
@@ -81,9 +110,9 @@
   --skeleton-base: #eceef2;
   --skeleton-highlight: #f7f8fa;
 
-  /* Typography */
-  --font-sans: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Segoe UI', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-serif: 'Songti SC', 'STSong', 'Noto Serif SC', 'SimSun', Georgia, serif;
+  /* Typography (prioritize variable Latin + modern CJK before legacy YaHei) */
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI Variable', 'Inter', 'PingFang SC', 'HarmonyOS Sans SC', 'Noto Sans SC', 'MiSans', -apple-system, BlinkMacSystemFont, 'Microsoft YaHei UI', sans-serif;
+  --font-serif: 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', Georgia, serif;
   --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, monospace;
 
   /* Spacing (4px / 8px scale) */

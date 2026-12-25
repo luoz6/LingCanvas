@@ -7,6 +7,7 @@ import {
 } from '@/api/ops'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 import { formatLocalDateTime } from '@/utils/format'
 
@@ -36,6 +37,14 @@ const taskLabels: Record<string, string> = {
   QUEUED: '排队中', SUBMITTING: '提交中', RUNNING: '执行中', UNKNOWN: '核对中',
   DELIVERING: '交付中', SUCCEEDED: '成功', FAILED: '失败', CANCELLED: '已取消'
 }
+const statusOptions: StudioSelectOption[] = [
+  { value: '', label: '全部' },
+  ...Object.entries(taskLabels).map(([value, label]) => ({ value, label }))
+]
+const providerOptions = computed<StudioSelectOption[]>(() => [
+  { value: '', label: '全部' },
+  ...providers.value.map((p) => ({ value: p.id, label: p.name }))
+])
 const delivery: Record<string, string> = {
   DELIVERED: '已交付', DELIVERY_FAILED: '交付失败', DELIVERING: '交付中', NOT_DELIVERED: '未交付'
 }
@@ -215,19 +224,13 @@ onBeforeUnmount(() => {
         <template v-if="section === 'tasks'">
           <label>任务编号<input v-model="taskId" inputmode="numeric" maxlength="19" /></label>
           <label>批次编号<input v-model="batchId" inputmode="numeric" maxlength="19" /></label>
-          <label>任务状态<select v-model="status"><option value="">全部</option>
-            <option v-for="(label,key) in taskLabels" :key="key" :value="key">{{ label }}</option>
-          </select></label>
-          <label>尝试渠道<select v-model="providerId"><option value="">全部</option>
-            <option v-for="provider in providers" :key="provider.id" :value="provider.id">{{ provider.name }}</option>
-          </select></label>
+          <label>任务状态<StudioSelect v-model="status" :options="statusOptions" size="sm" aria-label="任务状态" /></label>
+          <label>尝试渠道<StudioSelect v-model="providerId" :options="providerOptions" size="sm" aria-label="尝试渠道" /></label>
         </template>
         <template v-else>
           <label>操作者编号<input v-model="actorId" inputmode="numeric" maxlength="19" /></label>
           <label>目标编号或标识<input v-model="targetId" placeholder="例如 ASSET:123" maxlength="72" /></label>
-          <label>操作<select v-model="action"><option value="">全部</option>
-            <option v-for="(label,key) in actions" :key="key" :value="key">{{ label }}</option>
-          </select></label>
+          <label>操作<StudioSelect v-model="action" :options="[{ value: '', label: '全部' }, ...Object.entries(actions).map(([value, label]) => ({ value, label }))]" size="sm" aria-label="操作" /></label>
         </template>
         <div class="filter-actions">
           <button type="submit" class="btn btn-primary">查询</button>

@@ -153,8 +153,9 @@ button {
 
 .preset {
   max-width: 100%;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
+  background: var(--btn-surface-bg);
+  border: 1px solid var(--btn-surface-border);
+  box-shadow: var(--btn-surface-shadow);
   padding: 0 7px;
   border-radius: 8px;
 }
@@ -162,23 +163,26 @@ button {
 button {
   overflow-wrap: anywhere;
   color: var(--text-secondary);
-  background: none;
-  border: 0;
-  padding: 3px 4px;
-  font-size: 12.5px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 0 8px;
+  font-size: 12px;
   font-weight: 550;
-  min-height: 30px;
-  transition: color var(--transition-fast);
+  min-height: 28px;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 button:disabled {
   color: var(--text-muted);
-  opacity: 0.55;
+  opacity: 0.48;
   cursor: default;
 }
 
 button:hover:not(:disabled) {
+  background: rgba(24, 24, 27, 0.05);
+  border-color: rgba(24, 24, 27, 0.08);
   color: var(--text-primary);
-  text-decoration: underline;
+  text-decoration: none;
 }
 </style>

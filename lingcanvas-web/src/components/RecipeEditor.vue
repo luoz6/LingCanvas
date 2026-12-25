@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { onScopeDispose, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { PhArrowLeft, PhArrowsClockwise, PhSparkle } from '@phosphor-icons/vue'
 import { fetchModelCapabilities, fetchModelQuote, fetchTaskRecipe } from '@/api/creation'
 import type { CommunityRecipe } from '@/api/community'
 import { useAuthStore } from '@/stores/auth'
 import { useCreationStore } from '@/stores/creation'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import type { ApiModelQuote, RoutingSelection } from '@/types/api'
 import type { TaskRecipe } from '@/types/templates'
 import { enrichModelQuote } from '@/utils/catalogMeta'
@@ -30,6 +32,21 @@ const sourceUnavailable = ref(false)
 const detached = ref(false)
 let request: AbortController | undefined
 let quoteSequence = 0
+
+const recipeModelOptions = computed<StudioSelectOption[]>(() => {
+  const opts: StudioSelectOption[] = []
+  if (modelId.value && !models.value.some((model) => model.modelId === modelId.value)) {
+    opts.push({ value: modelId.value, label: '原模型当前不可用，请重新选择', disabled: true })
+  }
+  for (const model of models.value) {
+    opts.push({
+      value: model.modelId,
+      label: model.modelId === '301' ? '本地演示' : '万相试用',
+      badge: `${model.costCredits} 点`
+    })
+  }
+  return opts
+})
 
 async function load(): Promise<void> {
   request?.abort()
@@ -132,29 +149,66 @@ onScopeDispose(() => request?.abort())
 </script>
 
 <template>
-  <main class="page-container">
-    <RouterLink :to="communityRecipe ? '/explore' : '/library'">{{ communityRecipe ? '返回灵感社区' : '返回任务与作品' }}</RouterLink>
-    <h1 class="page-title recipe-title">{{ communityRecipe ? '同款创作' : '使用这组参数' }}</h1>
+  <main class="page-container recipe-page">
+    <RouterLink class="back-link" :to="communityRecipe ? '/explore' : '/library'">
+      <PhArrowLeft :size="15" aria-hidden="true" />
+      <span>{{ communityRecipe ? '返回灵感社区' : '返回任务与作品' }}</span>
+    </RouterLink>
+    <div class="recipe-header">
+      <h1 class="page-title recipe-title">{{ communityRecipe ? '同款创作' : '使用这组参数' }}</h1>
+      <p v-if="recipe" class="page-subtitle tabular-nums">
+        <template v-if="communityRecipe">请检查画面描述，并确认你当前的模型报价。</template>
+        <template v-else>来源任务 {{ taskId }} · {{ recipe.width }} × {{ recipe.height }} PNG</template>
+      </p>
+    </div>
     <section class="panel recipe-panel">
-      <p v-if="loading" role="status">正在读取创作参数与最新报价…</p>
+      <p v-if="loading" class="recipe-state" role="status">正在读取创作参数与最新报价…</p>
       <p v-if="message" class="notice-banner warning" role="alert">{{ message }}</p>
-      <p v-if="!auth.isLoggedIn">请先登录后读取创作参数。</p>
+      <p v-if="!auth.isLoggedIn" class="recipe-state">请先登录后读取创作参数。</p>
       <template v-if="recipe">
-        <p v-if="communityRecipe">请检查画面描述，并确认你当前的模型报价。</p>
-        <p v-else>来源任务 {{ taskId }} · {{ recipe.width }} × {{ recipe.height }}</p>
-        <label for="recipe-prompt">画面描述</label>
-        <textarea id="recipe-prompt" v-model="prompt" rows="8" />
-        <label for="recipe-model">生成模型</label>
-        <select id="recipe-model" v-model="modelId">
-          <option v-if="!models.some(model => model.modelId === modelId)" :value="modelId" disabled>原模型当前不可用，请重新选择</option>
-          <option v-for="model in models" :key="model.modelId" :value="model.modelId">{{ model.modelId === '301' ? '本地演示' : '万相试用' }}</option>
-        </select>
-        <p v-if="quote">本次最新报价 {{ quote.costCredits }} 点。参数相同也可能生成不同图像。</p>
-        <button type="button" class="btn btn-secondary" @click="refreshQuote">重查报价</button>
-        <button v-if="sourceUnavailable" type="button" class="btn btn-secondary" @click="detachSource">移除来源关联</button>
-        <button type="button" class="btn btn-primary" :disabled="sourceUnavailable || !quote || !prompt.trim() || submitting || !!creation.pendingSubmission || prompt.length > (modelId === '302' ? 500 : 2000)" @click="confirm = true">确认报价并生成</button>
-        <p v-if="creation.pendingSubmission && !submitting" role="status">
-          有一笔创作请求待确认。<RouterLink to="/create">前往工作台核对或按原请求号重试</RouterLink>
+        <div class="field-group">
+          <div class="label-row">
+            <label for="recipe-prompt" class="field-label">画面描述</label>
+            <span class="char-hint tabular-nums" :class="{ over: prompt.length > (modelId === '302' ? 500 : 2000) }">
+              {{ prompt.length }} / {{ modelId === '302' ? 500 : 2000 }}
+            </span>
+          </div>
+          <textarea id="recipe-prompt" v-model="prompt" rows="7" class="field-textarea" />
+        </div>
+
+        <div class="field-group">
+          <label for="recipe-model" class="field-label">生成模型</label>
+          <StudioSelect
+            id="recipe-model"
+            v-model="modelId"
+            :options="recipeModelOptions"
+            placeholder="请选择生成模型"
+            aria-label="生成模型"
+          />
+        </div>
+
+        <div v-if="quote" class="quote-callout tabular-nums">
+          <span>本次最新报价 <strong>{{ quote.costCredits }} 点</strong>。参数相同也可能生成不同图像。</span>
+        </div>
+
+        <div class="recipe-actions">
+          <button type="button" class="btn btn-secondary" @click="refreshQuote">
+            <PhArrowsClockwise :size="15" aria-hidden="true" />
+            <span>重查报价</span>
+          </button>
+          <button v-if="sourceUnavailable" type="button" class="btn btn-secondary" @click="detachSource">移除来源关联</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="sourceUnavailable || !quote || !prompt.trim() || submitting || !!creation.pendingSubmission || prompt.length > (modelId === '302' ? 500 : 2000)"
+            @click="confirm = true"
+          >
+            <PhSparkle :size="15" weight="bold" aria-hidden="true" />
+            <span>确认报价并生成</span>
+          </button>
+        </div>
+        <p v-if="creation.pendingSubmission && !submitting" class="notice-banner info" role="status">
+          有一笔创作请求待确认。<RouterLink to="/create" class="inline-action-link">前往工作台核对或按原请求号重试</RouterLink>
         </p>
       </template>
       <button v-else-if="!loading && auth.isLoggedIn" class="btn btn-secondary" @click="load">重新加载</button>
@@ -165,24 +219,53 @@ onScopeDispose(() => request?.abort())
 </template>
 
 <style scoped>
-.recipe-title { margin-block: 16px; }
-.recipe-panel { padding: clamp(18px, 3vw, 28px); max-width: 820px; }
-label { display: block; margin: 14px 0 6px; font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
-textarea, select {
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--border-default);
-  border-radius: 10px;
-  font: inherit;
-  font-size: 14px;
-  background: var(--bg-surface);
+.recipe-page { max-width: 820px; }
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  margin-bottom: 12px;
+}
+.back-link:hover { color: var(--text-primary); }
+.recipe-header { margin-bottom: 18px; }
+.recipe-title { margin: 0; }
+.recipe-panel {
+  padding: clamp(20px, 3vw, 28px);
+  display: grid;
+  gap: 16px;
+}
+.recipe-state { margin: 0; color: var(--text-secondary); }
+.label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.char-hint { font-size: 12px; color: var(--text-muted); }
+.char-hint.over { color: var(--tone-danger-text); font-weight: 650; }
+.quote-callout {
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+.quote-callout strong { color: var(--text-primary); font-weight: 700; }
+.recipe-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+}
+.inline-action-link {
   color: var(--text-primary);
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
-textarea:focus, select:focus {
-  outline: none;
-  border-color: var(--brand-primary);
-  box-shadow: 0 0 0 3px rgba(24, 24, 27, 0.08);
-}
-select option { background: var(--bg-surface); color: var(--text-primary); }
-.btn { margin: 12px 10px 0 0; }
 </style>

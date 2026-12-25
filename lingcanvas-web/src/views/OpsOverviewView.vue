@@ -5,6 +5,7 @@ import { ApiError } from '@/api/http'
 import { fetchOpsFilters, fetchOpsOverview, type OpsFilterOption, type OpsOverview, type OpsOverviewQuery } from '@/api/ops'
 import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 
 const DAY_MS = 86_400_000
@@ -18,6 +19,14 @@ const providerId = ref('')
 const modelId = ref('')
 const providers = ref<OpsFilterOption[]>([])
 const models = ref<OpsFilterOption[]>([])
+const providerOptions = computed<StudioSelectOption[]>(() => [
+  { value: '', label: '全部渠道' },
+  ...providers.value.map((p) => ({ value: p.id, label: p.name }))
+])
+const modelOptions = computed<StudioSelectOption[]>(() => [
+  { value: '', label: '全部模型' },
+  ...models.value.map((m) => ({ value: m.id, label: m.name }))
+])
 const filterLoadError = ref('')
 const report = ref<OpsOverview | null>(null)
 const loading = ref(false)
@@ -202,16 +211,10 @@ onBeforeUnmount(() => {
         <label>起始日期<input v-model="startDay" type="date" required /></label>
         <label>截止日期<input v-model="endDay" type="date" required /></label>
         <label>渠道
-          <select v-model="providerId">
-            <option value="">全部渠道</option>
-            <option v-for="provider in providers" :key="provider.id" :value="provider.id">{{ provider.name }}</option>
-          </select>
+          <StudioSelect v-model="providerId" :options="providerOptions" size="sm" aria-label="渠道" />
         </label>
         <label>模型
-          <select v-model="modelId">
-            <option value="">全部模型</option>
-            <option v-for="model in models" :key="model.id" :value="model.id">{{ model.name }}</option>
-          </select>
+          <StudioSelect v-model="modelId" :options="modelOptions" size="sm" aria-label="模型" />
         </label>
         <button type="submit" class="btn btn-primary">应用筛选</button>
       </form>

@@ -6,6 +6,7 @@ import { ApiError } from '@/api/http'
 import InspirationGallery from '@/components/InspirationGallery.vue'
 import { PhMagicWand, PhFire, PhClock, PhImages, PhPlus } from '@phosphor-icons/vue'
 import CommunityGrid from '@/components/CommunityGrid.vue'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import { formatApiErrorMessage } from '@/utils/errorMap'
 
 const route = useRoute()
@@ -24,8 +25,19 @@ function textQuery(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-function filter(name: 'category' | 'tag', event: Event): void {
-  void router.replace({ query: { ...route.query, [name]: (event.target as HTMLSelectElement).value || undefined } })
+const categoryOptions: StudioSelectOption[] = [
+  { value: '', label: '全部分类' },
+  { value: 'ILLUSTRATION', label: '插画' },
+  { value: 'PRODUCT', label: '商品' }
+]
+
+const tagOptions: StudioSelectOption[] = [
+  { value: '', label: '全部标签' },
+  ...communityTags.map((tag) => ({ value: tag.key, label: tag.label }))
+]
+
+function filter(name: 'category' | 'tag', value: string): void {
+  void router.replace({ query: { ...route.query, [name]: value || undefined } })
 }
 
 async function load(append = false, notice = ''): Promise<void> {
@@ -101,17 +113,26 @@ onScopeDispose(() => request?.abort())
           :aria-current="inspiration ? 'page' : undefined"><PhImages :size="18" />灵感图库</RouterLink>
       </nav>
       <div v-if="!inspiration && (items.length || route.query.category || route.query.tag)" class="filters" aria-label="筛选作品">
-        <label>分类
-          <select :value="textQuery(route.query.category)" @change="filter('category',$event)">
-            <option value="">全部分类</option><option value="ILLUSTRATION">插画</option><option value="PRODUCT">商品</option>
-          </select>
-        </label>
-        <label>标签
-          <select :value="textQuery(route.query.tag)" @change="filter('tag',$event)">
-            <option value="">全部标签</option>
-            <option v-for="tag in communityTags" :key="tag.key" :value="tag.key">{{ tag.label }}</option>
-          </select>
-        </label>
+        <StudioSelect
+          :model-value="textQuery(route.query.category)"
+          :options="categoryOptions"
+          size="sm"
+          :block="false"
+          :menu-min-width="148"
+          prefix="分类"
+          aria-label="按分类筛选"
+          @change="filter('category', $event)"
+        />
+        <StudioSelect
+          :model-value="textQuery(route.query.tag)"
+          :options="tagOptions"
+          size="sm"
+          :block="false"
+          :menu-min-width="156"
+          prefix="标签"
+          aria-label="按标签筛选"
+          @change="filter('tag', $event)"
+        />
       </div>
     </div>
     <template v-if="!inspiration">
@@ -142,12 +163,21 @@ onScopeDispose(() => request?.abort())
         </button>
       </div>
     </template>
-    <section v-if="inspiration || ((!loading || items.length) && !route.query.category && !route.query.tag && (!items.length || hot))" class="references">
+    <section
+      v-if="
+        inspiration ||
+        ((!loading || items.length) &&
+          !route.query.category &&
+          !route.query.tag &&
+          (!items.length || hot || (items.length < 4 && !next)))
+      "
+      class="references"
+    >
       <div v-if="!inspiration" class="reference-heading">
-        <h2>{{ hot ? '图库人气榜' : '灵感图库' }}</h2>
-        <RouterLink v-if="hot" to="/explore?tab=inspiration">浏览全部图库</RouterLink>
+        <h2>{{ hot ? '图库人气榜' : items.length ? '精选灵感参考' : '灵感图库' }}</h2>
+        <RouterLink v-if="hot || items.length" to="/explore?tab=inspiration">浏览全部图库 →</RouterLink>
       </div>
-      <InspirationGallery :key="hot ? 1 : 0" :ranked="hot" />
+      <InspirationGallery :key="hot ? 1 : 0" :ranked="hot" :compact="!inspiration && !hot && items.length > 0" :hide-heading="!inspiration && !hot && items.length > 0" />
     </section>
   </main>
 </template>
@@ -203,18 +233,7 @@ onScopeDispose(() => request?.abort())
 }
 .empty a { color: var(--text-primary); font-weight: 600; text-decoration: underline; }
 
-.filters label { display: flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 13px; font-weight: 550; }
-.filters select {
-  min-width: 0;
-  min-height: 36px;
-  padding: 0 12px;
-  font: inherit;
-  font-size: 13px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-pill);
-  background: var(--bg-surface);
-  color: var(--text-primary);
-}
+.filters { display: flex; align-items: center; gap: 8px; }
 .gallery-actions { display: flex; justify-content: center; margin-top: 28px; }
 .browse-status { color: var(--text-secondary); padding: 24px 0; }
 @media (max-width: 700px) {
@@ -223,8 +242,7 @@ onScopeDispose(() => request?.abort())
   .toolbar { padding-bottom: 10px; gap: 10px; }
   .tabs { gap: 18px; }
   .tabs button, .tabs a { font-size: 14px; padding: 11px 0; gap: 4px; }
-  .filters { width: 100%; gap: 10px; }
-  .filters label { flex: 1; font-size: 12.5px; gap: 5px; }
-  .filters select { flex: 1; min-height: 34px; }
+  .filters { width: 100%; gap: 8px; }
+  .filters > :deep(.studio-select) { flex: 1; }
 }
 </style>
