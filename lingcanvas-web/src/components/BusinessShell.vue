@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import AppTopBar from '@/components/AppTopBar.vue'
 import LoginModal from '@/components/LoginModal.vue'
 import MobileBottomNav from '@/components/MobileBottomNav.vue'
+import ShellTransitionStage from '@/components/ShellTransitionStage.vue'
 import TaskActivityDrawer from '@/components/TaskActivityDrawer.vue'
 import ToastStack from '@/components/ToastStack.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -12,6 +13,7 @@ import { useCreationStore } from '@/stores/creation'
 import { useCreditsStore } from '@/stores/credits'
 import { useInboxStore } from '@/stores/inbox'
 import { useUiStore } from '@/stores/ui'
+import { setShellTransitionIntent, shellTransition } from '@/utils/viewTransition'
 
 const route = useRoute()
 const router = useRouter()
@@ -27,6 +29,26 @@ const taskDrawerOpen = ref(false)
 const hideShell = computed(() => Boolean(route.meta.hideShell))
 const simplified = computed(() => Boolean(route.meta.simplifiedHeader))
 const isStudioRail = computed(() => Boolean(route.meta.studioRail))
+const isCoveringOut = computed(
+  () => shellTransition.phase === 'covering' || shellTransition.phase === 'holding'
+)
+const welcomeDeparting = computed(
+  () => isCoveringOut.value && shellTransition.direction === 'enter-app'
+)
+const appDeparting = computed(
+  () => isCoveringOut.value && shellTransition.direction === 'to-welcome'
+)
+const studioEntering = computed(() => shellTransition.studioEntering)
+const welcomeEntering = computed(() => shellTransition.welcomeEntering)
+const suppressStageAnim = computed(() => {
+  const currentKey = String(route.name ?? route.path)
+  return (
+    isCoveringOut.value ||
+    shellTransition.phase === 'revealing' ||
+    studioEntering.value ||
+    shellTransition.settledRouteKey === currentKey
+  )
+})
 
 // Route components may request private artwork during setup or mount.
 authStore.init()
@@ -93,6 +115,9 @@ if (showcase) {
         const target = pendingReturnPath
         pendingReturnPath = null
         if (target !== route.fullPath) {
+          if (route.path === '/') {
+            setShellTransitionIntent({})
+          }
           void router.push(target)
         }
       }
@@ -117,7 +142,16 @@ onMounted(() => {
 <template>
   <a href="#main-content" class="skip-link">跳到正文</a>
 
-  <div v-if="hideShell" id="main-content" class="welcome-shell" :class="{ 'has-preview': showcase }">
+  <div
+    v-if="hideShell"
+    id="main-content"
+    class="welcome-shell"
+    :class="{
+      'has-preview': showcase,
+      'shell-departing': welcomeDeparting,
+      'welcome-entering': welcomeEntering
+    }"
+  >
     <div v-if="showcase" class="preview-note">只读预览 · 示例数据，登录、支付和生成已停用</div>
     <RouterView />
   </div>
@@ -128,7 +162,9 @@ onMounted(() => {
     :class="{
       'has-sidebar': !simplified && !isStudioRail,
       'has-studio-rail': !simplified && isStudioRail,
-      'has-preview': showcase
+      'has-preview': showcase,
+      'shell-departing': appDeparting,
+      'studio-entering': studioEntering
     }"
   >
     <div v-if="showcase" class="preview-note">只读预览 · 示例数据，登录、支付和生成已停用</div>
@@ -136,7 +172,11 @@ onMounted(() => {
 
     <div id="main-content" class="app-main">
       <RouterView v-slot="{ Component, route: currentRoute }">
-        <div :key="String(currentRoute.name ?? currentRoute.path)" class="route-stage">
+        <div
+          :key="String(currentRoute.name ?? currentRoute.path)"
+          class="route-stage"
+          :class="{ 'vt-suppress-stage': suppressStageAnim }"
+        >
           <component :is="Component" />
         </div>
       </RouterView>
@@ -146,6 +186,7 @@ onMounted(() => {
     <TaskActivityDrawer :open="taskDrawerOpen" @close="taskDrawerOpen = false" />
   </div>
 
+  <ShellTransitionStage />
   <LoginModal v-if="!showcase" />
   <ToastStack />
 </template>
@@ -208,6 +249,52 @@ onMounted(() => {
   .route-stage {
     animation: route-enter 220ms var(--ease-out) both;
   }
+
+  .route-stage.vt-suppress-stage {
+    animation: none;
+  }
+
+  /* Spatial Zoom-Through: Welcome steps gently forward into the lens */
+  .welcome-shell {
+    transform-origin: center 44%;
+    transition:
+      transform 220ms cubic-bezier(0.32, 0, 0.2, 1),
+      filter 220ms cubic-bezier(0.32, 0, 0.2, 1);
+  }
+
+  .welcome-shell.shell-departing {
+    transform: scale(1.036);
+    filter: blur(2.5px);
+  }
+
+  /* Return to Welcome: whole gallery gently settles back from slight foreground */
+  .welcome-shell.welcome-entering {
+    animation: spatial-welcome-return 380ms var(--ease-out) backwards;
+  }
+
+  /* Leaving Workspace -> Welcome: main canvas gently steps back */
+  .app-shell.shell-departing .app-main {
+    transform-origin: center 35%;
+    transform: scale(0.978);
+    filter: blur(2px);
+    transition:
+      transform 210ms cubic-bezier(0.32, 0, 0.2, 1),
+      filter 210ms cubic-bezier(0.32, 0, 0.2, 1);
+  }
+
+  /* Unified Studio Camera Settle: whole workspace arrives intact (opacity 1, zero popcorn wave) */
+  .app-shell.studio-entering .app-main {
+    transform-origin: center 24%;
+    animation: spatial-studio-settle 390ms var(--ease-out) backwards;
+  }
+
+  .app-shell.studio-entering :deep(.light-sidebar) {
+    animation: spatial-sidebar-anchor 340ms var(--ease-out) backwards;
+  }
+
+  .app-shell.studio-entering :deep([data-vt-plaza-art] img) {
+    animation: spatial-art-focus 440ms var(--ease-out) backwards;
+  }
 }
 
 @keyframes route-enter {
@@ -218,6 +305,42 @@ onMounted(() => {
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes spatial-studio-settle {
+  from {
+    transform: scale(0.976);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes spatial-sidebar-anchor {
+  from {
+    transform: translate3d(-10px, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes spatial-art-focus {
+  from {
+    transform: scale(1.045);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes spatial-welcome-return {
+  from {
+    transform: scale(1.028);
+  }
+  to {
+    transform: scale(1);
   }
 }
 

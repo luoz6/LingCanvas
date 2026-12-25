@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { installShellViewTransitions } from '@/utils/viewTransition'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -159,3 +160,5 @@ router.afterEach((to) => {
   const label = (to.meta?.title as string) || '灵绘'
   document.title = to.name === 'welcome' ? '灵绘 LingCanvas · AI 视觉创作平台' : `${label} · 灵绘 LingCanvas`
 })
+
+installShellViewTransitions(router)

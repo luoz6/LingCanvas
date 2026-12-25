@@ -28,6 +28,7 @@ import { useCreditsStore } from '@/stores/credits'
 import { useInboxStore } from '@/stores/inbox'
 import { useUiStore } from '@/stores/ui'
 import { fetchOpsIdentity } from '@/api/ops'
+import { capturePointerOrigin, setShellTransitionIntent } from '@/utils/viewTransition'
 
 const emit = defineEmits<{ openTasks: [] }>()
 
@@ -168,6 +169,12 @@ function handleLoginClick(): void {
   uiStore.openLoginModal('登录后可查看模型报价、保存作品与收藏喜欢的画作。')
 }
 
+function handleReturnWelcome(event: MouseEvent): void {
+  setShellTransitionIntent({
+    origin: capturePointerOrigin(event)
+  })
+}
+
 function handleLogout(): void {
   authStore.logout()
   accountMenuOpen.value = false
@@ -215,6 +222,7 @@ onBeforeUnmount(() => {
     class="light-sidebar"
     :class="{ 'is-rail': isStudioRail }"
     :aria-label="isStudioRail ? '工作台快捷导航' : '主导航'"
+    data-vt-sidebar="app"
   >
     <RouterLink
       to="/plaza"
@@ -222,7 +230,7 @@ onBeforeUnmount(() => {
       :title="isStudioRail ? '返回发现广场' : undefined"
       aria-label="灵绘发现广场"
     >
-      <span class="brand-badge" aria-hidden="true">
+      <span class="brand-badge" data-vt-brand="app" aria-hidden="true">
         <img :src="'/mark.svg'" alt="" width="18" height="18" />
       </span>
       <span class="brand-wordmark">
@@ -269,7 +277,13 @@ onBeforeUnmount(() => {
     </nav>
 
     <div class="sidebar-bottom">
-      <RouterLink to="/" class="sidebar-link subtle" title="查看欢迎介绍页" aria-label="产品介绍">
+      <RouterLink
+        to="/"
+        class="sidebar-link subtle"
+        title="查看欢迎介绍页"
+        aria-label="产品介绍"
+        @click="handleReturnWelcome"
+      >
         <PhHouseSimple :size="17" />
         <span class="nav-text">产品介绍</span>
       </RouterLink>
@@ -301,7 +315,7 @@ onBeforeUnmount(() => {
   </aside>
 
   <!-- V2 Clean Context-Aware Top Utility Bar -->
-  <header class="topbar" :class="{ simplified, 'studio-top': isStudioRail }">
+  <header class="topbar" :class="{ simplified, 'studio-top': isStudioRail }" data-vt-topbar="app">
     <div class="topbar-inner">
       <div class="topbar-left">
         <button
@@ -321,7 +335,7 @@ onBeforeUnmount(() => {
           :class="{ 'mobile-brand-only': !simplified }"
           aria-label="灵绘发现广场"
         >
-          <span class="brand-badge" aria-hidden="true">
+          <span class="brand-badge" data-vt-brand="app" aria-hidden="true">
             <img :src="'/mark.svg'" alt="" width="18" height="18" />
           </span>
           <span class="brand-name">灵绘</span>

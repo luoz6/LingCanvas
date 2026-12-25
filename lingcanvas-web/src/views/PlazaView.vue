@@ -308,6 +308,7 @@ onScopeDispose(() => request?.abort())
       class="compose-hero"
       :style="{ '--wash': currentTopic.wash }"
       aria-label="快速灵感创作"
+      data-vt-plaza-hero
     >
       <div class="compose-copy">
         <div class="compose-heading-row">
@@ -410,7 +411,7 @@ onScopeDispose(() => request?.abort())
         </div>
       </div>
 
-      <div class="compose-art">
+      <div class="compose-art" data-vt-plaza-art>
         <img :src="currentTopic.cover" :alt="`${currentTopic.title} 参考图`" />
         <span class="art-overlay">{{ currentTopic.title }} · 参考图</span>
       </div>
@@ -430,7 +431,7 @@ onScopeDispose(() => request?.abort())
     </RouterLink>
 
     <!-- Clean V2 Gallery Section -->
-    <section class="feed-section" aria-label="从喜欢的画面开始">
+    <section class="feed-section" aria-label="从喜欢的画面开始" data-vt-plaza-feed>
       <div class="feed-bar">
         <h2 class="feed-heading">从喜欢的画面开始</h2>
         <div class="feed-seg-tabs" role="tablist" aria-label="浏览视图">
@@ -766,6 +767,8 @@ onScopeDispose(() => request?.abort())
   position: relative;
   isolation: isolate;
   min-height: 100%;
+  border-radius: 0 24px 24px 0;
+  overflow: hidden;
 }
 
 .compose-art img {
