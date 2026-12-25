@@ -20,16 +20,52 @@ interface AppPresentationMeta {
 
 const APP_META: Record<string, AppPresentationMeta> = {
   '101': {
-    fallbackCoverUrl: '/samples/illustration-sample.jpg',
+    fallbackCoverUrl: '/samples/styles/watercolor.webp',
     placeholderPrompt: '描述画面主体、环境光线与插画质感，例如：山间的晨光穿过薄雾，近处有一座红色小屋。',
-    examplePrompt: '山间的晨光穿过薄雾，近处有一座红色小屋，远处有松林与淡青色山脊，水彩插画质感。',
+    examplePrompt: '山间的晨光穿过薄雾，近处有一座红色小屋，远处有松林与淡青色山脊，透明水彩插画质感。',
     guidanceHint: '建议包含主体、环境与画风三个要素。'
   },
   '102': {
-    fallbackCoverUrl: '/samples/product-scene-sample.jpg',
+    fallbackCoverUrl: '/samples/styles/daylight.webp',
     placeholderPrompt: '描述商品外观、摆放表面与光线方向，例如：白色陶瓷杯放在胡桃木桌面，窗边侧光，背景干净。',
-    examplePrompt: '白色陶瓷杯放在胡桃木桌面，窗边自然侧光投下柔和阴影，浅米灰墙面背景干净克制。',
+    examplePrompt: '白色陶瓷杯放在浅米色石材台面，窗边自然侧光投下柔和树影，灰白肌理墙面背景干净克制。',
     guidanceHint: '建议明确商品材质、承托平面与光线方向。'
+  },
+  '103': {
+    fallbackCoverUrl: '/samples/styles/breeze.webp',
+    placeholderPrompt: '描述人物造型、光线与拍摄环境，例如：穿米白风衣的短发女性站在海边木栈道上，自然柔光。',
+    examplePrompt: '穿米白风衣的短发成年女性站在海边木栈道上，海风轻拂发丝，清透浅蓝日光人像写真，浅景深。',
+    guidanceHint: '建议说明人物穿搭、神态、景别与自然光方向。'
+  },
+  '104': {
+    fallbackCoverUrl: '/samples/styles/sunny.webp',
+    placeholderPrompt: '描述地貌景色、天气光线与构图远近，例如：群山环抱的碧蓝高山湖泊上，一叶白帆静静驶过。',
+    examplePrompt: '群山环抱的碧蓝高山湖泊上，一叶小帆船静静驶过，远处雪山与层叠白云在清澈晴空下倒映水面。',
+    guidanceHint: '建议点明核心景物、时段光线与远近层次。'
+  },
+  '105': {
+    fallbackCoverUrl: '/samples/styles/nordic.webp',
+    placeholderPrompt: '描述空间类型、布局材质与光线氛围，例如：北欧原木风明亮客厅，右侧落地窗，亚麻沙发居中。',
+    examplePrompt: '北欧原木风明亮客厅，浅橡木地板与低矮茶几，右侧落地窗洒入柔和阳光，米白亚麻沙发与绿植点缀。',
+    guidanceHint: '建议说明空间类型、主要材质与采光方向。'
+  },
+  '106': {
+    fallbackCoverUrl: '/samples/styles/clay.webp',
+    placeholderPrompt: '描述宠物种类、外形特征与趣味场景，例如：一只白胸小橘猫坐在春日微缩草地上好奇望向镜头。',
+    examplePrompt: '一只白胸小橘猫坐在开满雏菊的微缩花园中好奇望向镜头，手捏黏土手作质感，柔和糖果色自然布光。',
+    guidanceHint: '建议写出宠物品种、毛色特征、动作神态与质感风格。'
+  },
+  '107': {
+    fallbackCoverUrl: '/samples/styles/mineral.webp',
+    placeholderPrompt: '描述东方意境主体、山水层次与笔墨设色，例如：一只丹顶鹤展翅掠过青绿山水与蜿蜒溪谷。',
+    examplePrompt: '一只丹顶鹤展翅掠过层峦叠嶂的青绿山水与蜿蜒河流，石青石绿矿物颜料配细金线勾勒，流云留白。',
+    guidanceHint: '建议结合东方主体、山水意境与水墨/青绿/工笔技法。'
+  },
+  '108': {
+    fallbackCoverUrl: '/samples/styles/gloss.webp',
+    placeholderPrompt: '描述视觉主元素、材质光影与版式重心，例如：一颗温暖金橙色带环行星悬浮在深蓝几何山脊上方。',
+    examplePrompt: '一颗温润磨砂金橙色带环行星悬浮在深蓝几何山脉上方，高级立体雕塑质感，极简干净无文字视觉主图。',
+    guidanceHint: '建议突出核心视觉符号、材质反光与构图留白。'
   }
 }
 

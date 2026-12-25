@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   PhArrowRight,
@@ -9,6 +9,7 @@ import {
 } from '@phosphor-icons/vue'
 import CommunityGrid from '@/components/CommunityGrid.vue'
 import InspirationGallery from '@/components/InspirationGallery.vue'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import TemplateGallery from '@/components/TemplateGallery.vue'
 import { fetchCommunityPosts, type CommunityCard } from '@/api/community'
 import { useAuthStore } from '@/stores/auth'
@@ -27,6 +28,11 @@ interface TopicMeta {
   primary?: boolean
 }
 
+const creationModeOptions: StudioSelectOption[] = [
+  { value: 'multi', label: '多风格', description: '一次生成并对比多种画风' },
+  { value: 'single', label: '单图', description: '自由描述并精修单张画面' }
+]
+
 const TOPIC_PRESETS: TopicMeta[] = [
   {
     fallbackTemplateId: '1001',
@@ -39,7 +45,7 @@ const TOPIC_PRESETS: TopicMeta[] = [
   },
   {
     fallbackTemplateId: '1004',
-    fallbackAppId: '101',
+    fallbackAppId: '104',
     title: '风景壁纸',
     wash: '#eaf3f8',
     samplePrompt: '群山环抱的湖面上，一叶白帆驶过，远处山顶覆着薄雪。',
@@ -57,7 +63,7 @@ const TOPIC_PRESETS: TopicMeta[] = [
   },
   {
     fallbackTemplateId: '1003',
-    fallbackAppId: '101',
+    fallbackAppId: '103',
     title: '人像写真',
     wash: '#f1efea',
     samplePrompt: '穿米白风衣的短发成年女性，站在海边木栈道上。',
@@ -66,7 +72,7 @@ const TOPIC_PRESETS: TopicMeta[] = [
   },
   {
     fallbackTemplateId: '1005',
-    fallbackAppId: '101',
+    fallbackAppId: '105',
     title: '室内设计',
     wash: '#f3efe9',
     samplePrompt: '客厅朝南，落地窗旁放一张低矮的亚麻沙发。',
@@ -75,7 +81,7 @@ const TOPIC_PRESETS: TopicMeta[] = [
   },
   {
     fallbackTemplateId: '1006',
-    fallbackAppId: '101',
+    fallbackAppId: '106',
     title: '萌宠创作',
     wash: '#f4efe9',
     samplePrompt: '一只胸前有白毛的橘猫，正好奇地望着镜头。',
@@ -83,7 +89,7 @@ const TOPIC_PRESETS: TopicMeta[] = [
   },
   {
     fallbackTemplateId: '1007',
-    fallbackAppId: '101',
+    fallbackAppId: '107',
     title: '国风艺术',
     wash: '#ebefec',
     samplePrompt: '群山间一只丹顶鹤掠过河面，水面泛起涟漪。',
@@ -91,7 +97,7 @@ const TOPIC_PRESETS: TopicMeta[] = [
   },
   {
     fallbackTemplateId: '1008',
-    fallbackAppId: '101',
+    fallbackAppId: '108',
     title: '创意海报',
     wash: '#f7eee9',
     samplePrompt: '带环行星从地平线升起，山脊的轮廓被照亮。',
@@ -140,9 +146,10 @@ const resolvedTopics = computed<ResolvedTopic[]>(() =>
     const primaryField = live?.fields.find((f) => f.key === 'subject') ?? live?.fields[0]
     const recKey = live?.recommended?.[0]
     const recImage = recKey ? live?.styles.find((s) => s.key === recKey)?.image : undefined
+    const matchedApp = catalogStore.tools.find((a) => a.title === preset.title)
     return {
       templateId: live?.templateId ?? preset.fallbackTemplateId,
-      appId: live?.appId ?? preset.fallbackAppId,
+      appId: matchedApp?.appId ?? preset.fallbackAppId,
       title: live?.title ?? preset.title,
       wash: preset.wash,
       samplePrompt: preset.samplePrompt,
@@ -272,10 +279,18 @@ function updateLikeCount(id: string, count: number): void {
 watch(() => route.query.topic, applyTopicFromQuery, { immediate: true })
 watch(() => catalogStore.templates, applyTopicFromQuery)
 
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && moreTopicsOpen.value) {
+    moreTopicsOpen.value = false
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', onWindowKeydown)
   void catalogStore.loadTemplates()
   void loadFeaturedWorks()
 })
+onBeforeUnmount(() => window.removeEventListener('keydown', onWindowKeydown))
 onScopeDispose(() => request?.abort())
 </script>
 
@@ -321,10 +336,15 @@ onScopeDispose(() => request?.abort())
           <div class="composer-toolbar">
             <div class="composer-left">
               <label for="plaza-mode" class="sr-only">创作方式</label>
-              <select id="plaza-mode" v-model="creationMode" class="mode-select">
-                <option value="multi">多风格</option>
-                <option value="single">单图</option>
-              </select>
+              <StudioSelect
+                id="plaza-mode"
+                v-model="creationMode"
+                :options="creationModeOptions"
+                size="pill"
+                :block="false"
+                :menu-min-width="216"
+                aria-label="创作方式"
+              />
               <button
                 type="button"
                 class="idea-btn"
@@ -627,41 +647,41 @@ onScopeDispose(() => request?.abort())
 .composer-left {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   flex-wrap: wrap;
-}
-
-.mode-select {
-  width: auto;
-  height: 36px;
-  padding: 0 11px;
-  border-radius: 9px;
-  border: 0;
-  background: #f5f5f5;
-  color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 550;
-  cursor: pointer;
 }
 
 .idea-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 36px;
-  padding: 0 11px;
-  border-radius: 9px;
-  border: 0;
-  background: #f5f5f5;
+  min-height: 33px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--btn-surface-border);
+  background: var(--btn-surface-bg);
   color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 550;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+  font-size: 12.5px;
+  font-weight: 560;
+  box-shadow: var(--btn-surface-shadow);
+  transition:
+    background 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out),
+    transform 130ms var(--ease-out);
 }
 
 .idea-btn:hover {
-  background: #ebebeb;
+  background: var(--btn-surface-bg-hover);
+  border-color: var(--btn-surface-border-hover);
   color: var(--text-primary);
+  box-shadow: var(--btn-surface-shadow-hover);
+  transform: translateY(-0.5px);
+}
+
+.idea-btn:active {
+  transform: translateY(0.5px) scale(0.98);
 }
 
 .composer-submit-btn {
@@ -714,19 +734,31 @@ onScopeDispose(() => request?.abort())
   gap: 4px;
   padding: 6px 12px;
   border-radius: 30px;
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
   color: #575553;
   font-size: 13px;
-  font-weight: 500;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+  font-weight: 520;
+  transition:
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out),
+    transform 130ms var(--ease-out);
 }
 
-.topic-pill:hover,
+.topic-pill:hover {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(24, 24, 27, 0.08);
+  color: var(--text-primary);
+}
+
 .topic-pill[aria-pressed='true'] {
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(24, 24, 27, 0.09);
   color: var(--text-primary);
   font-weight: 600;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.07);
 }
 
 /* Right 34% Soft-Blended Reference Art */
@@ -845,20 +877,22 @@ onScopeDispose(() => request?.abort())
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  padding: 4px;
-  border-radius: 12px;
-  background: #f2f2f2;
+  padding: 3px;
+  border-radius: 11px;
+  background: #f1f1ef;
+  border: 1px solid rgba(24, 24, 27, 0.05);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.045);
 }
 
 .seg-tab {
   padding: 7px 14px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 8.5px;
   background: transparent;
   color: #60626a;
   font-size: 13px;
-  font-weight: 550;
-  transition: background-color var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
+  font-weight: 540;
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
 }
 
 .seg-tab:hover {
@@ -868,8 +902,10 @@ onScopeDispose(() => request?.abort())
 .seg-tab[aria-selected='true'] {
   background: #ffffff;
   color: var(--text-primary);
-  font-weight: 650;
-  box-shadow: 0 1px 4px rgba(24, 24, 27, 0.1);
+  font-weight: 620;
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.1),
+    0 0 0 0.5px rgba(24, 24, 27, 0.06);
 }
 
 /* More Topics Modal */

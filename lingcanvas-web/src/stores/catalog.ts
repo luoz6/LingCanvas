@@ -38,8 +38,14 @@ export const useCatalogStore = defineStore('catalog', () => {
   const clockMs = ref(Date.now())
 
   const tools = computed(() => applications.value.length ? applications.value : [
-    enrichApplication({ appId: '101', title: '灵感插画', description: '从一句描述开始创作插画', modelIds: ['301'], cover: null }),
-    enrichApplication({ appId: '102', title: '商品场景', description: '为商品构思不同展示场景', modelIds: ['301'], cover: null })
+    enrichApplication({ appId: '101', title: '灵感插画', description: '从一句描述开始创作插画', modelIds: ['301'], cover: '/samples/styles/watercolor.webp' }),
+    enrichApplication({ appId: '102', title: '商品场景', description: '为商品构思不同展示场景', modelIds: ['301'], cover: '/samples/styles/daylight.webp' }),
+    enrichApplication({ appId: '103', title: '人像写真', description: '定格自然光线与胶片神态', modelIds: ['301'], cover: '/samples/styles/breeze.webp' }),
+    enrichApplication({ appId: '104', title: '风景壁纸', description: '构建辽阔山海与治愈光影', modelIds: ['301'], cover: '/samples/styles/sunny.webp' }),
+    enrichApplication({ appId: '105', title: '室内设计', description: '探索空间布局、材质与陈设氛围', modelIds: ['301'], cover: '/samples/styles/nordic.webp' }),
+    enrichApplication({ appId: '106', title: '萌宠创作', description: '捕捉毛孩子的可爱神态与奇趣造型', modelIds: ['301'], cover: '/samples/styles/clay.webp' }),
+    enrichApplication({ appId: '107', title: '国风艺术', description: '融合水墨留白、青绿山水与东方意境', modelIds: ['301'], cover: '/samples/styles/mineral.webp' }),
+    enrichApplication({ appId: '108', title: '创意海报', description: '打造高识别度视觉主图与立体海报', modelIds: ['301'], cover: '/samples/styles/gloss.webp' })
   ])
 
   const packagesById = computed<Record<string, CreditPackageViewModel>>(() => {

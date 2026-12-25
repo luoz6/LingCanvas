@@ -4,7 +4,6 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   PhArrowRight,
   PhArrowsOutSimple,
-  PhCaretDown,
   PhCheck,
   PhImageSquare,
   PhMinus,
@@ -33,6 +32,7 @@ import { formatApiErrorMessage } from '@/utils/errorMap'
 import { createIdempotencyKey, formatBatchDisplayTitle } from '@/utils/format'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import RoutingPolicyField from '@/components/RoutingPolicyField.vue'
+import StudioSelect, { type StudioSelectOption } from '@/components/StudioSelect.vue'
 import type { RoutingPolicy } from '@/types/api'
 import { availableRoutingPolicy, routingLabels, routingSelection } from '@/utils/routing'
 
@@ -73,9 +73,32 @@ const retryAt = ref(0)
 const previewStyleKey = ref<string>('')
 const zoom = ref(100)
 const lightboxOpen = ref(false)
-const themeMenuOpen = ref(false)
-const themeMenuRef = ref<HTMLElement | null>(null)
 const extrasOpen = ref(false)
+
+const themeSelectOptions = computed<StudioSelectOption[]>(() =>
+  allTemplates.value.map((item) => ({
+    value: item.templateId,
+    label: item.title,
+    thumb: item.cover,
+    badge: `${item.styles.length} 风格`
+  }))
+)
+
+const modelSelectOptions = computed<StudioSelectOption[]>(() => {
+  const opts: StudioSelectOption[] = []
+  if (modelId.value && !selectedModel.value) {
+    opts.push({ value: modelId.value, label: '所选模型已失效', disabled: true })
+  }
+  for (const model of models.value) {
+    opts.push({
+      value: model.modelId,
+      label: model.mode === 'DEMO' ? '本地演示' : '万相试用',
+      badge: `最多 ${model.maxBatchSize} 张`,
+      description: model.mode === 'DEMO' ? '快速演示生成，用于预览多风格对比流程' : '万相模型实拍与艺术生图'
+    })
+  }
+  return opts
+})
 
 // Topbar studio modals ("找灵感" & "最近创作")
 const ideasSelectedId = ref<string>('')
@@ -178,6 +201,27 @@ function previewStyleOnly(key: string): void {
   zoom.value = 100
 }
 
+function toggleStyleSelection(key: string): void {
+  if (styles.value.includes(key)) {
+    styles.value = styles.value.filter((k) => k !== key)
+    return
+  }
+  if (styles.value.length >= maxStyles.value) {
+    ui.pushToast(`当前模型每批最多选择 ${maxStyles.value} 种画风`, 'neutral')
+    return
+  }
+  styles.value = [...styles.value, key]
+}
+
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  if (lightboxOpen.value) {
+    lightboxOpen.value = false
+  } else if (ui.studioModal === 'ideas' || ui.studioModal === 'recent') {
+    ui.closeStudioModal()
+  }
+}
+
 function clearPreview(): void {
   previewRequest?.abort()
   preview.value = undefined
@@ -213,7 +257,6 @@ function persistCurrentTemplateDraft(): void {
 }
 
 function switchTemplate(targetId: string): void {
-  themeMenuOpen.value = false
   if (targetId === props.templateId) return
   persistCurrentTemplateDraft()
   void router.push({ path: '/create', query: { templateId: targetId } })
@@ -593,12 +636,6 @@ function confirmBatch(): void {
   void sendPending(false)
 }
 
-function onOutsideClick(event: MouseEvent): void {
-  if (themeMenuRef.value && !themeMenuRef.value.contains(event.target as Node)) {
-    themeMenuOpen.value = false
-  }
-}
-
 watch(styles, (next, prev) => {
   const added = next.find((key) => !prev?.includes(key))
   if (added) previewStyleKey.value = added
@@ -653,11 +690,11 @@ watch(
 
 onMounted(() => {
   auth.init()
-  document.addEventListener('click', onOutsideClick)
+  window.addEventListener('keydown', onWindowKeydown)
   void checkPending()
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('click', onOutsideClick)
+  window.removeEventListener('keydown', onWindowKeydown)
 })
 onScopeDispose(() => {
   templateRequest?.abort()
@@ -727,7 +764,19 @@ onScopeDispose(() => {
               :alt="activeStageStyle?.description || template.example.description"
               :style="{ transform: `scale(${zoom / 100})` }"
             />
-            <span class="stage-badge">{{ stageCaption }}</span>
+            <button
+              v-if="activeStageStyle"
+              type="button"
+              class="stage-badge"
+              :class="{ picked: isStageStyleSelected }"
+              :title="isStageStyleSelected ? '点击移出本次生成' : '点击加入本次生成'"
+              @click="toggleStyleSelection(activeStageStyle.key)"
+            >
+              <PhCheck v-if="isStageStyleSelected" :size="13" weight="bold" aria-hidden="true" />
+              <PhPlus v-else :size="13" weight="bold" aria-hidden="true" />
+              <span>{{ activeStageStyle.label }} · {{ isStageStyleSelected ? '已选入生成' : '加入生成' }}</span>
+            </button>
+            <span v-else class="stage-badge">{{ stageCaption }}</span>
           </div>
           <div v-else class="stage-picture stage-empty">
             <span>{{ template.title }}</span>
@@ -740,6 +789,14 @@ onScopeDispose(() => {
             <figure v-for="s in selectedStyles" :key="s.key" class="selected-ref-chip" @click="previewStyleOnly(s.key)">
               <img :src="s.image" :alt="s.description" />
               <figcaption>{{ s.label }}</figcaption>
+              <button
+                type="button"
+                class="chip-remove-btn"
+                :aria-label="`移除 ${s.label}`"
+                @click.stop="toggleStyleSelection(s.key)"
+              >
+                <PhX :size="11" weight="bold" aria-hidden="true" />
+              </button>
             </figure>
           </div>
 
@@ -754,7 +811,7 @@ onScopeDispose(() => {
               :aria-label="`预览 ${style.label}`"
               @click="previewStyleOnly(style.key)"
             >
-              <img v-if="style.image" :src="style.image" :alt="style.label" loading="lazy" />
+              <img v-if="style.image" :src="style.image" :alt="style.label" decoding="async" />
               <span v-else class="film-text">{{ style.label }}</span>
               <span v-if="styles.includes(style.key)" class="film-checked-dot" aria-hidden="true" />
             </button>
@@ -766,39 +823,29 @@ onScopeDispose(() => {
       <aside class="studio-inspector">
         <div class="inspector-scroll">
           <nav class="mode-tabs" aria-label="创作方式">
-            <RouterLink to="/create" class="mode-tab">单图</RouterLink>
+            <RouterLink
+              :to="{ path: '/create', query: { app: ({ '1001': '102', '1002': '101', '1003': '103', '1004': '104', '1005': '105', '1006': '106', '1007': '107', '1008': '108' } as Record<string, string>)[template.templateId] || template.appId || '101' } }"
+              class="mode-tab"
+            >
+              单图
+            </RouterLink>
             <strong class="mode-tab active">多风格</strong>
           </nav>
 
-          <!-- Compact Single-Row Theme Dropdown (replaces tall 8-pill wall; avoids native <select> before #template-model) -->
-          <div v-if="allTemplates.length > 1" ref="themeMenuRef" class="theme-row">
+          <!-- Compact Single-Row Theme Dropdown (nativeSelect=false keeps #template-model as first <select> for batch.spec.ts) -->
+          <div v-if="allTemplates.length > 1" class="theme-row">
             <span class="theme-label">创作主题</span>
-            <div class="theme-dropdown-wrap">
-              <button
-                type="button"
-                class="theme-trigger"
-                aria-haspopup="listbox"
-                :aria-expanded="themeMenuOpen"
-                @click="themeMenuOpen = !themeMenuOpen"
-              >
-                <span>{{ template.title }}</span>
-                <PhCaretDown :size="13" aria-hidden="true" />
-              </button>
-              <div v-if="themeMenuOpen" class="theme-menu" role="listbox" aria-label="切换模板主题">
-                <button
-                  v-for="item in allTemplates"
-                  :key="item.templateId"
-                  type="button"
-                  role="option"
-                  class="theme-option"
-                  :aria-selected="item.templateId === template.templateId"
-                  @click="switchTemplate(item.templateId)"
-                >
-                  <span>{{ item.title }}</span>
-                  <PhCheck v-if="item.templateId === template.templateId" :size="14" weight="bold" />
-                </button>
-              </div>
-            </div>
+            <StudioSelect
+              :model-value="template.templateId"
+              :options="themeSelectOptions"
+              :native-select="false"
+              :block="false"
+              size="sm"
+              align="right"
+              :menu-min-width="224"
+              aria-label="切换模板主题"
+              @change="switchTemplate"
+            />
           </div>
 
           <!-- Primary Prompt Field + Collapsed Optional Secondary Fields -->
@@ -905,7 +952,7 @@ onScopeDispose(() => {
                     :value="style.key"
                     :disabled="!styles.includes(style.key) && styles.length >= maxStyles"
                   />
-                  <img v-if="style.image" :src="style.image" alt="" loading="lazy" />
+                  <img v-if="style.image" :src="style.image" alt="" decoding="async" />
                   <strong>{{ style.label }}</strong>
                 </label>
               </div>
@@ -933,13 +980,15 @@ onScopeDispose(() => {
                 </button>
               </div>
               <p v-else-if="!models.length" role="status" class="status-text">当前没有可用模型。</p>
-              <select v-else id="template-model" v-model="modelId" required>
-                <option value="" disabled>请选择生成模型</option>
-                <option v-if="modelId && !selectedModel" :value="modelId" disabled>所选模型已失效</option>
-                <option v-for="model in models" :key="model.modelId" :value="model.modelId">
-                  {{ model.mode === 'DEMO' ? '本地演示' : '万相试用' }} · 最多 {{ model.maxBatchSize }} 张
-                </option>
-              </select>
+              <StudioSelect
+                v-else
+                id="template-model"
+                v-model="modelId"
+                :options="modelSelectOptions"
+                placeholder="请选择生成模型"
+                aria-label="生成模型"
+                required
+              />
             </div>
 
             <RoutingPolicyField
@@ -1034,7 +1083,7 @@ onScopeDispose(() => {
               class="btn btn-primary btn-lg btn-block"
               @click="ui.openLoginModal('登录后查看账号可用模型和报价。', undefined, { keepRoute: true })"
             >
-              登录后预览
+              登录后预览报价并生成
             </button>
             <template v-else>
               <button
@@ -1199,7 +1248,12 @@ onScopeDispose(() => {
                 <img :src="stageImageSrc || template.cover" :alt="template.title" />
                 <span class="recent-copy">
                   <strong>{{ template.title }} · 当前画布</strong>
-                  <small>{{ (primaryField && fields[primaryField.key]) || '空白画布' }}</small>
+                  <small>
+                    {{
+                      (primaryField && fields[primaryField.key]?.trim()) ||
+                      (styles.length ? `已选 ${styles.length} 种画风 · 待填写描述` : '空白画布')
+                    }}
+                  </small>
                 </span>
                 <PhPaintBrushBroad :size="16" />
               </button>
@@ -1333,38 +1387,49 @@ onScopeDispose(() => {
   display: inline-flex;
   align-items: center;
   padding: 3px;
-  background: var(--bg-surface);
-  border-radius: 12px;
-  box-shadow: 0 2px 8px rgba(24, 33, 24, 0.06);
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(24, 24, 27, 0.09);
+  border-radius: 11px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 2px 10px rgba(15, 23, 42, 0.07);
 }
 
 .zoom-cap-btn,
 .zoom-cap-scale {
-  min-height: 31px;
+  min-height: 29px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 8px;
   background: transparent;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color var(--transition-fast);
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 120ms var(--ease-out);
 }
 
 .zoom-cap-btn {
-  width: 32px;
+  width: 30px;
 }
 
 .zoom-cap-scale {
   padding: 0 8px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 .zoom-cap-btn:hover:not(:disabled),
 .zoom-cap-scale:hover {
-  background: #eeefef;
+  background: rgba(24, 24, 27, 0.06);
+  color: var(--text-primary);
+}
+
+.zoom-cap-btn:active:not(:disabled),
+.zoom-cap-scale:active {
+  transform: scale(0.95);
 }
 
 .zoom-cap-btn:disabled {
@@ -1420,29 +1485,71 @@ onScopeDispose(() => {
   color: var(--text-muted);
 }
 
-/* V2 Bottom-Center Frosted Stage Pill */
+/* V2 Bottom-Center Interactive Stage Pill */
 .stage-badge {
   position: absolute;
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
-  padding: 6px 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 14px;
   border-radius: 30px;
+  border: 1px solid rgba(24, 24, 27, 0.11);
   background: rgba(255, 255, 255, 0.94);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 580;
+  letter-spacing: 0.01em;
   white-space: nowrap;
-  box-shadow: 0 2px 10px rgba(24, 24, 27, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 6px 18px rgba(15, 23, 42, 0.14);
+  transition:
+    background 160ms var(--ease-out),
+    border-color 160ms var(--ease-out),
+    color 160ms var(--ease-out),
+    box-shadow 160ms var(--ease-out),
+    transform 150ms var(--ease-out);
+}
+
+button.stage-badge:hover {
+  background: #ffffff;
+  border-color: rgba(24, 24, 27, 0.18);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 8px 22px rgba(15, 23, 42, 0.18);
+  transform: translateX(-50%) translateY(-1px);
+}
+
+button.stage-badge:active {
+  transform: translateX(-50%) translateY(0.5px) scale(0.98);
+}
+
+button.stage-badge.picked {
+  background: var(--btn-primary-bg);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 8px 22px rgba(9, 9, 11, 0.28);
+}
+
+button.stage-badge.picked:hover {
+  background: var(--btn-primary-bg-hover);
 }
 
 /* Bottom Filmstrip */
 .stage-bottom {
-  padding: 8px 20px 14px;
+  padding: 6px 20px 14px;
   display: grid;
   gap: 8px;
   justify-items: center;
+  min-width: 0;
+  width: 100%;
 }
 
 .references {
@@ -1458,11 +1565,16 @@ onScopeDispose(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 9px 2px 3px;
+  padding: 2px 5px 2px 3px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   border: 1px solid var(--border-default);
   cursor: pointer;
+  transition: border-color var(--transition-fast);
+}
+
+.selected-ref-chip:hover {
+  border-color: var(--border-strong);
 }
 
 .selected-ref-chip img {
@@ -1470,6 +1582,7 @@ onScopeDispose(() => {
   height: 20px;
   border-radius: 50%;
   object-fit: cover;
+  background: var(--bg-subtle);
 }
 
 .selected-ref-chip figcaption {
@@ -1478,28 +1591,56 @@ onScopeDispose(() => {
   color: var(--text-primary);
 }
 
+.chip-remove-btn {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.chip-remove-btn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
 .filmstrip {
   display: flex;
-  justify-content: center;
+  justify-content: safe center;
   align-items: center;
-  gap: 9px;
-  flex-wrap: wrap;
+  gap: 8px;
+  flex-wrap: nowrap;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 3px 4px;
+  scrollbar-width: none;
+}
+
+.filmstrip::-webkit-scrollbar {
+  display: none;
 }
 
 .film-thumb {
   position: relative;
-  width: 58px;
-  height: 58px;
+  flex: 0 0 auto;
+  width: clamp(46px, 4.3vw, 56px);
+  height: clamp(46px, 4.3vw, 56px);
   padding: 3px;
   border-radius: 10px;
   border: 0;
   background: transparent;
   opacity: 0.88;
-  transition: opacity var(--transition-fast), outline-color var(--transition-fast);
+  transition: opacity var(--transition-fast), outline-color var(--transition-fast), transform var(--transition-fast);
 }
 
 .film-thumb:hover {
   opacity: 1;
+  transform: translateY(-1px);
 }
 
 .film-thumb[aria-pressed='true'] {
@@ -1512,6 +1653,7 @@ onScopeDispose(() => {
   height: 100%;
   border-radius: 7px;
   object-fit: cover;
+  background: var(--bg-subtle);
 }
 
 .film-text {
@@ -1541,6 +1683,38 @@ onScopeDispose(() => {
   min-width: 0;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .studio-inspector {
+    animation: studio-inspector-in 260ms var(--ease-out) both;
+  }
+
+  .stage-picture {
+    animation: studio-stage-in 280ms var(--ease-out) both;
+  }
+}
+
+@keyframes studio-inspector-in {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes studio-stage-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .inspector-scroll {
   padding: 16px 20px 14px;
   display: flex;
@@ -1556,21 +1730,23 @@ onScopeDispose(() => {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 3px;
-  padding: 4px;
-  border-radius: 12px;
-  background: #f2f2f2;
+  padding: 3px;
+  border-radius: 11px;
+  background: #f1f1ef;
+  border: 1px solid rgba(24, 24, 27, 0.05);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.045);
 }
 
 .mode-tab {
   min-height: 32px;
-  border-radius: 9px;
+  border-radius: 8.5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 540;
   color: #60626a;
-  transition: color var(--transition-fast), background-color var(--transition-fast);
+  transition: color 150ms var(--ease-out), background-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
 }
 
 .mode-tab:hover {
@@ -1580,8 +1756,10 @@ onScopeDispose(() => {
 .mode-tab.active {
   background: #ffffff;
   color: var(--text-primary);
-  font-weight: 650;
-  box-shadow: 0 1px 4px rgba(24, 24, 27, 0.1);
+  font-weight: 620;
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.1),
+    0 0 0 0.5px rgba(24, 24, 27, 0.06);
 }
 
 /* Compact Single-Row Theme Selector */
@@ -1594,70 +1772,10 @@ onScopeDispose(() => {
 
 .theme-label {
   font-size: 13.5px;
-  font-weight: 650;
+  font-weight: 620;
   color: var(--text-primary);
-}
-
-.theme-dropdown-wrap {
-  position: relative;
-}
-
-.theme-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid #dedede;
-  background: #ffffff;
-  color: var(--text-primary);
-  font-size: 13px;
-  font-weight: 550;
-}
-
-.theme-trigger:hover {
-  border-color: var(--border-strong);
-  background: #fafafa;
-}
-
-.theme-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  width: 176px;
-  padding: 5px;
-  border-radius: 12px;
-  background: #ffffff;
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-modal);
-  z-index: 25;
-  display: grid;
-  gap: 2px;
-}
-
-.theme-option {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 7px 10px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  text-align: left;
-}
-
-.theme-option:hover {
-  background: var(--bg-subtle);
-  color: var(--text-primary);
-}
-
-.theme-option[aria-selected='true'] {
-  background: #f2f2f1;
-  color: var(--text-primary);
-  font-weight: 650;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .inspector-section {
@@ -1710,7 +1828,7 @@ onScopeDispose(() => {
   color: var(--text-primary);
   font-size: 13.5px;
   line-height: 1.5;
-  resize: vertical;
+  resize: none;
 }
 
 .field textarea:focus,
@@ -1791,12 +1909,15 @@ onScopeDispose(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  border: 0;
+  min-height: 26px;
+  border: 1px solid transparent;
+  border-radius: 7px;
   background: transparent;
-  padding: 2px 3px;
-  color: #565961;
-  font-size: 12.5px;
+  padding: 0 7px;
+  color: var(--text-secondary);
+  font-size: 12px;
   font-weight: 550;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
 .text-link.muted {
@@ -1804,9 +1925,10 @@ onScopeDispose(() => {
 }
 
 .text-link:hover {
+  background: rgba(24, 24, 27, 0.05);
+  border-color: rgba(24, 24, 27, 0.07);
   color: var(--text-primary);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  text-decoration: none;
 }
 
 .styles {
@@ -1875,6 +1997,7 @@ onScopeDispose(() => {
   width: 100%;
   aspect-ratio: 1.2;
   object-fit: cover;
+  background: var(--bg-subtle);
 }
 
 .style-choice strong {
