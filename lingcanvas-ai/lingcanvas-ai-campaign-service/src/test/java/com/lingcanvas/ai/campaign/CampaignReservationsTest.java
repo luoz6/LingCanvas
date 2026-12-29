@@ -220,19 +220,21 @@ class CampaignReservationsTest {
         // Multi-page (140 > 2 * 64): 20 urgent PAID + 110 ordinary PENDING_PAYMENT + 10 ordinary CLOSED -> 3 batches (64, 64, 12).
         int total=140;
         db.update("UPDATE campaign SET total=?,available=? WHERE campaign_id=?",total,total,campaign);
-        var expectedViews=new java.util.HashMap<String,OrderView>();
+        var expectedItems=new java.util.HashMap<String,BatchOrderItem>();
         var paidRes=new ArrayList<Long>();
         var pendingRes=new ArrayList<Long>();
         var closedRes=new ArrayList<Long>();
         for (int i=0;i<total;i++) {
-            var accepted=purchases.submit(5000+i,"multi-"+i,quote);
+            long uid=5000L+i;
+            var accepted=purchases.submit(uid,"multi-"+i,quote);
             String purchaseNo=accepted.purchaseNo();
             String resStr=reservation(purchaseNo);
             long resId=id(resStr);
             String orderNo=newId();
             if (i<20) {
                 paidRes.add(resId);
-                expectedViews.put(purchaseNo,new OrderView(orderNo,"PAID","GRANTED",null,45,20,resStr));
+                expectedItems.put(purchaseNo,new BatchOrderItem(purchaseNo,Long.toString(uid),BatchOrderItem.FOUND,
+                        new OrderView(orderNo,"PAID","GRANTED",null,45,20,resStr)));
                 db.update("""
                         UPDATE campaign_reservation
                            SET next_check_at=TIMESTAMPADD(SECOND,?,'2000-01-01 00:00:00'),
@@ -241,7 +243,8 @@ class CampaignReservationsTest {
                         """,i,id(orderNo),resId);
             } else if (i<130) {
                 pendingRes.add(resId);
-                expectedViews.put(purchaseNo,new OrderView(orderNo,"PENDING_PAYMENT","NONE",null,45,20,resStr));
+                expectedItems.put(purchaseNo,new BatchOrderItem(purchaseNo,Long.toString(uid),BatchOrderItem.FOUND,
+                        new OrderView(orderNo,"PENDING_PAYMENT","NONE",null,45,20,resStr)));
                 db.update("""
                         UPDATE campaign_reservation
                            SET next_check_at=TIMESTAMPADD(SECOND,?,'2000-01-01 00:01:00')
@@ -249,7 +252,8 @@ class CampaignReservationsTest {
                         """,i-20,resId);
             } else {
                 closedRes.add(resId);
-                expectedViews.put(purchaseNo,new OrderView(orderNo,"CLOSED","NONE",null,45,20,resStr));
+                expectedItems.put(purchaseNo,new BatchOrderItem(purchaseNo,Long.toString(uid),BatchOrderItem.FOUND,
+                        new OrderView(orderNo,"CLOSED","NONE",null,45,20,resStr)));
                 db.update("""
                         UPDATE campaign_reservation
                            SET next_check_at=TIMESTAMPADD(SECOND,?,'2000-01-01 00:05:00')
@@ -258,20 +262,20 @@ class CampaignReservationsTest {
             }
         }
         var batchSizes=new ArrayList<Integer>();
-        when(orders.lookupBatch(anyList())).thenAnswer(invocation -> {
+        when(orders.lookupBatchV2(anyList())).thenAnswer(invocation -> {
             @SuppressWarnings("unchecked")
             var requested=(java.util.List<String>) invocation.getArgument(0);
             batchSizes.add(requested.size());
-            var page=new java.util.HashMap<String,OrderView>(requested.size()*2);
+            var page=new java.util.LinkedHashMap<String,BatchOrderItem>(requested.size()*2);
             for (String p : requested) {
-                if (expectedViews.containsKey(p)) page.put(p,expectedViews.get(p));
+                page.put(p,expectedItems.getOrDefault(p,new BatchOrderItem(p,null,BatchOrderItem.NOT_FOUND,null)));
             }
-            return new CampaignOrders.BatchOrders(page);
+            return new CampaignOrders.BatchOrdersV2(page);
         });
 
         recovery.scan();
 
-        // Explicit batch lookup path verification: 64 + 64 + 12 = 140, zero fallback to single lookup().
+        // Explicit batch lookup v2 path verification: 64 + 64 + 12 = 140, zero fallback to single lookup().
         assertEquals(java.util.List.of(64,64,12),batchSizes);
         verify(orders,never()).lookup(anyString(),anyLong());
 
@@ -285,7 +289,7 @@ class CampaignReservationsTest {
                 "SELECT COUNT(*) FROM campaign_reservation WHERE campaign_id=? AND status='RELEASED' AND order_no IS NOT NULL",
                 Integer.class,campaign));
         assertEquals(10,available());
-        assertEquals(3.0,meters.get("lingcanvas.campaign.recovery.rpc").tag("path","batch").tag("outcome","ok").counter().count());
+        assertEquals(3.0,meters.get("lingcanvas.campaign.recovery.rpc").tag("path","batch_v2").tag("outcome","ok").counter().count());
     }
 
     @Test

@@ -77,9 +77,9 @@
 
 | 任务 | 实施内容 | 本地完成条件及交付物 |
 |---|---|---|
-| [ ] D01 | 先在 Order 新增内部 batch-lookup-v2 和 BatchOrderItem，查出 user_id。再切换 CampaignOrders。保留原接口及 OrderView。校验用户、购买号、预占、金额、算力和已有订单号 | 区分显式 NOT_FOUND、缺项、重复、归属不符和调用失败。错误归属不绑定，超时不释放。验证新旧版本组合、受限单查回退与单批结果一致 |
-| [ ] D02 | 保留 64 条批量。终态待核实、普通未绑、已绑复查初始按 25% / 50% / 25% 分配，可借用空余。依方案第 6 节，在 SET 内按 claimedUntil 条件改期，不将其作为首次绑单的 WHERE 条件 | 未绑优先但三类都能推进。多实例跳过已锁记录后能继续取数。已绑保留 `next_check_at`，避免覆盖并发终态安排，确认售出或释放才停止复查 |
-| [ ] D03 | 用可控时钟验证待支付、关单中和漏消息。首次试用 5 分钟与到期后 30 秒取较早值，过期后有界退避 | F08 通过。按类别输出存量、到期量、最老逾期、RPC 数、扫描周期和重试量。提供容量计算表，实测数据留给 H 填写 |
+| [x] D01 | 先在 Order 新增内部 `/internal/orders/batch-lookup-v2` 和 `Trade.BatchOrderItem`，查出 `user_id`。再切换 `CampaignOrders.lookupBatchV2`。保留原 `/internal/orders/batch-lookup` 及 `OrderView`。校验用户、购买号、预占、金额、算力、配额和已有订单号 | 区分显式 `NOT_FOUND`、缺项、重复、归属不符（`ORDER_OWNER_MISMATCH`）和调用失败。错误归属不绑定，超时不释放。`OrderBatchLookupV2Test`(2/2)、`CampaignOrdersBatchV2ProtocolTest`(3/3)、`ReservationRecoveryStageDTest` 验证新旧版本组合（404/405/501 受限单查回退）与单批配额/绑单结果一致 |
+| [x] D02 | 保留 64 条批量。新增幂等覆盖索引 [40-reservation-recovery-kind-index.sql](../sql/ai/40-reservation-recovery-kind-index.sql)（`recovery_kind` 虚拟列），终态待核实、普通未绑、已绑复查按 25%(16) / 50%(32) / 25%(16) 分配并可借用空余。按方案第 6 节在 `SET` 内按 `claimedUntil` 条件改期、不将其作为首次绑单 `WHERE` 条件，`bindBatch` 加 `FORCE INDEX (PRIMARY)` 与 `FOR UPDATE OF r` 防锁放大，补齐 `campaign_user_quota` 锁校验、零/未知计数核查及 `next_check_at IS NULL` 自动修复告警 | 未绑优先且三类均能推进；真实 MySQL 8.0 `EXPLAIN` 确认三类均走 `ix_reservation_recovery_kind` 覆盖索引且无 filesort；多实例跳过全部 64 条或部分 20 条已锁行后可继续取数绑定并记录重叠率指标；事件先到、绑定先到、终态先落库并发测试通过 |
+| [x] D03 | 在 `ReservationRecovery` 注入可选 `Clock`（生产仍用 MySQL `UTC_TIMESTAMP(3)` 防时钟偏移，测试可用可控时钟）验证待支付、关单中和漏消息。`PENDING_PAYMENT` 按 `min(now+5m, expire_at+30s) + jitter(0..15s)` 调度、逾期后 `30s→60s→120s→300s` 有界退避；`CLOSING` 按 `30s + jitter(0..10s)`、过 `expire_at+2m` 后 `30s→60s→120s` 有界退避并限频告警 | F08 全部通过（漏 `PAID`/漏 `CLOSED` 均由已绑复查兜底收敛并置 `next_check_at=NULL`）。按类别输出存量（`stock.by_kind`）、到期量（`due.by_kind`）、最老逾期（`overdue.seconds.by_kind`）、RPC 数、扫描周期、波次、多实例跳过率与重试量。提供容量计算表 [v92-d03-recovery-capacity.md](v92-d03-recovery-capacity.md)，实测数据留给 H 填写 |
 
 ### E　支付、履约、数据库与部署核验
 
@@ -294,6 +294,38 @@ Stage C 提交（按 C01+C02 后端与 Lua / C03 前端 / 测试与记录三笔�
 独立 Docker MySQL 8.0 + Redis 7.4.10 运行 EntryReplayAndRedisRecoveryTest(3/3)、CampaignQueueTest(43/43)、CampaignReservationsTest(19/19)、PurchaseReplayTest(1/1)；lingcanvas-web 运行 npm test (Vitest) 与 npx vue-tsc --noEmit / 验证开放态 REDIS_MQ 全新键 BUSY/SOLD_OUT/queueFull 零新增核验 SQL、verifyAfterRollback 同键合并、未提交临时占位保 503、持久释放留映射且缓存过期售罄后仍可重放/冲突、无主 ABORTED 清映射可同键重申、迟到投影不删新绑定、旧格式兼容、Redis 丢数据暂停→重建仅恢 RESERVED/SOLD→旧代封禁→历史释放可查、以及 CreditsView 丢响应→预查404→售罄/调价保留原键与核对入口并稍后恢复 / 后端 66/66（1 个 10k 压测跳过）全部通过；前端 17/17 文件（118/118 用例）通过且 vue-tsc 0 错 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ EntryReplayAndRedisRecoveryTest.java、uncertainPurchaseRetry.spec.ts、docs/ai-v8-campaign-spec.md
 遗留问题 / 下一责任人 / 复核人
 无（G01 的 F06、F07 统一签收待阶段 G 最终回归）/ 开发（阶段 D）/ 项目负责人
+```
+
+### 阶段 D（D01～D03）
+
+**兼容迁移与部署顺序**
+1. 新增幂等迁移 [40-reservation-recovery-kind-index.sql](../sql/ai/40-reservation-recovery-kind-index.sql)（`ai_campaign_db.campaign_reservation` 新增 `VIRTUAL` 生成列 `recovery_kind` 与覆盖索引 `ix_reservation_recovery_kind(status,recovery_kind,next_check_at,reservation_id,campaign_id)`），已在隔离 MySQL 8.0 连续双跑验证幂等；旧版本应用不引用 `recovery_kind`，完全向前兼容。
+2. 滚动发布顺序：先应用 40 号迁移并部署 `order-service`（同时保留 `/internal/orders/batch-lookup` 与 `OrderView`），再部署 `campaign-service`（切换到 `/internal/orders/batch-lookup-v2`；若遇未升级的旧 `order-service` 返回 404/405/501，自动按 `reservationLookups` 8 线程有界回退到按用户过滤单查，绝不将不支持或超时误判为 `NOT_FOUND`）。
+
+**新增观测项登记（零业务 ID 标签）**
+
+| 指标名 | 类型与标签 | 用途 |
+|---|---|---|
+| `lingcanvas.campaign.recovery.stock.by_kind` | Gauge (`kind=terminal_hint\|unbound\|bound`) | 三类 `RESERVED` 总存量 |
+| `lingcanvas.campaign.recovery.overdue.seconds.by_kind` | Gauge (`kind=terminal_hint\|unbound\|bound`) | 三类相对 `next_check_at` 的最老逾期秒数 |
+| `lingcanvas.campaign.recovery.waves` | Counter | 每轮扫描执行波次数 |
+| `lingcanvas.campaign.recovery.claim.{candidates,acquired,skipped}` | Counter | 多实例认领候选数、实际领取数与 `SKIP LOCKED` 跳过数（用于算重叠率） |
+| `lingcanvas.campaign.recovery.lease.expired` | Counter | 认领租约在核查落库前已过期的次数 |
+| `lingcanvas.campaign.recovery.null_check.repaired` | Counter | 异常 `RESERVED` 行 `next_check_at IS NULL` 自动修复计数 |
+| `lingcanvas.campaign.recovery.overdue.warn` | Counter (`status=PENDING_PAYMENT\|CLOSING`) | 已绑单超复查期限后触发限频告警计数 |
+| `lingcanvas.campaign.recovery.retries` | Counter (`reason=deferred\|create_replay\|terminate`) | 各类重试动作分项计数 |
+| `lingcanvas.campaign.recovery.rpc` | Counter (`path=batch_v2\|single`, `outcome=ok\|error\|unsupported`) | 批查 v2、不支持回退及单查 RPC 结果分布 |
+| `ai.order.stage` | Timer (`stage=batch_lookup_v2`, `outcome=ok\|error`) | Order 内部批查 v2 阶段耗时 |
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+D01-D03 / P1-05、P1-06、P2-01 / 开发 / 通过 / 阶段 C
+提交号 / 配置差异 / 迁移与回退步骤
+Stage D 提交（按 40 号索引迁移 / D01 协议与客户端 / D02-D03 分类恢复与调度 / 测试与容量表四笔独立提交）/ 无新增环境变量，复用既有 64 批与 8 线程查询池；先升 Order 再升 Campaign / 40 号迁移幂等可重入，回退应用版本时保留虚拟列与索引不删任何业务表数据；保留旧 /internal/orders/batch-lookup 与 OrderView
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+独立 Docker MySQL 8.0（含 40 号迁移连续双跑）运行 TradeMessagesTest(11/11)、OrderBatchLookupV2Test(2/2)、OrderExpiryTest(14/14)、PaymentLookupTest(3/3)、CampaignOrdersBatchV2ProtocolTest(3/3)、CampaignReservationsTest(19/19，1 个 10k 压测跳过)、ReservationRecoveryStageDTest(5/5) / 验证 batch-lookup-v2 显式 FOUND(含 userId)+NOT_FOUND、旧 v1 接口兼容、缺项/重复/非法状态/超时绝不误判 NOT_FOUND、404/405/501 受限单查回退、ORDER_OWNER_MISMATCH 与单批 QUOTA_MISMATCH 裁决一致、25%/50%/25% 配额及三向借用、EXPLAIN 确认三类均走 ix_reservation_recovery_kind 覆盖索引且无 filesort、多实例 SKIP LOCKED 跳过整页 64 行与部分 20 行继续推进（并修正 bindBatch IN 锁放大：FORCE INDEX PRIMARY + FOR UPDATE OF r）、事件先到/绑定先到/终态先落库竞态、零/未知更新计数(0/-2/-3)复核、NULL next_check_at 修复告警、以及可控时钟下 PENDING_PAYMENT/CLOSING/逾期有界退避与 F08 漏 PAID/CLOSED 兜底恢复 / 全部 56 条执行用例 0 失败 0 错误 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ OrderBatchLookupV2Test.java、CampaignOrdersBatchV2ProtocolTest.java、ReservationRecoveryStageDTest.java、40-reservation-recovery-kind-index.sql、docs-2/v92-d03-recovery-capacity.md
+遗留问题 / 下一责任人 / 复核人
+无（G01 的 F08 统一签收待阶段 G 最终回归；H 阶段补填容量表实测数据）/ 开发（阶段 E）/ 项目负责人
 ```
 
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
