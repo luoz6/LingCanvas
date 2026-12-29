@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.Timer;
 import jakarta.annotation.PreDestroy;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -186,13 +187,14 @@ class ReconciliationScanner {
         var ids=List.copyOf(changed.keySet());
         var peers=index(sources.orders(source==ORDER ? PAY : ORDER,ids),ReconciliationOrders.Fact::orderNo);
         var grants=facts.grants(ids);
-        var reservationIds=ids.stream()
-                .map(id -> source==ORDER ? changed.get(id) : peers.get(id))
-                .filter(Objects::nonNull)
-                .map(ReconciliationOrders.Fact::reservationId)
-                .filter(Objects::nonNull)
-                .distinct()
-                .toList();
+        var reservationOrderCounts=new HashMap<String,Integer>();
+        for (var id : ids) {
+            var order=source==ORDER ? changed.get(id) : peers.get(id);
+            if (order!=null && order.reservationId()!=null) {
+                reservationOrderCounts.merge(order.reservationId(),1,Integer::sum);
+            }
+        }
+        var reservationIds=List.copyOf(reservationOrderCounts.keySet());
         boolean reservationsChecked=!reservationIds.isEmpty();
         var reservations=reservationsChecked
                 ? index(sources.reservations(reservationIds),ReconciliationReservations.Fact::reservationId)
@@ -200,12 +202,30 @@ class ReconciliationScanner {
         var findings=new ArrayList<Finding>();
         LocalDateTime now=now();
         for (var id : ids.stream().sorted().toList()) {
-            var order=source==ORDER ? changed.get(id) : peers.get(id);
-            var pay=source==PAY ? changed.get(id) : peers.get(id);
-            var res=order==null || order.reservationId()==null ? null : reservations.get(order.reservationId());
-            var mismatch=facts.payment(PAYMENT_MISMATCH,id,order,pay,grants.get(id),res,reservationsChecked,now);
-            if (mismatch!=null) findings.add(mismatch);
-            else add(findings,facts.payment(PAID_NO_GRANT,id,order,pay,grants.get(id),res,reservationsChecked,now));
+            try {
+                var order=source==ORDER ? changed.get(id) : peers.get(id);
+                var pay=source==PAY ? changed.get(id) : peers.get(id);
+                var res=order==null || order.reservationId()==null ? null : reservations.get(order.reservationId());
+                boolean dupRes=order!=null && order.reservationId()!=null
+                        && reservationOrderCounts.getOrDefault(order.reservationId(),0)>1;
+                var mismatch=facts.payment(PAYMENT_MISMATCH,id,order,pay,grants.get(id),res,reservationsChecked,dupRes,now);
+                if (mismatch!=null) findings.add(mismatch);
+                else add(findings,facts.payment(PAID_NO_GRANT,id,order,pay,grants.get(id),res,reservationsChecked,dupRes,now));
+            } catch (RuntimeException rowError) {
+                LOG.error("Reconciliation row evaluation failed source={} orderNo={} type={}",
+                        source,id,rowError.getClass().getSimpleName(),rowError);
+                if (meters!=null) {
+                    meters.counter("ai.reconciliation.row.errors","source",source.name()).increment();
+                }
+                findings.add(new Finding(
+                        new Key(PAYMENT_MISMATCH,"ORDER",id),
+                        Status.MANUAL,
+                        Map.of(
+                                "conflictType","RECONCILIATION_EVALUATION_ERROR",
+                                "source",source.name(),
+                                "errorType",rowError.getClass().getSimpleName()),
+                        now.plusDays(1)));
+            }
         }
         Cursor next=null;
         if (page.hasMore()) {
@@ -302,17 +322,36 @@ class ReconciliationScanner {
     private void checkGroup(List<Check> checks,java.util.function.Supplier<Function<Check,Finding>> load) {
         if (checks.isEmpty()) return;
         LocalDateTime observedAt=now();
+        Function<Check,Finding> reader;
         try {
-            var reader=load.get();
-            for (var check : checks) {
-                var finding=reader.apply(check);
-                cases.checked(check,finding,true,observedAt,now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
-            }
+            reader=load.get();
         } catch (RuntimeException unavailable) {
             LOG.warn("Reconciliation evidence unavailable for {} ({})",checks.get(0).key().type(),
                     unavailable.getClass().getSimpleName());
             for (var check : checks) {
                 isolate("CASE_RETRY",() -> cases.checked(check,null,false,observedAt,now()));
+            }
+            return;
+        }
+        for (var check : checks) {
+            try {
+                var finding=reader.apply(check);
+                cases.checked(check,finding,true,observedAt,now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS));
+            } catch (RuntimeException rowError) {
+                LOG.error("Reconciliation recheck evaluation failed kind={} type={} id={} typeError={}",
+                        check.key().kind(),check.key().type(),check.key().id(),rowError.getClass().getSimpleName(),rowError);
+                if (meters!=null) {
+                    meters.counter("ai.reconciliation.row.errors","source","RECHECK").increment();
+                }
+                var errorFinding=new Finding(
+                        check.key(),
+                        Status.MANUAL,
+                        Map.of(
+                                "conflictType","RECONCILIATION_EVALUATION_ERROR",
+                                "source","RECHECK",
+                                "errorType",rowError.getClass().getSimpleName()),
+                        observedAt.plusDays(1));
+                isolate("CASE_ERROR",() -> cases.checked(check,errorFinding,true,observedAt,now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS)));
             }
         }
     }

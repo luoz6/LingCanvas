@@ -288,4 +288,157 @@ class ReconciliationStageETest {
             assertFalse(tag.getValue().equals(Long.toString(oTimeout)), "Business ID leaked into meter tag: " + meter.getId());
         }));
     }
+
+    @Test
+    void patch03_paymentStatesWithoutNpeAndPerRowFaultIsolationAdvancesCursor() {
+        var t = now();
+        // 1. PENDING_PAYMENT without payment -> normal (NO NPE, returns null)
+        var pendingNoPay = new ReconciliationOrders.Fact("1001", 45, "PENDING_PAYMENT", t.minusMinutes(10), "501", 20L, "NONE", null);
+        assertNull(facts.payment(PAYMENT_MISMATCH, "1001", pendingNoPay, null, null, t));
+        assertNull(facts.payment(PAID_NO_GRANT, "1001", pendingNoPay, null, null, t));
+
+        // 2. CLOSED without payment and without latePayment -> normal (NO NPE, returns null)
+        var closedNoPay = new ReconciliationOrders.Fact("1002", 45, "CLOSED", t.minusMinutes(10), "502", 20L, "NONE", null);
+        assertNull(facts.payment(PAYMENT_MISMATCH, "1002", closedNoPay, null, null, t));
+        assertNull(facts.payment(PAID_NO_GRANT, "1002", closedNoPay, null, null, t));
+
+        // 3. PAID without payment -> hidden pending within 5m propagation window, MANUAL after 5m!
+        var paidNoPayFresh = new ReconciliationOrders.Fact("1003", 45, "PAID", t.minusMinutes(1), "503", 20L, "GRANTED", t.minusMinutes(1));
+        var freshFinding = facts.payment(PAYMENT_MISMATCH, "1003", paidNoPayFresh, null, new ReconciliationFacts.Grant("1003", "503", 20L), t);
+        assertNotNull(freshFinding);
+        assertEquals(OPEN, freshFinding.status());
+        assertTrue(freshFinding.pending(), "Missing payment inside 5m propagation window must stay pending");
+
+        var paidNoPayOverdue = new ReconciliationOrders.Fact("1004", 45, "PAID", t.minusMinutes(8), "504", 20L, "GRANTED", t.minusMinutes(8));
+        var overdueFinding = facts.payment(PAYMENT_MISMATCH, "1004", paidNoPayOverdue, null, new ReconciliationFacts.Grant("1004", "504", 20L), t);
+        assertNotNull(overdueFinding);
+        assertEquals(MANUAL, overdueFinding.status());
+        assertFalse(overdueFinding.pending());
+        assertEquals("MISSING_PAYMENT", overdueFinding.evidence().get("conflictType"));
+
+        // 4. CLOSED with latePayment (and pay == null) -> immediate MANUAL without NPE!
+        var closedLate = new ReconciliationOrders.Fact("1005", 45, "CLOSED", t.minusMinutes(6), "505", 20L, "NONE", null,
+                null, null, null, null, null,
+                new ReconciliationOrders.LatePaymentEvidence("9005", "MOCK-9005", 45L, "OPEN", "PENDING_RECEIPT_VERIFICATION"));
+        var lateFinding = facts.payment(PAYMENT_MISMATCH, "1005", closedLate, null, null, t);
+        assertNotNull(lateFinding);
+        assertEquals(MANUAL, lateFinding.status());
+        assertEquals("PAYMENT_AFTER_CLOSE", lateFinding.evidence().get("conflictType"));
+        assertEquals("45", lateFinding.evidence().get("paymentAmountFen"));
+
+        // 5. PAID with payment amount mismatch -> immediate MANUAL (AMOUNT_MISMATCH)!
+        var paidOrder = new ReconciliationOrders.Fact("1006", 45, "PAID", t.minusMinutes(1), "506", 20L, "GRANTED", t.minusMinutes(1));
+        var wrongPay = new ReconciliationOrders.Fact("1006", 46, "PAID", t.minusMinutes(1), null, null, null, null);
+        var amtFinding = facts.payment(PAYMENT_MISMATCH, "1006", paidOrder, wrongPay, new ReconciliationFacts.Grant("1006", "506", 20L), t);
+        assertNotNull(amtFinding);
+        assertEquals(MANUAL, amtFinding.status());
+        assertEquals("AMOUNT_MISMATCH", amtFinding.evidence().get("conflictType"));
+
+        // 6. Per-row fault isolation: a single crashing row MUST be reliably recorded as MANUAL and advance the page cursor!
+        long oPending = id(newId()), oCrash = id(newId()), oClosed = id(newId());
+        long pPending = id(newId()), pCrash = id(newId()), pClosed = id(newId());
+        long u1 = id(newId()), u2 = id(newId()), u3 = id(newId());
+        orderIds.addAll(List.of(oPending, oCrash, oClosed));
+        userIds.addAll(List.of(u1, u2, u3));
+        orderDb.update("""
+                INSERT INTO orders(order_no,purchase_no,user_id,order_type,snapshot,amount_fen,credits,status,fulfillment_status,expire_at,updated_at)
+                VALUES (?,?,?,'NORMAL',JSON_OBJECT(),45,20,'PENDING_PAYMENT','NONE',?,?),
+                       (?,?,?,'NORMAL',JSON_OBJECT(),45,20,'CLOSED','NONE',?,?),
+                       (?,?,?,'NORMAL',JSON_OBJECT(),45,20,'CLOSED','NONE',?,?)
+                """,
+                oPending, pPending, u1, t.plusMinutes(15), t.minusMinutes(3),
+                oCrash, pCrash, u2, t.minusMinutes(5), t.minusMinutes(2),
+                oClosed, pClosed, u3, t.minusMinutes(5), t.minusMinutes(1));
+
+        var spyFacts = spy(facts);
+        doThrow(new IllegalStateException("Simulated unexpected row defect"))
+                .when(spyFacts).payment(eq(PAYMENT_MISMATCH), eq(Long.toString(oCrash)), any(), any(), any(), any(), anyBoolean(), anyBoolean(), any());
+        var scanner = new ReconciliationScanner(creationDb, creationTx, sources, spyFacts, cases, false, meters);
+        scanner.scan();
+
+        // Cursor advanced (watermark populated) and crashing row was durably recorded as MANUAL without blocking siblings!
+        assertNotNull(creationDb.queryForObject("SELECT watermark FROM reconcile_checkpoint WHERE source='ORDER'", LocalDateTime.class));
+        var crashCase = creationDb.queryForMap("SELECT kind,status,is_visible,evidence FROM reconcile_case WHERE biz_id=?", Long.toString(oCrash));
+        assertEquals("PAYMENT_MISMATCH", crashCase.get("kind"));
+        assertEquals("MANUAL", crashCase.get("status"));
+        assertEquals(true, crashCase.get("is_visible"));
+        assertTrue(crashCase.get("evidence").toString().contains("RECONCILIATION_EVALUATION_ERROR"));
+        // Normal PENDING_PAYMENT and CLOSED without payments produced 0 false cases and 0 NPEs!
+        assertEquals(0, creationDb.queryForObject("SELECT COUNT(*) FROM reconcile_case WHERE biz_id IN (?,?)",
+                Integer.class, Long.toString(oPending), Long.toString(oClosed)));
+        assertEquals(1.0, meters.get("ai.reconciliation.row.errors").tag("source", "ORDER").counter().count());
+    }
+
+    @Test
+    void patch04_crossSystemLinkageDetectsSwappedOrderReservationBindings() {
+        long camp = seedCampaign();
+        var t = now();
+        long pkgId = campaignDb.queryForObject("SELECT package_id FROM campaign WHERE campaign_id=?", Long.class, camp);
+        campaignDb.update("UPDATE campaign SET available=8 WHERE campaign_id=?", camp);
+
+        // Two seckill purchases where total stock (10 -> 8, 2 SOLD), total payments (45+45=90),
+        // and total credits granted (20+20=40) are ALL globally conserved — BUT Order A wrongly points to Reservation B
+        // and Order B wrongly points to Reservation A!
+        long oA = id(newId()), pA = id(newId()), rA = id(newId()), uA = id(newId()), payA = id(newId());
+        long oB = id(newId()), pB = id(newId()), rB = id(newId()), uB = id(newId()), payB = id(newId());
+        orderIds.addAll(List.of(oA, oB));
+        userIds.addAll(List.of(uA, uB));
+
+        // Seed purchase_request records for both A and B.
+        campaignDb.update("""
+                INSERT INTO purchase_request(purchase_no,user_id,request_id,payload_hash,order_type,package_id,reservation_id,snapshot)
+                VALUES (?,?,'req-swap-a',UNHEX(SHA2('a',256)),'SECKILL',?,?,JSON_OBJECT()),
+                       (?,?,'req-swap-b',UNHEX(SHA2('b',256)),'SECKILL',?,?,JSON_OBJECT())
+                """, pA, uA, pkgId, rA, pB, uB, pkgId, rB);
+
+        // Reservations keep true (pA, uA, orderNo=oA) on rA and (pB, uB, orderNo=oB) on rB.
+        seedReservation(camp, rA, pA, uA, "SOLD", oA, true, false);
+        seedReservation(camp, rB, pB, uB, "SOLD", oB, true, false);
+
+        // Orders SWAP reservation_id: Order A points to rB, Order B points to rA!
+        orderDb.update("""
+                INSERT INTO orders(order_no,purchase_no,user_id,order_type,reservation_id,snapshot,amount_fen,credits,
+                                   status,fulfillment_status,expire_at,paid_at,payment_no,channel_trade_no,updated_at)
+                VALUES (?,?,?,'SECKILL',?,JSON_OBJECT(),45,20,'PAID','GRANTED',?,?,?,?,?),
+                       (?,?,?,'SECKILL',?,JSON_OBJECT(),45,20,'PAID','GRANTED',?,?,?,?,?)
+                """,
+                oA, pA, uA, rB, t.plusMinutes(15), t.minusMinutes(10), payA, "MOCK-" + payA, t.minusMinutes(10),
+                oB, pB, uB, rA, t.plusMinutes(15), t.minusMinutes(10), payB, "MOCK-" + payB, t.minusMinutes(10));
+        payDb.update("""
+                INSERT INTO payment(order_no,payment_no,channel,channel_trade_no,amount_fen,expire_at,status,updated_at)
+                VALUES (?,?,'MOCK',?,45,?,'PAID',?),
+                       (?,?,'MOCK',?,45,?,'PAID',?)
+                """,
+                oA, payA, "MOCK-" + payA, t.plusMinutes(15), t.minusMinutes(10),
+                oB, payB, "MOCK-" + payB, t.plusMinutes(15), t.minusMinutes(10));
+
+        LocalEvents outboxMock = mock(LocalEvents.class);
+        var creditAccount = new CreditAccount(creationDb, new TradeMessages(null, outboxMock, json),
+                new GrantReceipts(creationDb, outboxMock), creationTx, meters);
+        creationTx.executeWithoutResult(s -> {
+            creditAccount.grant(new Paid(Long.toString(oA), Long.toString(uA), Long.toString(rB), 20L, Long.toString(pA)), "trace-swap-a");
+            creditAccount.grant(new Paid(Long.toString(oB), Long.toString(uB), Long.toString(rA), 20L, Long.toString(pB)), "trace-swap-b");
+        });
+
+        var scanner = new ReconciliationScanner(creationDb, creationTx, sources, facts, cases, false, meters);
+        scanner.scan();
+
+        // BOTH swapped orders MUST be flagged immediately as visible MANUAL CROSS_SYSTEM_LINKAGE_MISMATCH!
+        var visible = cases.list(ACTOR, null, null, null, null, null, 20).items();
+        assertEquals(2, visible.size(), "Both swapped orders must be caught despite conserved totals");
+        for (long swappedOrder : List.of(oA, oB)) {
+            var item = visible.stream().filter(v -> v.businessId().equals(Long.toString(swappedOrder))).findFirst().orElseThrow();
+            assertEquals(PAYMENT_MISMATCH, item.kind());
+            assertEquals(MANUAL, item.status());
+            assertEquals("CROSS_SYSTEM_LINKAGE_MISMATCH", item.evidence().get("conflictType"));
+            String mismatches = item.evidence().get("linkageMismatches");
+            assertNotNull(mismatches);
+            assertTrue(mismatches.contains("PURCHASE_NO_MISMATCH"), "Missing purchaseNo check: " + mismatches);
+            assertTrue(mismatches.contains("RESERVATION_ORDER_NO_MISMATCH"), "Missing orderNo check: " + mismatches);
+            assertTrue(mismatches.contains("RESERVATION_USER_MISMATCH"), "Missing userId check: " + mismatches);
+        }
+
+        // Verify batch reservation lookup was NOT called per-row (2 scans: ORDER + PAY = at most 2 batch calls, NOT 4!).
+        verify(sources, atMost(2)).reservations(anyList());
+    }
 }
