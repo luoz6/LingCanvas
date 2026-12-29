@@ -10,6 +10,7 @@ param(
     [string] $Operator,
     [string] $Reason,
     [switch] $Apply,
+    [switch] $FromQuarantine,
     [ValidateSet('creation-grant','campaign-sold')][string] $ConsumerGroup
 )
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,12 @@ function ConvertTo-ReplayHex([string] $Text) {
     return [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($Text))
 }
 $deadLetter = $QueueId -ge 0 -or $Offset -ge 0
+if ($FromQuarantine -and $Topic -ne 'ai-campaign-confirm') {
+    throw 'FromQuarantine only applies to ai-campaign-confirm'
+}
+if ($FromQuarantine -and $deadLetter) {
+    throw 'Use either -FromQuarantine or DLQ (-QueueId/-Offset), not both'
+}
 $source = 'FAILED'
 $offsetSql = 'NULL'
 $bodyCheck = '1'
@@ -78,11 +85,15 @@ AND JSON_TYPE(payload->'$.schemaVersion')='INTEGER' AND payload->>'$.schemaVersi
 AND (topic<>'ai-order-expire' OR deliver_at IS NOT NULL) AND $bodyCheck
 "@
 if (!$Apply) {
+    $quarantineFields = ''
+    if ($Topic -eq 'ai-campaign-confirm') {
+        $quarantineFields = ",'quarantineStatus',(SELECT status FROM campaign_confirmation_exception WHERE consumer_group='campaign-confirm' AND identity_key=CONCAT('event:',outbox_event.event_id) LIMIT 1),'quarantineOwner',(SELECT owner FROM campaign_confirmation_exception WHERE consumer_group='campaign-confirm' AND identity_key=CONCAT('event:',outbox_event.event_id) LIMIT 1),'quarantineAuditRef',(SELECT audit_ref FROM campaign_confirmation_exception WHERE consumer_group='campaign-confirm' AND identity_key=CONCAT('event:',outbox_event.event_id) LIMIT 1)"
+    }
     $preview = Invoke-ReplaySql @"
 USE $database;
 SELECT JSON_OBJECT('eventId',event_id,'topic',topic,'bizId',biz_id,'version',lease_version,
  'state',state,'attempts',attempts,'lastError',last_error,'group','$group','unconsumed',$unconsumed,
- 'deliverAt',deliver_at,'dlqOffsetId',$offsetSql) FROM outbox_event WHERE $match;
+ 'deliverAt',deliver_at,'dlqOffsetId',$offsetSql$quarantineFields) FROM outbox_event WHERE $match;
 "@
     if (!$preview) { throw 'Event or broker evidence does not match' }
     return ($preview | ConvertFrom-Json)
@@ -98,28 +109,52 @@ if ($Topic -eq 'ai-order-create') {
     $withinDeadline = "NOT EXISTS (SELECT 1 FROM campaign_reservation WHERE purchase_no=$BizId AND create_by<=UTC_TIMESTAMP(3))"
 }
 if ($Topic -eq 'ai-campaign-confirm') {
+    $quarantineGuard = if ($FromQuarantine) {
+        "EXISTS (SELECT 1 FROM campaign_confirmation_exception q WHERE q.consumer_group='campaign-confirm' AND q.identity_key=CONCAT('event:',outbox_event.event_id) AND q.status='ISOLATED')"
+    } else {
+        "NOT EXISTS (SELECT 1 FROM campaign_confirmation_exception q WHERE q.consumer_group='campaign-confirm' AND q.identity_key=CONCAT('event:',outbox_event.event_id) AND q.status IN ('ISOLATED','REPLAY_PENDING'))"
+    }
     $withinDeadline = @"
-attempts<10 AND EXISTS (SELECT 1 FROM campaign_intent i WHERE i.purchase_no=$BizId
+attempts<10 AND $quarantineGuard AND EXISTS (SELECT 1 FROM campaign_intent i WHERE i.purchase_no=$BizId
     AND i.state='QUEUED' AND i.confirm_by>UTC_TIMESTAMP(3)
     AND CAST(i.reservation_id AS CHAR)=outbox_event.payload->>'$.payload.reservationId'
     AND CAST(i.campaign_id AS CHAR)=outbox_event.payload->>'$.payload.campaignId'
     AND CAST(i.epoch AS CHAR)=outbox_event.payload->>'$.payload.epoch')
 "@
 }
+$stateFilter = if ($FromQuarantine) { "state IN ('SENT','FAILED')" } else { "state='$source'" }
+$effectiveOffsetSql = if ($FromQuarantine) {
+    "IF(state='SENT',CONCAT('QUARANTINE:',(SELECT exception_id FROM campaign_confirmation_exception WHERE consumer_group='campaign-confirm' AND identity_key=CONCAT('event:',event_id) LIMIT 1),':',lease_version),NULL)"
+} else {
+    $offsetSql
+}
+$quarantineUpdate = if ($FromQuarantine) {
+    @"
+UPDATE campaign_confirmation_exception
+   SET status='REPLAY_PENDING',owner=CONVERT(0x$actor USING utf8mb4),
+       audit_ref=LEFT(CONCAT('replay:',CONVERT(0x$note USING utf8mb4)),128),
+       last_seen_at=UTC_TIMESTAMP(3)
+ WHERE consumer_group='campaign-confirm' AND identity_key=CONCAT('event:',@locked)
+   AND status='ISOLATED' AND @accepted=1;
+"@
+} else {
+    ""
+}
 $changed = Invoke-ReplaySql @"
 USE $database;
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 START TRANSACTION;
 SET @locked=NULL;
-SELECT event_id INTO @locked FROM outbox_event WHERE $match AND state='$source'
+SELECT event_id INTO @locked FROM outbox_event WHERE $match AND $stateFilter
  AND lease_version=$Version AND owner IS NULL AND lease_until IS NULL
  AND COALESCE(last_error,'') NOT IN ('DEADLINE_EXPIRED','INVALID_BUSINESS_ID','INVALID_PAYLOAD') FOR UPDATE;
 INSERT INTO outbox_replay(event_id,lease_version,topic,biz_id,previous_state,attempts,last_error,
                           consumer_group,dlq_offset_id,operator_name,reason)
-SELECT event_id,lease_version,topic,biz_id,state,attempts,last_error,NULLIF('$group',''),$offsetSql,
+SELECT event_id,lease_version,topic,biz_id,state,attempts,last_error,NULLIF('$group',''),$effectiveOffsetSql,
        CONVERT(0x$actor USING utf8mb4),CONVERT(0x$note USING utf8mb4)
   FROM outbox_event WHERE event_id=@locked AND $unconsumed AND $withinDeadline;
 SET @accepted=ROW_COUNT();
+$quarantineUpdate
 UPDATE outbox_event SET state='PENDING',next_send_at=UTC_TIMESTAMP(3) WHERE event_id=@locked AND @accepted=1;
 SELECT ROW_COUNT();
 COMMIT;

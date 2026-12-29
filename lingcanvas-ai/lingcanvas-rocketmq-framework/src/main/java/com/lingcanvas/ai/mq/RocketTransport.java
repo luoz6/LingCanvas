@@ -46,18 +46,33 @@ public final class RocketTransport implements AutoCloseable {
     }
 
     public void publish(String topic, String key, byte[] body, Instant deliverAt) throws ClientException {
-        producer.send(message(topic,key,body,deliverAt));
+        publish(topic, key, body, deliverAt, Map.of());
+    }
+
+    public void publish(String topic, String key, byte[] body, Instant deliverAt, Map<String, String> properties) throws ClientException {
+        producer.send(message(topic,key,body,deliverAt,properties));
     }
 
     /** Callers must keep completion callbacks nonblocking and free of JDBC work. */
     public CompletableFuture<?> publishAsync(String topic, String key, byte[] body, Instant deliverAt, Duration timeout) {
-        return deadlineProducer.sendAsync(message(topic,key,body,deliverAt))
+        return publishAsync(topic, key, body, deliverAt, timeout, Map.of());
+    }
+
+    public CompletableFuture<?> publishAsync(String topic, String key, byte[] body, Instant deliverAt, Duration timeout,
+                                             Map<String, String> properties) {
+        return deadlineProducer.sendAsync(message(topic,key,body,deliverAt,properties))
                 .orTimeout(timeout.toNanos(),TimeUnit.NANOSECONDS);
     }
 
     public void publishWithin(String topic, String key, byte[] body, Instant deliverAt, Duration timeout)
             throws ExecutionException, InterruptedException, TimeoutException {
-        var send = deadlineProducer.sendAsync(message(topic,key,body,deliverAt));
+        publishWithin(topic, key, body, deliverAt, timeout, Map.of());
+    }
+
+    public void publishWithin(String topic, String key, byte[] body, Instant deliverAt, Duration timeout,
+                              Map<String, String> properties)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        var send = deadlineProducer.sendAsync(message(topic,key,body,deliverAt,properties));
         try {
             send.get(timeout.toNanos(),TimeUnit.NANOSECONDS);
         } catch (InterruptedException | TimeoutException notAcknowledged) {
@@ -66,10 +81,13 @@ public final class RocketTransport implements AutoCloseable {
         }
     }
 
-    private Message message(String topic, String key, byte[] body, Instant deliverAt) {
+    private Message message(String topic, String key, byte[] body, Instant deliverAt, Map<String, String> properties) {
         var message = provider.newMessageBuilder().setTopic(topic).setKeys(key).setBody(body);
         if (deliverAt != null) {
             message.setDeliveryTimestamp(deliverAt.toEpochMilli());
+        }
+        if (properties != null && !properties.isEmpty()) {
+            properties.forEach(message::addProperty);
         }
         return message.build();
     }

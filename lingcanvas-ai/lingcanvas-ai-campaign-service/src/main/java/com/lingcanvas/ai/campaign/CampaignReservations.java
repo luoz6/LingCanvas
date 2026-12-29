@@ -1,5 +1,6 @@
 package com.lingcanvas.ai.campaign;
 
+import com.lingcanvas.ai.outbox.LocalEvents;
 import java.time.LocalDateTime;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -145,13 +146,15 @@ class CampaignReservations {
             resRows.add(new Object[]{item.reservation(), item.purchase(), campaign, item.user(), item.createBy(), item.createBy()});
             flowRows.add(new Object[]{id(newId()), campaign, item.reservation(), "RESERVE", -1});
         }
-        db.batchUpdate("""
+        int[] resCounts = db.batchUpdate("""
                 INSERT INTO campaign_reservation(reservation_id,purchase_no,campaign_id,user_id,status,create_by,next_check_at)
                 VALUES (?,?,?,?,'RESERVED',?,LEAST(?,UTC_TIMESTAMP(3)+INTERVAL 3 SECOND))
                 """, resRows);
-        db.batchUpdate("""
+        LocalEvents.verifyExactOnes("campaign_reservation.insertBatch", resCounts, items.size());
+        int[] flowCounts = db.batchUpdate("""
                 INSERT INTO campaign_stock_flow(flow_id,campaign_id,reservation_id,operation,delta) VALUES (?,?,?,?,?)
                 """, flowRows);
+        LocalEvents.verifyExactOnes("campaign_stock_flow.insertBatch", flowCounts, items.size());
     }
 
     record BatchReservation(long reservation, long purchase, long user, LocalDateTime createBy) {}

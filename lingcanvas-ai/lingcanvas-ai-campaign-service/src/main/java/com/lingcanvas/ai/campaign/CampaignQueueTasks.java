@@ -1,5 +1,6 @@
 package com.lingcanvas.ai.campaign;
 
+import com.lingcanvas.ai.outbox.LocalEvents;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -81,10 +82,18 @@ class CampaignQueueTasks {
         for (long reservation : reservations) {
             rows.add(new Object[]{id(newId()), route.campaign(), route.epoch(), reservation, target});
         }
-        db.batchUpdate("""
+        int[] counts = db.batchUpdate("""
                 INSERT INTO campaign_projection_task(task_id,campaign_id,epoch,reservation_id,target)
                 VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE task_id=task_id
                 """, rows);
+        if (counts == null || counts.length != rows.size()) {
+            throw new LocalEvents.BatchUpdateCountException("campaign_projection_task.appendBatch length mismatch");
+        }
+        for (int i = 0; i < counts.length; i++) {
+            if (counts[i] < 0) {
+                throw new LocalEvents.BatchUpdateCountException("campaign_projection_task.appendBatch unknown count=" + counts[i]);
+            }
+        }
         wakeAfterCommit();
     }
 

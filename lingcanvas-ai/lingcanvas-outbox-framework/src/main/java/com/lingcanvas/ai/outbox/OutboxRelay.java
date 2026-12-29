@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -296,8 +297,11 @@ public final class OutboxRelay implements AutoCloseable {
             pending++;
             try {
                 String boundedTopic = OutboxBacklogMetrics.boundedTopic(e.topic());
-                transport.publishAsync(e.topic(),e.key(),e.json().getBytes(StandardCharsets.UTF_8),e.deliverAt(),timeout)
-                        .whenComplete((ack,failure) -> {
+                var props = deliveryProperties(e);
+                var future = props.isEmpty()
+                        ? transport.publishAsync(e.topic(),e.key(),e.json().getBytes(StandardCharsets.UTF_8),e.deliverAt(),timeout)
+                        : transport.publishAsync(e.topic(),e.key(),e.json().getBytes(StandardCharsets.UTF_8),e.deliverAt(),timeout,props);
+                future.whenComplete((ack,failure) -> {
                             replies.add(new Receipt(e,failure));
                             String outcome = failure == null ? "sent" : "failed";
                             timer.stop(meters.timer("ai.outbox.publish","topic",policy.tag(),"outcome",outcome));
@@ -478,10 +482,13 @@ public final class OutboxRelay implements AutoCloseable {
         Exception failure = null;
         boolean acknowledged = false;
         try {
+            var props = deliveryProperties(event);
             if (policy.timeoutSeconds() == 0) {
-                transport.publish(event.topic(),event.key(),body,event.deliverAt());
+                if (props.isEmpty()) transport.publish(event.topic(),event.key(),body,event.deliverAt());
+                else transport.publish(event.topic(),event.key(),body,event.deliverAt(),props);
             } else {
-                transport.publishWithin(event.topic(),event.key(),body,event.deliverAt(),timeout);
+                if (props.isEmpty()) transport.publishWithin(event.topic(),event.key(),body,event.deliverAt(),timeout);
+                else transport.publishWithin(event.topic(),event.key(),body,event.deliverAt(),timeout,props);
             }
             acknowledged = true;
         } catch (Exception notAcknowledged) {
@@ -511,6 +518,13 @@ public final class OutboxRelay implements AutoCloseable {
             meters.counter("ai.outbox.late.acks","topic",policy.tag()).increment();
             LOG.warn("Ignoring late acknowledgement event={} version={}",event.id(),event.version());
         }
+    }
+
+    private static Map<String, String> deliveryProperties(Event event) {
+        if (CONFIRM.equals(event.topic()) && event.attempt() > 1) {
+            return Map.of("ai.delivery.source", "replay");
+        }
+        return Map.of();
     }
 
     private void abandonUnsentDeadline(Event event) {

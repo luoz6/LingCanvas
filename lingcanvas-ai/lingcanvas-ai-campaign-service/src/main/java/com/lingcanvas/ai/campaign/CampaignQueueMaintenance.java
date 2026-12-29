@@ -33,6 +33,7 @@ class CampaignQueueMaintenance {
     private final CampaignQueueTasks tasks;
     private final CampaignDbBudget budget;
     private final MeterRegistry meters;
+    private final CampaignConfirmationExceptions exceptions;
     private final int batchSize;
     private final int maxBatches;
     private long scanAfter;
@@ -40,21 +41,28 @@ class CampaignQueueMaintenance {
     CampaignQueueMaintenance(JdbcTemplate db,TransactionTemplate transaction,ObjectMapper json,CampaignRuntime runtime,
                              CampaignQueueRedis redis,CampaignQueueTasks tasks,CampaignDbBudget budget,
                              int batchSize,int maxBatches) {
-        this(db,transaction,json,runtime,redis,tasks,budget,(MeterRegistry) null,batchSize,maxBatches);
+        this(db,transaction,json,runtime,redis,tasks,budget,(MeterRegistry) null,
+                new CampaignConfirmationExceptions(db,transaction,json,(MeterRegistry) null,"campaign-ops-quarantine"),
+                batchSize,maxBatches);
     }
 
     @Autowired
     CampaignQueueMaintenance(JdbcTemplate db,TransactionTemplate transaction,ObjectMapper json,CampaignRuntime runtime,
                              CampaignQueueRedis redis,CampaignQueueTasks tasks,CampaignDbBudget budget,
                              ObjectProvider<MeterRegistry> meters,
+                             ObjectProvider<CampaignConfirmationExceptions> exceptions,
                              @Value("${ai.campaign.queue.batch-size:64}") int batchSize,
                              @Value("${ai.campaign.queue.max-batches:8}") int maxBatches) {
-        this(db,transaction,json,runtime,redis,tasks,budget,meters.getIfAvailable(),batchSize,maxBatches);
+        this(db,transaction,json,runtime,redis,tasks,budget,
+                meters == null ? null : meters.getIfAvailable(),
+                exceptions == null ? null : exceptions.getIfAvailable(),
+                batchSize,maxBatches);
     }
 
     private CampaignQueueMaintenance(JdbcTemplate db,TransactionTemplate transaction,ObjectMapper json,CampaignRuntime runtime,
                                      CampaignQueueRedis redis,CampaignQueueTasks tasks,CampaignDbBudget budget,
-                                     MeterRegistry meters,int batchSize,int maxBatches) {
+                                     MeterRegistry meters,CampaignConfirmationExceptions exceptions,
+                                     int batchSize,int maxBatches) {
         if (batchSize<1 || batchSize>256 || maxBatches<1 || maxBatches>32) {
             throw new IllegalArgumentException("Invalid Campaign queue scan settings");
         }
@@ -68,6 +76,7 @@ class CampaignQueueMaintenance {
         this.tasks = tasks;
         this.budget = budget;
         this.meters = meters;
+        this.exceptions = exceptions;
         this.batchSize = batchSize;
         this.maxBatches = maxBatches;
     }
@@ -231,6 +240,21 @@ class CampaignQueueMaintenance {
             LOG.error("Consumed confirmation still has queued intent campaign={} purchase={}",loc.campaign(),intent.purchase());
             countReplay("already_consumed");
             return false;
+        }
+        if (exceptions != null) {
+            String quarantineStatus = exceptions.activeEventStatus(CampaignConfirmation.GROUP, event.id());
+            if ("ISOLATED".equals(quarantineStatus)) {
+                LOG.debug("Skipping automatic replay for isolated confirmation event={} campaign={} purchase={}",
+                        event.id(), loc.campaign(), intent.purchase());
+                countReplay("isolated");
+                return false;
+            }
+            if ("REPLAY_PENDING".equals(quarantineStatus)) {
+                LOG.debug("Skipping automatic replay while manual replay is pending event={} campaign={} purchase={}",
+                        event.id(), loc.campaign(), intent.purchase());
+                countReplay("replay_pending");
+                return false;
+            }
         }
         if (event.attempts()>=10 || !(event.state().equals("SENT")
                 || event.state().equals("FAILED") && event.lastError()!=null && !List.of("DEADLINE_EXPIRED","DEADLINE_MISSING",
