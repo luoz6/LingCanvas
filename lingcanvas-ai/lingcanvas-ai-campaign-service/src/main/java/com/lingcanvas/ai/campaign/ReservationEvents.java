@@ -1,11 +1,13 @@
 package com.lingcanvas.ai.campaign;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import java.time.LocalDateTime;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import com.lingcanvas.ai.trade.TradeMessages;
 import org.apache.rocketmq.client.apis.ClientException;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
@@ -61,31 +63,35 @@ class ReservationEvents {
     void paid(Paid event) {
         if (event.reservationId()==null) return;
         apply(new Evidence(id(event.reservationId()),id(event.orderNo()),id(event.purchaseNo()),
-                id(event.userId()),event.credits(),null,true),false);
+                id(event.userId()),event.credits(),null,true),false,null,null);
     }
 
     void closed(OrderClosed event) {
         if (event.reservationId()==null) return;
-        apply(new Evidence(id(event.reservationId()),id(event.orderNo()),id(event.purchaseNo()),null,null,null,false),false);
+        apply(new Evidence(id(event.reservationId()),id(event.orderNo()),id(event.purchaseNo()),null,null,null,false),false,null,null);
     }
 
     record Evidence(long reservation,long order,long purchase,Long user,Long credits,Long amount,Boolean sold) {}
     private record Owner(long campaign,long user,long purchase,long credits,long amount,String mode) {}
     private record Quota(long reservation,String status) {}
-    private record Reservation(String status,Long order,Long unverifiedOrder) {}
+    private record Reservation(String status,Long order,Long unverifiedOrder,LocalDateTime nextCheckAt) {}
 
     // Caller already owns the message or recovery transaction. All flows lock quota before reservation and stock.
     void observe(Evidence event) {
-        apply(event,true);
+        apply(event,true,null,null);
     }
 
-    private void apply(Evidence event,boolean verifiedByOrder) {
+    void observe(Evidence event,LocalDateTime claimedUntil,LocalDateTime nextReview) {
+        apply(event,true,claimedUntil,nextReview);
+    }
+
+    private void apply(Evidence event,boolean verifiedByOrder,LocalDateTime claimedUntil,LocalDateTime nextReview) {
         long started = System.nanoTime();
         String action = event.sold()==null ? "bind" : (event.sold() ? "sold" : "released");
         String source = verifiedByOrder ? "recovery" : "event";
         String outcome = "error";
         try {
-            outcome = applyInternal(event, verifiedByOrder);
+            outcome = applyInternal(event, verifiedByOrder, claimedUntil, nextReview);
         } finally {
             if (meters != null) {
                 meters.timer("ai.campaign.reservation.terminal",
@@ -95,7 +101,7 @@ class ReservationEvents {
         }
     }
 
-    private String applyInternal(Evidence event,boolean verifiedByOrder) {
+    private String applyInternal(Evidence event,boolean verifiedByOrder,LocalDateTime claimedUntil,LocalDateTime nextReview) {
         var owners=db.query("""
                 SELECT r.campaign_id,r.user_id,r.purchase_no,p.snapshot->>'$.credits',p.snapshot->>'$.amountFen',p.admission_mode
                   FROM campaign_reservation r JOIN purchase_request p ON p.purchase_no=r.purchase_no
@@ -109,8 +115,11 @@ class ReservationEvents {
         var owner=owners.get(0);
         var route=runtime.terminal(owner.campaign());
         if (!route.mode().name().equals(owner.mode())) throw new IllegalStateException("Reservation mode does not match runtime");
+        if (event.user()!=null && owner.user()!=event.user()) {
+            exception(event.reservation(),event.order(),"ORDER_OWNER_MISMATCH");
+            return "exception";
+        }
         if (owner.purchase()!=event.purchase()
-                || (event.user()!=null && owner.user()!=event.user())
                 || (event.credits()!=null && owner.credits()!=event.credits())
                 || (event.amount()!=null && owner.amount()!=event.amount())) {
             exception(event.reservation(),event.order(),"ORDER_SNAPSHOT_MISMATCH");
@@ -120,8 +129,9 @@ class ReservationEvents {
                 SELECT reservation_id,status FROM campaign_user_quota WHERE campaign_id=? AND user_id=? FOR UPDATE
                 """,(row,i)->new Quota(row.getLong(1),row.getString(2)),owner.campaign(),owner.user());
         var row=db.queryForObject("""
-                SELECT status,order_no,unverified_order_no FROM campaign_reservation WHERE reservation_id=? FOR UPDATE
-                """,(r,i)->new Reservation(r.getString(1),r.getObject(2,Long.class),r.getObject(3,Long.class)),event.reservation());
+                SELECT status,order_no,unverified_order_no,next_check_at FROM campaign_reservation WHERE reservation_id=? FOR UPDATE
+                """,(r,i)->new Reservation(r.getString(1),r.getObject(2,Long.class),r.getObject(3,Long.class),
+                r.getObject(4,LocalDateTime.class)),event.reservation());
         if (row.order()!=null && !Objects.equals(row.order(),event.order())) {
             exception(event.reservation(),event.order(),"ORDER_NUMBER_MISMATCH");
             return "exception";
@@ -139,6 +149,11 @@ class ReservationEvents {
             exception(event.reservation(),event.order(),"QUOTA_MISMATCH");
             return "exception";
         }
+        if (row.nextCheckAt()==null && target==null) {
+            LoggerFactory.getLogger(ReservationEvents.class)
+                    .warn("Reserved reservation {} had null next_check_at during observe; repairing", event.reservation());
+            if (meters != null) meters.counter("lingcanvas.campaign.recovery.null_check.repaired").increment();
+        }
         if (row.order()==null) {
             if (!verifiedByOrder) {
                 if (row.unverifiedOrder()!=null && !Objects.equals(row.unverifiedOrder(),event.order())) {
@@ -155,10 +170,25 @@ class ReservationEvents {
             if (row.unverifiedOrder()!=null && !Objects.equals(row.unverifiedOrder(),event.order())) {
                 exception(event.reservation(),row.unverifiedOrder(),"ORDER_NUMBER_MISMATCH");
             }
-            requireOne(db.update("""
-                    UPDATE campaign_reservation SET order_no=?,unverified_order_no=NULL
-                     WHERE reservation_id=? AND order_no IS NULL
-                    """,event.order(),event.reservation()));
+            if (target==null && claimedUntil!=null && nextReview!=null) {
+                requireOne(db.update("""
+                        UPDATE campaign_reservation
+                           SET order_no=?,unverified_order_no=NULL,
+                               next_check_at=CASE WHEN next_check_at=? OR next_check_at IS NULL THEN ? ELSE next_check_at END
+                         WHERE reservation_id=? AND status='RESERVED' AND order_no IS NULL
+                        """,event.order(),claimedUntil,nextReview,event.reservation()));
+            } else {
+                requireOne(db.update("""
+                        UPDATE campaign_reservation SET order_no=?,unverified_order_no=NULL
+                         WHERE reservation_id=? AND status='RESERVED' AND order_no IS NULL
+                        """,event.order(),event.reservation()));
+            }
+        } else if (target==null && verifiedByOrder && claimedUntil!=null && nextReview!=null) {
+            db.update("""
+                    UPDATE campaign_reservation
+                       SET next_check_at=CASE WHEN next_check_at=? OR next_check_at IS NULL THEN ? ELSE next_check_at END
+                     WHERE reservation_id=? AND status='RESERVED' AND order_no=?
+                    """,claimedUntil,nextReview,event.reservation(),event.order());
         }
         if (target==null) return "applied";
         requireOne(db.update("""
