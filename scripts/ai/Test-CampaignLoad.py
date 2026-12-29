@@ -21,6 +21,8 @@ import time
 from typing import NamedTuple
 from urllib.parse import urlencode
 
+import campaign_load_engine as f11_engine
+
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "deploy/ai/compose.yaml"), "--profile", "ai"]
@@ -218,6 +220,12 @@ CAMPAIGN_TIMERS = {
     "confirm_commit": ("ai.campaign.confirm.commit", ()),
     "confirm_busy": ("ai.campaign.confirm.busy", ()),
     "confirm_redeliveries": ("ai.campaign.confirm.redeliveries", ()),
+    "confirm_tx_rollback": ("ai.campaign.confirm.tx.rollback", ()),
+    "confirm_outcome_unknown": ("ai.campaign.confirm.tx.outcome.unknown", ()),
+    "confirm_admission_rejected": ("ai.campaign.confirm.tx.admission.rejected", ()),
+    "confirm_rollback_first_impact": ("ai.campaign.confirm.rollback.first.impact", ()),
+    "confirm_rollback_total_impact": ("ai.campaign.confirm.rollback.total.impact", ()),
+    "confirm_quarantine_success": ("ai.campaign.confirm.quarantine.success", ()),
     "confirm_db_permit": ("ai.campaign.db.wait", ("work:CONFIRM",)),
     "confirm_stock_transaction": ("ai.campaign.confirm.stock", ()),
     "relay_claim_db": ("ai.outbox.db", ("phase:claim",)),
@@ -968,6 +976,336 @@ def run(args):
                 data=b"".join(redis_command("UNLINK", key) for key in keys))
 
 
+def run_segmented(args):
+    """V9.2 Stage F11 time-segmented soak & mixed-load runner with streaming JSONL, independent schedulers,
+    chunked ledger reconciliation, and explicit natural-expiry verification."""
+    capacity_meta = f11_engine.validate_capacity_guard(
+        stock=args.stock,
+        planned_requests=args.requests,
+        max_holds_limit=args.max_holds_limit,
+        allow_exceed_max_holds=args.allow_exceed_max_holds,
+    )
+    rng = random.Random(args.seed)
+    campaign = 800_000_000_000_000_000 + rng.randrange(90_000_000_000_000_000)
+    channel = f"v92{campaign}"
+    secret = secrets.token_bytes(64)
+    ttl = max(1800, args.duration + args.post_load_observe_seconds + 900)
+    expires = int(time.time()) + ttl
+    base_user_id = campaign + 100
+    windows = f11_engine.plan_windows(
+        arrival_rate=args.arrival_rate,
+        duration_s=args.duration,
+        window_seconds=args.window_seconds,
+        base_user_id=base_user_id,
+        campaign_id=campaign,
+    )
+
+    status, packages = call("GET", "packages")
+    if status != 200 or not packages:
+        raise RuntimeError("Local campaign catalog unavailable")
+    package = packages[0]
+    package_id, version, price = int(package["packageId"]), int(package["version"]), int(package["priceFen"])
+    start_delay = 10 if args.mode == "REDIS_MQ" else -60
+    end_delay = max(args.duration + args.post_load_observe_seconds + 600, 900)
+    sql(f"""
+        INSERT INTO ai_local_auth.d_channel_data(id,code,token_secret)
+        VALUES ({campaign},'{channel}','{base64.b64encode(secret).decode()}');
+        INSERT INTO ai_campaign_db.campaign(initial_mode,campaign_id,package_id,package_version,start_at,end_at,status,price_fen,total,available)
+        VALUES ('{args.mode}',{campaign},{package_id},{version},TIMESTAMPADD(SECOND,{start_delay},UTC_TIMESTAMP(3)),
+            TIMESTAMPADD(SECOND,{end_delay},UTC_TIMESTAMP(3)),'ACTIVE',{price},{args.stock},{args.stock});
+    """)
+    prefix = args.redis_prefix
+    installed_ranges = []
+
+    def install_window_sessions(window):
+        payload = b"".join(
+            redis_command("SETEX", f"{prefix}-user_login_{channel}_{uid}", ttl, json.dumps({"id": str(uid)}))
+            for uid in range(window.user_start, window.user_end_exclusive)
+        )
+        res = compose("exec", "-T", "redis", "redis-cli", "--pipe", data=payload)
+        if "errors: 0" not in res:
+            raise RuntimeError(f"Unable to install Redis sessions for window {window.window_index}")
+        installed_ranges.append((window.user_start, window.user_end_exclusive))
+
+    def headers(user, request=None):
+        result = {"code": channel, "token": signed_session(user, secret, expires)}
+        if request:
+            result.update({"Content-Type": "application/json", "Idempotency-Key": request})
+        return result
+
+    def classify_tuple(http_status, body):
+        purchase = body.get("purchaseNo") if isinstance(body, dict) else None
+        if http_status == 202 and isinstance(purchase, str) and purchase.isdecimal():
+            return "accepted", purchase
+        code = body.get("code") if isinstance(body, dict) else None
+        if http_status == 429:
+            return ("campaign_busy" if code == "CAMPAIGN_BUSY" else "gateway_busy"), None
+        if http_status == 409 and code == "CAMPAIGN_SOLD_OUT":
+            return "sold_out", None
+        if http_status == 503 and code == "CAMPAIGN_ADMISSION_UNAVAILABLE":
+            return "admission_unavailable", None
+        reason = "unknown" if http_status in (0, 202, 502, 504) or code == "PURCHASE_RESULT_UNKNOWN" else f"http_{http_status}:{code}"
+        return reason, None
+
+    try:
+        epoch = None
+        if args.mode == "REDIS_MQ":
+            def ready_epoch():
+                value = sql(f"""
+                    SELECT epoch FROM ai_campaign_db.campaign_runtime
+                     WHERE campaign_id={campaign} AND mode='REDIS_MQ' AND state='OPEN';
+                """)
+                return int(value) if value else None
+            epoch = wait_for("automatic Redis warmup", ready_epoch, timeout=30)
+            wait_for("campaign opening", lambda: sql(f"""
+                SELECT start_at<=UTC_TIMESTAMP(3) FROM ai_campaign_db.campaign WHERE campaign_id={campaign};
+            """) == "1", timeout=20)
+
+        use_terminal = (args.pay_ratio > 0.0 or args.cancel_ratio > 0.0)
+        planner = f11_engine.TerminalActionPlanner(
+            args.pay_ratio, args.cancel_ratio, args.natural_expiry_ratio, seed=args.seed
+        )
+
+        with f11_engine.JsonlStreamWriter(args.output_jsonl) as writer:
+            def do_pay(user_id, _key, _pno, order_no):
+                t0 = time.perf_counter()
+                try:
+                    st, _ = call("POST", f"orders/{int(order_no)}/payments", headers(user_id))
+                except (OSError, http.client.HTTPException):
+                    THREAD.connection.close()
+                    st = 0
+                return st, round((time.perf_counter() - t0) * 1000, 1)
+
+            def do_cancel(user_id, _key, _pno, order_no):
+                t0 = time.perf_counter()
+                try:
+                    st, _ = call("POST", f"orders/{int(order_no)}/cancel", headers(user_id))
+                except (OSError, http.client.HTTPException):
+                    THREAD.connection.close()
+                    st = 0
+                return st, round((time.perf_counter() - t0) * 1000, 1)
+
+            terminal_scheduler = f11_engine.TerminalActionScheduler(
+                planner=planner,
+                qps=args.terminal_qps,
+                workers=args.terminal_workers,
+                pay_fn=do_pay,
+                cancel_fn=do_cancel,
+                writer=writer,
+            )
+            if use_terminal:
+                terminal_scheduler.start()
+
+            def do_poll(user_id, req_key, purchase_no):
+                try:
+                    st, view = call("GET", f"purchases/{req_key}", headers(user_id), require_no_store=True)
+                except (OSError, http.client.HTTPException):
+                    THREAD.connection.close()
+                    return 0, None, None, ""
+                retry_after = getattr(THREAD, "retry_after", "")
+                if st != 200 or not isinstance(view, dict):
+                    return st, None, None, retry_after
+                return st, view.get("orderStatus"), view.get("orderNo"), retry_after
+
+            def on_payable(user_id, req_key, purchase_no, order_no, _obs_t):
+                if use_terminal:
+                    terminal_scheduler.assign_and_submit(user_id, req_key, purchase_no, order_no)
+
+            poll_scheduler = f11_engine.LiveLookupScheduler(
+                qps=args.live_poll_qps,
+                workers=args.live_poll_workers,
+                fetch_fn=do_poll,
+                on_payable=on_payable,
+                seed=args.seed,
+                writer=writer,
+            )
+            poll_scheduler.start()
+
+            def do_submit(_idx, user_id, req_key):
+                t0 = time.perf_counter()
+                try:
+                    st, body = call(
+                        "POST",
+                        "purchases",
+                        headers(user_id, req_key),
+                        json.dumps({
+                            "orderType": "SECKILL",
+                            "campaignId": str(campaign),
+                            "packageId": str(package_id),
+                            "packageVersion": version,
+                            "campaignPriceFen": price,
+                        }),
+                    )
+                except (OSError, http.client.HTTPException):
+                    THREAD.connection.close()
+                    st, body = 0, None
+                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+                reason, purchase_no = classify_tuple(st, body)
+                return reason, elapsed_ms, purchase_no
+
+            lock_start = row_lock_millis()
+            timers_before = sample_campaign_timers()
+            with monitor_order_backlog(campaign) as backlog:
+                arrival_result = f11_engine.run_segmented_arrivals(
+                    windows=windows,
+                    arrival_rate=args.arrival_rate,
+                    workers=args.workers,
+                    submit_fn=do_submit,
+                    on_window_start=install_window_sessions,
+                    on_accepted=lambda att: poll_scheduler.schedule(att.user_id, att.request_id, att.purchase_no, att.submit_mono_s),
+                    writer=writer,
+                )
+                # Wait for all accepted intents/orders to drain before closing poll & terminal schedulers.
+                def orders_drained():
+                    pending = sql(f"""
+                        SELECT COUNT(*) FROM ai_campaign_db.campaign_intent
+                         WHERE campaign_id={campaign} AND state='QUEUED';
+                    """)
+                    if pending != "0":
+                        return False
+                    missing_orders = sql(f"""
+                        SELECT COUNT(*) FROM ai_campaign_db.campaign_reservation r
+                          LEFT JOIN ai_order_db.orders o USING(purchase_no)
+                         WHERE r.campaign_id={campaign} AND o.order_no IS NULL;
+                    """)
+                    return missing_orders == "0"
+
+                wait_for("segmented order creation drain", orders_drained, timeout=max(120, args.duration))
+                orders_ready_at = time.perf_counter()
+
+            live_poll_summary = poll_scheduler.stop()
+            terminal_summary = terminal_scheduler.drain_and_close() if use_terminal else None
+
+            if args.post_load_observe_seconds > 0:
+                time.sleep(args.post_load_observe_seconds)
+
+            lock_millis = row_lock_millis() - lock_start
+            timers = timer_deltas(timers_before, sample_campaign_timers())
+            available_stock = int(sql(f"SELECT available FROM ai_campaign_db.campaign WHERE campaign_id={campaign};"))
+
+            def iter_ledger_chunks():
+                chunk_size = args.ledger_chunk_size
+                total_users = args.requests
+                for offset in range(0, total_users, chunk_size):
+                    u_start = base_user_id + offset
+                    u_end = base_user_id + min(total_users, offset + chunk_size) - 1
+                    raw_lines = sql(f"""
+                        SELECT p.purchase_no, p.user_id, p.request_id, p.admission_mode,
+                               COALESCE(i.state,'-'), COALESCE(i.reason,'-'),
+                               COALESCE(CAST(r.reservation_id AS CHAR),''), COALESCE(r.status,''),
+                               COALESCE(CAST(r.user_id AS CHAR),''), COALESCE(CAST(r.order_no AS CHAR),''),
+                               COALESCE((SELECT COUNT(*) FROM ai_campaign_db.campaign_stock_flow f WHERE f.reservation_id=r.reservation_id AND f.operation='RESERVE'), 0),
+                               COALESCE((SELECT COUNT(*) FROM ai_campaign_db.campaign_stock_flow f WHERE f.reservation_id=r.reservation_id AND f.operation='SELL'), 0),
+                               COALESCE((SELECT COUNT(*) FROM ai_campaign_db.campaign_stock_flow f WHERE f.reservation_id=r.reservation_id AND f.operation='RELEASE'), 0),
+                               COALESCE(CAST(o.order_no AS CHAR),''), COALESCE(o.status,''),
+                               COALESCE(CAST(o.user_id AS CHAR),''), COALESCE(CAST(o.reservation_id AS CHAR),''),
+                               COALESCE(o.amount_fen,-1), COALESCE(o.credits,-1), COALESCE(o.fulfillment_status,''),
+                               COALESCE(pay.status,''), COALESCE(pay.amount_fen,-1),
+                               COALESCE((SELECT COUNT(*) FROM ai_creation_db.credit_ledger l WHERE l.biz_type='ORDER' AND l.biz_id=o.order_no AND l.action='GRANT'), 0),
+                               COALESCE((SELECT CAST(MIN(l.user_id) AS CHAR) FROM ai_creation_db.credit_ledger l WHERE l.biz_type='ORDER' AND l.biz_id=o.order_no AND l.action='GRANT'), ''),
+                               COALESCE((SELECT SUM(l.delta_available) FROM ai_creation_db.credit_ledger l WHERE l.biz_type='ORDER' AND l.biz_id=o.order_no AND l.action='GRANT'), -1),
+                               TIMESTAMPDIFF(MICROSECOND, COALESCE(i.accepted_at,p.created_at), o.created_at) DIV 1000,
+                               TIMESTAMPDIFF(MICROSECOND, COALESCE(i.accepted_at,p.created_at), r.created_at) DIV 1000
+                          FROM ai_campaign_db.purchase_request p
+                          LEFT JOIN ai_campaign_db.campaign_intent i USING(purchase_no)
+                          LEFT JOIN ai_campaign_db.campaign_reservation r USING(purchase_no)
+                          LEFT JOIN ai_order_db.orders o USING(purchase_no)
+                          LEFT JOIN ai_pay_db.payment pay ON pay.order_no=o.order_no
+                         WHERE p.user_id BETWEEN {u_start} AND {u_end}
+                           AND p.request_id LIKE 'load-{campaign}-%';
+                    """).splitlines()
+                    rows_out = []
+                    for line in raw_lines:
+                        cols = line.split("\t")
+                        rows_out.append(f11_engine.LedgerRow(
+                            purchase_no=cols[0], user_id=cols[1], request_id=cols[2], admission_mode=cols[3],
+                            intent_state=cols[4], intent_reason=cols[5],
+                            reservation_id=cols[6] or None, reservation_status=cols[7] or None,
+                            reservation_user_id=cols[8] or None, reservation_order_no=cols[9] or None,
+                            reserve_flows=int(cols[10]), sell_flows=int(cols[11]), release_flows=int(cols[12]),
+                            order_no=cols[13] or None, order_status=cols[14] or None,
+                            order_user_id=cols[15] or None, order_reservation_id=cols[16] or None,
+                            order_amount_fen=None if int(cols[17]) < 0 else int(cols[17]),
+                            order_credits=None if int(cols[18]) < 0 else int(cols[18]),
+                            fulfillment_status=cols[19] or None,
+                            payment_status=cols[20] or None,
+                            payment_amount_fen=None if int(cols[21]) < 0 else int(cols[21]),
+                            grant_count=int(cols[22]), grant_user_id=cols[23] or None,
+                            grant_credits=None if int(cols[24]) < 0 else int(cols[24]),
+                            order_create_ms=None if cols[25] == "NULL" else int(cols[25]),
+                            reserve_ms=None if cols[26] == "NULL" else int(cols[26]),
+                        ))
+                    yield rows_out
+
+            ledger = f11_engine.verify_segmented_ledger(
+                expected_mode=args.mode,
+                stock_total=args.stock,
+                available_stock=available_stock,
+                accepted_purchases=arrival_result["accepted_purchases"],
+                terminal_assignments=terminal_scheduler.assignments if use_terminal else {},
+                chunk_iter=iter_ledger_chunks(),
+                require_natural_expiry_converged=args.require_natural_expiry_converged,
+                writer=writer,
+            )
+            drain_s = round(max(0.0, orders_ready_at - arrival_result["admitted_mono_s"]), 2)
+            total_span_s = max(0.001, orders_ready_at - arrival_result["started_mono_s"])
+            accepted_cnt = arrival_result["responses"].get("accepted", 0)
+            final_summary = {
+                "segmented": True,
+                "seed": args.seed,
+                "mode": args.mode,
+                "campaign": str(campaign),
+                "requests": arrival_result["planned"],
+                "sent_requests": arrival_result["sent"],
+                "not_sent_requests": arrival_result["not_sent"],
+                "missed": arrival_result["missed"],
+                "workers": args.workers,
+                "offered_qps": args.arrival_rate,
+                "offer_duration_s": args.duration,
+                "window_seconds": args.window_seconds,
+                "capacity": capacity_meta,
+                "accepted": accepted_cnt,
+                "gateway_busy": arrival_result["responses"].get("gateway_busy", 0),
+                "campaign_busy": arrival_result["responses"].get("campaign_busy", 0),
+                "sold_out": arrival_result["responses"].get("sold_out", 0),
+                "admission_unavailable": arrival_result["responses"].get("admission_unavailable", 0),
+                "offered_acceptance_ratio": round(accepted_cnt / arrival_result["planned"], 4) if arrival_result["planned"] else None,
+                "sent_acceptance_ratio": round(accepted_cnt / arrival_result["sent"], 4) if arrival_result["sent"] else None,
+                "elapsed_s": arrival_result["elapsed_s"],
+                "order_drain_s": drain_s,
+                "orders_confirmed": ledger["orders_confirmed"],
+                "orders_per_second_with_drain": round(ledger["orders_confirmed"] / total_span_s, 2),
+                "responses": arrival_result["responses"],
+                "admission_ms": arrival_result["admission_ms"],
+                "order_create_ms": ledger["order_create_ms"],
+                "reservation_ms": ledger["reservation_ms"],
+                "inventory": ledger["inventory"],
+                "order_states": ledger["order_states"],
+                "queue_rejections": ledger["queue_rejections"],
+                "natural_expiry": ledger["natural_expiry"],
+                "ledger_ok": ledger["ok"],
+                "ledger_anomalies": ledger["anomalies_sample"],
+                "live_status_polls": live_poll_summary,
+                "terminal_actions": terminal_summary,
+                "mysql_global_row_lock_wait_ms": lock_millis,
+                "campaign_timers": timers,
+                "windows": arrival_result["windows"],
+                **backlog,
+            }
+            writer.write("final_summary", final_summary)
+            print(json.dumps(final_summary, ensure_ascii=False), flush=True)
+            if not ledger["ok"]:
+                raise RuntimeError(f"Segmented ledger verification failed with {ledger['anomaly_count']} anomaly(ies)")
+    finally:
+        sql(f"DELETE FROM ai_local_auth.d_channel_data WHERE id={campaign} AND code='{channel}';")
+        compose("exec", "-T", "redis", "redis-cli", "UNLINK", f"{prefix}-channel_data_{channel}")
+        for u_start, u_end in installed_ranges:
+            for offset in range(u_start, u_end, 5000):
+                batch_end = min(u_end, offset + 5000)
+                payload = b"".join(redis_command("UNLINK", f"{prefix}-user_login_{channel}_{uid}") for uid in range(offset, batch_end))
+                compose("exec", "-T", "redis", "redis-cli", "--pipe", data=payload)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--requests", type=int)
@@ -1000,15 +1338,39 @@ if __name__ == "__main__":
                         help="exercise purchase dispatch and deadlines on a separate local topic")
     parser.add_argument("--arrival-rate", type=int, metavar="QPS", help="submit at a fixed offered arrival rate")
     parser.add_argument("--duration", type=int, default=60, metavar="SECONDS")
+    # V9.2 Stage F11 time-segmented soak, streaming JSONL, independent lookup & pay/cancel/natural-expiry flags
+    parser.add_argument("--segmented", action="store_true",
+                        help="enable F11 time-segmented generation, streaming JSONL, chunked ledger check and independent schedulers")
+    parser.add_argument("--window-seconds", type=int, default=60, metavar="SECONDS",
+                        help="time window length for segmented generation and session batching (default 60)")
+    parser.add_argument("--seed", type=int, default=20261229, help="deterministic RNG seed for segmented runs")
+    parser.add_argument("--output-jsonl", type=Path, help="stream F11 per-window/purchase/poll/terminal/ledger events to JSONL")
+    parser.add_argument("--live-poll-workers", type=int, default=8, help="worker threads for independent live lookup scheduler (1..64)")
+    parser.add_argument("--pay-ratio", type=float, default=0.0, help="proportion of created orders assigned to simulated payment (0..1)")
+    parser.add_argument("--cancel-ratio", type=float, default=0.0, help="proportion of created orders assigned to active cancel (0..1)")
+    parser.add_argument("--natural-expiry-ratio", type=float, default=1.0,
+                        help="proportion of created orders left for natural expiry (0..1)")
+    parser.add_argument("--terminal-qps", type=int, default=100, help="QPS cap for independent pay/cancel terminal scheduler")
+    parser.add_argument("--terminal-workers", type=int, default=8, help="worker threads for independent pay/cancel scheduler")
+    parser.add_argument("--post-load-observe-seconds", type=int, default=0,
+                        help="extra observation wait after load/drain (e.g. 900s for 15-minute payment window convergence)")
+    parser.add_argument("--require-natural-expiry-converged", action="store_true",
+                        help="assert every natural-expiry order reached CLOSED + RELEASED by ledger check time")
+    parser.add_argument("--ledger-chunk-size", type=int, default=5000, help="rows per chunk during segmented SQL ledger reconciliation")
+    parser.add_argument("--max-holds-limit", type=int, default=10000,
+                        help="configured AI_CAMPAIGN_MAX_HOLDS boundary for capacity-protection guard check")
+    parser.add_argument("--allow-exceed-max-holds", action="store_true",
+                        help="explicitly acknowledge running above default 10,000 holds limit (must match raised config or rotation)")
     options = parser.parse_args()
     if options.jmeter and (not options.arrival_rate or not options.jmeter.is_file() or not os.getenv("JAVA_HOME")
                            or options.live_poll_qps or options.broker_pause_seconds or options.expire_in_queue
-                           or options.order_create_probes or options.outbox_probes):
-        parser.error("JMeter requires JAVA_HOME, an existing jar and --arrival-rate without live polling, outages or probes")
+                           or options.order_create_probes or options.outbox_probes or options.segmented):
+        parser.error("JMeter requires JAVA_HOME, an existing jar and --arrival-rate without live polling, outages, probes or --segmented")
     if min(options.lookup_qps, options.gateway_port, options.campaign_port) < 1:
         parser.error("Ports and lookup QPS must be positive")
-    if not 0 <= options.live_poll_qps <= 100:
-        parser.error("Require 0 <= live poll QPS <= 100")
+    live_poll_cap = 500 if options.segmented else 100
+    if not 0 <= options.live_poll_qps <= live_poll_cap:
+        parser.error(f"Require 0 <= live poll QPS <= {live_poll_cap}")
     if options.live_terminal_probes and (not options.live_poll_qps or options.expire_in_queue or options.sold_out_probes):
         parser.error("Live terminal probes require polling and are incompatible with expiry and sold-out probes")
     if options.pause and (options.mode != "REDIS_MQ" or not os.environ.get("AI_INTERNAL_KEY")
@@ -1036,6 +1398,28 @@ if __name__ == "__main__":
     else:
         options.requests = 10000 if options.requests is None else options.requests
         options.stock = 1000 if options.stock is None else options.stock
+    if options.segmented:
+        if options.arrival_rate is None:
+            parser.error("--segmented requires --arrival-rate and --duration")
+        if not (1 <= options.stock <= options.requests <= 500000 and 1 <= options.workers <= 256):
+            parser.error("Segmented mode requires 1 <= stock <= requests <= 500000 and 1 <= workers <= 256")
+        if not (1 <= options.window_seconds <= 300 and 1 <= options.live_poll_workers <= 64 and 1 <= options.terminal_workers <= 64):
+            parser.error("Invalid segmented window or scheduler worker bounds")
+        if abs((options.pay_ratio + options.cancel_ratio + options.natural_expiry_ratio) - 1.0) > 1e-6:
+            parser.error("--pay-ratio + --cancel-ratio + --natural-expiry-ratio must sum to 1.0")
+        if (options.pay_ratio > 0 or options.cancel_ratio > 0) and options.live_poll_qps <= 0:
+            parser.error("Active pay/cancel ratios require --live-poll-qps > 0 to observe orderNo")
+        try:
+            f11_engine.validate_capacity_guard(
+                stock=options.stock,
+                planned_requests=options.requests,
+                max_holds_limit=options.max_holds_limit,
+                allow_exceed_max_holds=options.allow_exceed_max_holds,
+            )
+        except ValueError as cap_err:
+            parser.error(str(cap_err))
+        run_segmented(options)
+        raise SystemExit(0)
     if not (1 <= options.stock <= options.requests <= 30000 and 1 <= options.workers <= 128):
         parser.error("Require 1 <= stock <= requests <= 30000 and 1 <= workers <= 128")
     if options.expire_in_queue and (options.mode != "REDIS_MQ" or not options.project or not options.compose_file
