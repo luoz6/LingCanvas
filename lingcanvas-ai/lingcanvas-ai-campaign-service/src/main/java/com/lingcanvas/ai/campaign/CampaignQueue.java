@@ -37,7 +37,11 @@ class CampaignQueue {
         return new ResponseStatusException(SERVICE_UNAVAILABLE,"PURCHASE_RESULT_UNKNOWN");
     }
 
-    record Admission(CampaignQueueRedis.Hold hold,boolean replay) {}
+    record Admission(CampaignQueueRedis.Hold hold, boolean replay, boolean conflict) {
+        Admission(CampaignQueueRedis.Hold hold, boolean replay) {
+            this(hold, replay, false);
+        }
+    }
 
     Admission admit(CampaignRuntime.Route route,PurchaseReplay.Key key,byte[] hash,PurchaseController.Purchase quote) {
         if (!route.open()) throw unavailable();
@@ -50,8 +54,9 @@ class CampaignQueue {
             throw unknown();
         }
         return switch (result) {
-            case CREATED -> new Admission(hold,false);
-            case REPLAY, CONFLICT -> new Admission(null,true);
+            case CREATED -> new Admission(hold,false,false);
+            case REPLAY -> new Admission(null,true,false);
+            case CONFLICT -> new Admission(null,true,true);
             case ALREADY_HELD -> throw new ResponseStatusException(CONFLICT,"ALREADY_RESERVED");
             case ALREADY_PURCHASED -> throw new ResponseStatusException(CONFLICT,"ALREADY_PURCHASED");
             case SOLD_OUT -> throw new ResponseStatusException(CONFLICT,"CAMPAIGN_SOLD_OUT");

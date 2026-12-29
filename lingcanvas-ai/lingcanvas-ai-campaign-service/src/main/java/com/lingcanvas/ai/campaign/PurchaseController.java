@@ -158,7 +158,7 @@ class PurchaseController {
             if (route.mode()==CampaignRuntime.Mode.MYSQL) admission.take(route.campaign());
             else {
                 var result = queue.admit(route,key,hash,request);
-                if (result.replay()) return resolveTemporaryReplay(key,hash);
+                if (result.replay()) return resolveTemporaryReplay(key,hash,result.conflict() ? "lua_conflict" : "lua_replay");
                 hold = result.hold();
             }
         }
@@ -170,13 +170,12 @@ class PurchaseController {
                             tx.execute(status -> persist(key,request,packageId,route,hash,temporary))));
         } catch (DuplicateKeyException duplicate) {
             if (temporary != null) queue.reclaim(route,temporary);
-            return accepted(key,hash,replay.verifyAfterRollback(key).orElseThrow(() -> temporary == null
-                    ? duplicate : CampaignQueue.unknown()));
+            return verifyAndResolve(key, hash, "tx_duplicate", () -> temporary == null ? duplicate : CampaignQueue.unknown());
         } catch (ResponseStatusException rejection) {
             if (temporary != null) queue.reclaim(route,temporary);
             switch (rejection.getReason()) {
                 case "PRICE_CHANGED", "PACKAGE_UNAVAILABLE", "CAMPAIGN_UNAVAILABLE", "ALREADY_RESERVED", "ALREADY_PURCHASED" -> {
-                    return accepted(key,hash,replay.verifyAfterRollback(key).orElseThrow(() -> rejection));
+                    return verifyAndResolve(key, hash, "tx_refusal", () -> rejection);
                 }
                 default -> throw rejection;
             }
@@ -185,10 +184,12 @@ class PurchaseController {
             try {
                 found = replay.verifyAfterRollback(key);
             } catch (ResponseStatusException unavailable) {
+                replay.recordVerification("tx_unknown", "unavailable");
                 failure.addSuppressed(unavailable);
                 throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", failure);
             }
-            if (found.isPresent()) return accepted(key, hash, found.get());
+            if (found.isPresent()) return acceptedWithTrigger(key, hash, found.get(), "tx_unknown");
+            replay.recordVerification("tx_unknown", "not_found");
             throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", failure);
         }
         replay.remember(key, new PurchaseReplay.Committed(number, hash));
@@ -235,14 +236,45 @@ class PurchaseController {
         return no;
     }
 
-    private Accepted resolveTemporaryReplay(PurchaseReplay.Key key,byte[] hash) {
+    private Accepted resolveTemporaryReplay(PurchaseReplay.Key key, byte[] hash, String trigger) {
         Optional<PurchaseReplay.Committed> found;
         try {
             found = replay.verifyAfterRollback(key);
         } catch (ResponseStatusException unavailable) {
-            throw new ResponseStatusException(SERVICE_UNAVAILABLE,"PURCHASE_RESULT_UNKNOWN",unavailable);
+            replay.recordVerification(trigger, "unavailable");
+            throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", unavailable);
         }
-        return accepted(key,hash,found.orElseThrow(CampaignQueue::unknown));
+        if (found.isEmpty()) {
+            // Only an uncommitted temporary hold exists in Redis; never issue a final CONFLICT from temp data.
+            replay.recordVerification(trigger, "not_found");
+            throw CampaignQueue.unknown();
+        }
+        return acceptedWithTrigger(key, hash, found.get(), trigger);
+    }
+
+    private Accepted verifyAndResolve(PurchaseReplay.Key key, byte[] hash, String trigger,
+                                      java.util.function.Supplier<RuntimeException> ifAbsent) {
+        Optional<PurchaseReplay.Committed> found;
+        try {
+            found = replay.verifyAfterRollback(key);
+        } catch (ResponseStatusException unavailable) {
+            replay.recordVerification(trigger, "unavailable");
+            throw unavailable;
+        }
+        if (found.isEmpty()) {
+            replay.recordVerification(trigger, "not_found");
+            throw ifAbsent.get();
+        }
+        return acceptedWithTrigger(key, hash, found.get(), trigger);
+    }
+
+    private Accepted acceptedWithTrigger(PurchaseReplay.Key key, byte[] hash, PurchaseReplay.Committed saved, String trigger) {
+        if (!MessageDigest.isEqual(saved.hash(), hash)) {
+            replay.recordVerification(trigger, "conflict");
+            throw new ResponseStatusException(CONFLICT, "IDEMPOTENCY_CONFLICT");
+        }
+        replay.recordVerification(trigger, "replayed");
+        return new Accepted(key.requestId(), saved.number());
     }
 
     private Accepted accepted(PurchaseReplay.Key key, byte[] hash, PurchaseReplay.Committed saved) {
@@ -255,6 +287,7 @@ class PurchaseController {
         var identity=new PurchaseReplay.Key(user,key);
         var saved=pending.getIfPresent(identity);
         if (saved==null || runtime.recentlyCompleted(saved.reservation())) {
+            meters.counter("ai.campaign.lookup.requests", "source", "primary").increment();
             saved=budget.call(CampaignDbBudget.Work.DETAIL, () -> find(user,key))
                     .orElseThrow(() -> new ResponseStatusException(NOT_FOUND,"PURCHASE_NOT_FOUND"));
             if ("REDIS_MQ".equals(saved.mode()) && "QUEUED".equals(saved.state())) {
@@ -263,6 +296,7 @@ class PurchaseController {
                 pending.invalidate(identity);
             }
         } else {
+            meters.counter("ai.campaign.lookup.requests", "source", "cache").increment();
             meters.counter("ai.campaign.lookup.queued.hits").increment();
         }
         if ("REDIS_MQ".equals(saved.mode())) {

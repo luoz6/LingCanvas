@@ -37,6 +37,7 @@ class PurchaseReplay {
     private final Cache<Key, Committed> committed = Caffeine.newBuilder().maximumSize(10_000)
             .expireAfterWrite(Duration.ofSeconds(60)).build();
     private final ConcurrentHashMap<Key, CompletableFuture<Optional<Committed>>> inFlight = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Key, CompletableFuture<Optional<Committed>>> verifyInFlight = new ConcurrentHashMap<>();
 
     @Autowired
     PurchaseReplay(JdbcTemplate db, MeterRegistry meters, CampaignDbBudget budget,
@@ -110,7 +111,44 @@ class PurchaseReplay {
     }
 
     Optional<Committed> verifyAfterRollback(Key key) {
-        return readPrimary(key, "verify");
+        Committed hit = committed.getIfPresent(key);
+        if (hit != null) {
+            meters.counter("ai.campaign.replay.cache.hits").increment();
+            return Optional.of(hit);
+        }
+        var pending = new CompletableFuture<Optional<Committed>>();
+        var current = verifyInFlight.putIfAbsent(key, pending);
+        if (current != null) {
+            meters.counter("ai.campaign.replay.coalesced", "phase", "verify").increment();
+            try {
+                return current.get(sharedWaitMs, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException timeout) {
+                meters.counter("ai.campaign.replay.shared.timeouts").increment();
+                throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", timeout);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", interrupted);
+            } catch (ExecutionException failure) {
+                if (failure.getCause() instanceof RuntimeException cause) throw cause;
+                if (failure.getCause() instanceof Error fatal) throw fatal;
+                throw new ResponseStatusException(SERVICE_UNAVAILABLE, "PURCHASE_RESULT_UNKNOWN", failure);
+            }
+        }
+        try {
+            hit = committed.getIfPresent(key);
+            var result = hit == null ? readPrimary(key, "verify") : Optional.of(hit);
+            pending.complete(result);
+            return result;
+        } catch (RuntimeException | Error failure) {
+            pending.completeExceptionally(failure);
+            throw failure;
+        } finally {
+            verifyInFlight.remove(key, pending);
+        }
+    }
+
+    void recordVerification(String trigger, String outcome) {
+        meters.counter("ai.campaign.replay.verifications", "trigger", trigger, "outcome", outcome).increment();
     }
 
     void remember(Key key, Committed result) {

@@ -35,9 +35,21 @@ end
 local same = redis.call('HGET', KEYS[4], requestKey)
 if same then
     local prior = hold(same)
-    if not prior or prior.user ~= user or prior.request ~= request or not prior.hash
-        or (prior.state ~= 'HELD' and prior.state ~= 'CONFIRMED' and prior.state ~= 'SOLD') then return 'NOT_READY' end
-    return prior.hash == ARGV[4] and 'REPLAY' or 'CONFLICT'
+    if not prior or prior.user ~= user or prior.request ~= request or not prior.hash then
+        return 'NOT_READY'
+    end
+    if prior.state == 'HELD' or prior.state == 'CONFIRMED' or prior.state == 'SOLD' then
+        return prior.hash == ARGV[4] and 'REPLAY' or 'CONFLICT'
+    end
+    if prior.state == 'RELEASED' then
+        -- Only a durably accepted persistent release (never an ABORTED orphan or incomplete write)
+        -- may serve as an in-epoch replay/conflict hint before verifying on MySQL primary.
+        if prior.persistent == true and prior.releaseApplied == true and prior.purchase then
+            return prior.hash == ARGV[4] and 'REPLAY' or 'CONFLICT'
+        end
+        return 'NOT_READY'
+    end
+    return 'NOT_READY'
 end
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)

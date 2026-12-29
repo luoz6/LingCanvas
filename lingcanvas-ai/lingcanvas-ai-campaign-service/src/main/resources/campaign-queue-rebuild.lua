@@ -29,8 +29,10 @@ if op == 'health' or op == 'stock' then
         return 'NOT_READY'
     end
     local occupied = redis.call('HLEN', KEYS[3]) - 1
-    if tonumber(stock) + occupied ~= total or redis.call('HLEN', KEYS[4]) ~= occupied + 1
-        or redis.call('HLEN', KEYS[5]) < occupied + 1 then return 'NOT_READY' end
+    local requestsLen = redis.call('HLEN', KEYS[4])
+    local holdsLen = redis.call('HLEN', KEYS[5])
+    if tonumber(stock) + occupied ~= total or requestsLen < occupied + 1
+        or holdsLen < requestsLen then return 'NOT_READY' end
     return op == 'stock' and stock or 'OK'
 end
 

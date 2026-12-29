@@ -114,7 +114,8 @@ Content-Type: application/json
 2. 使用有界 Caffeine（首轮每实例 1 万条、60 秒），可选普通 Redis（5 分钟 TTL），不占用交易 Redis。提交后才能回填。命中且摘要相同则重放，摘要不同返回 IDEMPOTENCY_CONFLICT。未命中时合并同键请求，在独立预算内查一次主库唯一索引。查询预算耗尽返回 429，主库不可核实时返回 503。数据库唯一键始终保留。
 3. 对新请求先做用户频控。REDIS_MQ 在 reserve.lua 中依次核验同键、活动、资格与余量，最后消耗活动令牌并预扣。MYSQL 沿用原活动桶。把准入拒绝移出数据库事务异常处理块，限流、未开放和售罄不触发通用二次查库。冷请求仍可能有一次幂等读。
 4. **保留并发调价与下架重放。** NORMAL、MYSQL 和 T1 事务内遇到唯一键冲突、PRICE_CHANGED、PACKAGE_UNAVAILABLE 或资格冲突时，先结束原事务，再用新主库读核对同键购买。已提交且摘要相同返回原购买号及原快照，摘要不同返回 409，查无记录才返回原业务拒绝。提交结果不明按 2.1 处理。首次查库后若 Redis 已有同键临时记录，优先处理 REPLAY 或 CONFLICT，不能被库存为零掩盖。
-5. 只有 Lua 返回 CREATED 的调用者可以用本次临时凭证提交 T1。REPLAY 或 CONFLICT 先核验持久映射。仅有临时记录时返回 503 PURCHASE_RESULT_UNKNOWN，不以尚未提交的摘要作最终裁决。跨活动竞争失败方只回收本次额外凭证。已受理请求在 Redis 故障期间仍可通过主库重放。
+5. 只有 Lua 返回 CREATED 的调用者可以用本次临时凭证提交 T1。REPLAY 或 CONFLICT 先核验持久映射，并在 `PurchaseReplay.verifyAfterRollback` 内按 `(user, requestId)` 同键合并。仅有临时记录时返回 503 PURCHASE_RESULT_UNKNOWN，不以尚未提交的摘要作最终裁决。跨活动竞争失败方只回收本次额外凭证。已受理请求在 Redis 故障期间仍可通过主库重放。
+6. **V9.2 开放态快速准入与前端未知结果语义。** 开放态 `REDIS_MQ` 跳过首跳冷读，`queueFull()` 在 Lua 前执行，普通 `BUSY`、`SOLD_OUT`、`NOT_OPEN`、`PRICE_CHANGED` 等准入拒绝不追加通用幂等查库（全新键新增核验 SQL 为 0）。若请求在到达活动内映射或 T1 唯一键前已被提前拒绝（如队列满、跨活动旧键、重建后历史释放映射未载入），允许先返回本次准入结果，原已受理购买仍可通过 `GET /api/purchases/{requestId}` 查回。客户端对曾出现超时、丢响应或 5xx 未知结果的提交（`verifyBeforeRetry=true`），后续预查 404 且原键重试遇售罄或调价等 4xx 拒绝时，**不得清除待查记录或自动生成新请求号**，须保留原键核对入口并执行有界退避。
 
 ## 3. 活动缓存与 Redis 预扣协议
 
@@ -136,8 +137,8 @@ Content-Type: application/json
 | publish-fence | Hash | 持久保留操作版本、重建编号和目标代次。接管时原子提升版本，快照写入与发布均要求精确匹配。键缺失时先隔离旧写入，再从主库恢复保护状态 |
 | e:<epoch>:stock | String | 可继续预扣的非负整数。缺失、格式错误或超过总量立即拒绝并告警 |
 | e:<epoch>:users | Hash | userId → reservationId。SOLD 保留，拒绝或释放时按原值删除 |
-| e:<epoch>:requests | Hash | userId + requestId → 摘要与 reservationId。仅用于同活动临时去重 |
-| e:<epoch>:holds | Hash | reservationId → 用户、请求号、购买号、状态和版本 |
+| e:<epoch>:requests | Hash | userId + requestId → reservationId。当前代除占用态外，**已受理持久拒绝或释放**也保留此映射以供同代重放/冲突提示；仅无主 ABORTED 释放条件删除自身映射。重建快照仅载入 RESERVED 和 SOLD |
+| e:<epoch>:holds | Hash | reservationId → 用户、请求号、购买号、摘要、状态、版本及 `releaseApplied` / `persistent` 释放标记 |
 | e:<epoch>:pending | ZSet | 按下次核验时间排序的临时预扣，成员为 reservationId |
 | gate | Hash | REDIS_MQ 的活动令牌桶，使用 Redis TIME 和独立过期时间。MYSQL 继续使用原 lingcanvas:campaign:admission:<id>，不在已开售活动上切换键 |
 | urate:<userId> | Hash | 新模式每用户每活动频控，独立脚本先执行，同活动同槽，闲置 10 秒过期。只为已认证用户和已知活动创建 |
@@ -149,7 +150,7 @@ Content-Type: application/json
 ### 3.3 reserve.lua
 
 - 输入为预期代次、服务端生成的 purchaseNo 和 reservationId、用户、请求号、摘要、商品与报价。使用 Redis TIME 判断半开窗口 `[start_at, end_at)`。先核验键类型、必要字段、代次和同键请求，再检查活动可用性、用户资格、余量与准入额度。
-- 返回 CREATED、REPLAY、CONFLICT、ALREADY_HELD、ALREADY_PURCHASED、SOLD_OUT、BUSY、NOT_READY、PRICE_CHANGED、NOT_OPEN。不同请求命中 users 时核对 holds 归属。SOLD 返回 ALREADY_PURCHASED，HELD 或 CONFIRMED 返回 ALREADY_HELD（HTTP 409 ALREADY_RESERVED）。绑定缺失或矛盾返回 NOT_READY 并告警。
+- 返回 CREATED、REPLAY、CONFLICT、ALREADY_HELD、ALREADY_PURCHASED、SOLD_OUT、BUSY、NOT_READY、PRICE_CHANGED、NOT_OPEN。同键命中 `requests` 时，对 `HELD`、`CONFIRMED`、`SOLD` 以及显式标记 `state='RELEASED' && persistent=true && releaseApplied=true` 的持久已释放记录，校验用户、请求号与摘要后返回 `REPLAY` 或 `CONFLICT`（再由服务端核实 MySQL 主库）；无主释放（`persistent=false/nil`）或未完成写入一律返回 `NOT_READY`，禁止无主占位冒充已受理。不同请求命中 users 时核对 holds 归属。SOLD 返回 ALREADY_PURCHASED，HELD 或 CONFIRMED 返回 ALREADY_HELD（HTTP 409 ALREADY_RESERVED）。绑定缺失或矛盾返回 NOT_READY 并告警。
 - 校验通过后，一次脚本内写入临时凭证及待核验索引，扣一份库存并绑定用户与请求号。脚本不得遍历所有用户或远程查库。无库存时不创建用户记录。
 - Lua 脚本运行时报错可能留下部分写入。发生异常、核心键丢失或 Redis 主节点身份改变时，将受影响活动置为 PAUSED 并核对。客户端超时用原凭证查询，禁止直接再次 DECR 或 INCR。无持久事实的临时名额按第 5 节处理。
 
@@ -209,7 +210,7 @@ Content-Type: application/json
 }
 ```
 
-- 沿用 LocalEvents.consumeOnce，将消费去重和 T2 放在同一事务。锁顺序为 runtime 共享锁 → intent → 套餐共享锁 → 用户配额 → 活动库存。核对四个定位字段和主库快照，错配隔离并告警。已终态的同一合法命令幂等返回。PAUSED 禁止新 T1，允许处理已持久受理的 T2。
+- 沿用 LocalEvents.consumeOnce 及同语义微批去重（`LocalEvents.claimBatch`），将消费去重和 T2 放在同一事务。锁顺序保持 `runtime 共享锁 → intent(按预占号升序) → 套餐共享锁 → 用户配额(按用户号升序) → 活动库存`。**延后围栏判断**：先核对身份与终态，已终态的旧消息可幂等完成，仅对仍为 `QUEUED` 的项应用模式/代次/`REBUILDING`/`PREPARING` 围栏，受围栏项不误写 `consumed_event`。首次投递（默认上限 32）与重试/补投（上限 4，可降至 1）独立分组轮转；已知业务拒绝在事务内逐笔落终态，仅在确认回滚、数据库健康且可归因到单行数据时执行受控二分（最多 5 层、原组共享 12 次尝试预算）；连接/提交未知/共享语法错误立停拆分，可隔离异常可靠写入 `campaign_confirmation_exception` 为 `ISOLATED` 后方可按隔离 ACK。PAUSED 禁止新 T1，允许处理已持久受理的 T2。
 - 锁定 QUEUED 后检查确认截止时间、服务端商品版本、价格、活动状态和配额。正常售罄在 Lua 拦截。持有效预扣进入 T2 却发现数据库余量为零，按 CAMPAIGN_SOLD_OUT 拒绝，同时记录库存偏差并触发该场暂停与核验。截止时间与确认操作由同一凭证锁串行裁决。复用现有配额抢占及 RELEASED 后重购规则。用下列条件更新替代单独的热点行 FOR UPDATE 查询。自然结束以受理时刻校验，人工撤销须显式停止确认并给出拒绝原因。
 - 成功时同事务写 RESERVED、RESERVE 流水、CONFIRMED、Redis 同步任务和原 ai-order-create Outbox。沿用原 create_by，不从消费时间重新计时。首次查单安排在 15 秒后，最迟不超过 create_by。
 - 在 consumeOnce 外层事务中先持有 intent 锁，再用同一 JDBC 事务管理器的 TransactionTemplate（PROPAGATION_NESTED）包住配额和库存变更。业务拒绝异常必须先退出嵌套块触发保存点回滚，外层只捕获明确的业务拒绝，写 REJECTED、reason 和回补任务，连同去重记录一起提交并 ACK。拒绝不写建单消息，不增加数据库库存。
@@ -282,7 +283,7 @@ UPDATE campaign
 
 1. 比较 meta.epoch，代次不明则挂起。旧任务必须关联已提交的重建覆盖记录才能置为 SUPERSEDED。任务状态更新使用租约版本和当前状态条件，禁止迟到的工作线程覆盖终态。
 2. HELD → CONFIRMED → SOLD 均不再扣减。HELD 可以直接进入 SOLD 或 RELEASED，以容忍确认同步延迟。拒绝和 ABORTED 只释放临时预扣。正式释放必须来自 T3 已提交的 RELEASE。
-3. 只有占用态首次进入 RELEASED 才加一，先校验余量小于总量。删除 users、requests 的绑定前逐项比较 reservationId。终态保留去重记录，重复释放、迟到确认不产生变化，SOLD 与 RELEASED 冲突立即隔离。
+3. 只有占用态首次进入 RELEASED 才加一，先校验余量小于总量。删除 users 绑定前比较 `userBinding == reservation`。**区分持久释放与无主 ABORTED 释放**：有持久购买的拒绝或释放标记 `persistent=true` 并保留当前代 `requests[user:request]` 映射以供后续重放/冲突提示；仅无主 `ABORTED` 释放标记 `persistent=false` 并在 `requestBinding == reservation` 时删除映射以允许原键重新申请。迟到投影不得删除新绑定，重复释放与旧格式（`persistent=nil`）保持幂等兼容，SOLD 与 RELEASED 冲突立即隔离。同步在巡检采集 `ai.campaign.redis.{holds,requests,users,released.mappings,pending}.max` 内存占用指标；重建仍仅将 `RESERVED` 与 `SOLD` 载入新代次，历史释放跨代依靠主库查询与 T1 唯一键。
 4. Redis 成功后再将数据库任务标记完成。若进程在两者之间退出，重复执行同一任务。脚本运行错误、数据缺损、溢出时暂停活动并核对，禁止反复重试裸 INCR。
 5. 对回补尚未同步的用户允许短暂显示“名额释放中”。系统不能允许旧回补清除新购买的资格。回补事件只恢复可用数量，不重新开启已结束的活动。
 

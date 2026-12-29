@@ -9,6 +9,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -44,6 +45,11 @@ class CampaignQueueRedis {
     private final String rate;
     private final String burst;
     private final String maxHolds;
+    private final AtomicLong maxHoldsObserved = new AtomicLong();
+    private final AtomicLong maxRequestsObserved = new AtomicLong();
+    private final AtomicLong maxUsersObserved = new AtomicLong();
+    private final AtomicLong maxReleasedMappingsObserved = new AtomicLong();
+    private final AtomicLong maxPendingObserved = new AtomicLong();
 
     CampaignQueueRedis(StringRedisTemplate redis, MeterRegistry meters, @Value("${AI_ENV:local}") String environment,
                        @Value("${AI_CAMPAIGN_RATE:50}") int rate, @Value("${AI_CAMPAIGN_BURST:100}") int burst,
@@ -57,6 +63,11 @@ class CampaignQueueRedis {
         this.rate = Integer.toString(rate);
         this.burst = Integer.toString(burst);
         this.maxHolds = Integer.toString(maxHolds);
+        meters.gauge("ai.campaign.redis.holds.max", maxHoldsObserved);
+        meters.gauge("ai.campaign.redis.requests.max", maxRequestsObserved);
+        meters.gauge("ai.campaign.redis.users.max", maxUsersObserved);
+        meters.gauge("ai.campaign.redis.released.mappings.max", maxReleasedMappingsObserved);
+        meters.gauge("ai.campaign.redis.pending.max", maxPendingObserved);
     }
 
     private static DefaultRedisScript<String> script(String name) {
@@ -212,6 +223,38 @@ class CampaignQueueRedis {
         return run(APPLY,keys(route),epoch(route),Long.toString(projection.reservation()),projection.target(),
                 projection.purchase()==null ? "" : projection.purchase().toString(),
                 projection.user()==null ? "" : projection.user().toString());
+    }
+
+    record Footprint(long users, long requests, long holds, long pending, long releasedMappings) {}
+
+    Footprint sampleFootprint(CampaignRuntime.Route route) {
+        var k = keys(route);
+        Long u = redis.opsForHash().size(k.get(2));
+        Long r = redis.opsForHash().size(k.get(3));
+        Long h = redis.opsForHash().size(k.get(4));
+        Long p = redis.opsForZSet().zCard(k.get(5));
+        long users = Math.max(0L, (u == null ? 0L : u) - 1L);
+        long requests = Math.max(0L, (r == null ? 0L : r) - 1L);
+        long holds = Math.max(0L, (h == null ? 0L : h) - 1L);
+        long pending = Math.max(0L, (p == null ? 0L : p) - 1L);
+        long releasedMappings = Math.max(0L, requests - users);
+        return new Footprint(users, requests, holds, pending, releasedMappings);
+    }
+
+    void recordFootprintSummary(List<Footprint> samples) {
+        long maxH = 0L, maxR = 0L, maxU = 0L, maxRel = 0L, maxP = 0L;
+        for (var s : samples) {
+            if (s.holds() > maxH) maxH = s.holds();
+            if (s.requests() > maxR) maxR = s.requests();
+            if (s.users() > maxU) maxU = s.users();
+            if (s.releasedMappings() > maxRel) maxRel = s.releasedMappings();
+            if (s.pending() > maxP) maxP = s.pending();
+        }
+        maxHoldsObserved.set(maxH);
+        maxRequestsObserved.set(maxR);
+        maxUsersObserved.set(maxU);
+        maxReleasedMappingsObserved.set(maxRel);
+        maxPendingObserved.set(maxP);
     }
 
     List<String> due(CampaignRuntime.Route route) {

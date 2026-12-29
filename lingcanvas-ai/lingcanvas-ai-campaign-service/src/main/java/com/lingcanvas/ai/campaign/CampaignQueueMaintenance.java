@@ -117,6 +117,7 @@ class CampaignQueueMaintenance {
     void findOrphans() {
         var routes = budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> runtime.redisRoutes(scanAfter));
         scanAfter = routes.size()<32 ? 0 : routes.get(routes.size()-1).campaign();
+        var footprints = new java.util.ArrayList<CampaignQueueRedis.Footprint>(routes.size());
         for (var route : routes) {
             if ("PREPARING".equals(route.state()) || "REBUILDING".equals(route.state())) continue;
             java.util.List<String> pending;
@@ -125,6 +126,7 @@ class CampaignQueueMaintenance {
                     pending=null;
                 } else {
                     pending=redis.due(route);
+                    footprints.add(redis.sampleFootprint(route));
                 }
             } catch (org.springframework.dao.DataAccessException unavailable) {
                 pending=null;
@@ -142,6 +144,7 @@ class CampaignQueueMaintenance {
                 LOG.warn("Campaign orphan scan deferred campaign={} type={}",route.campaign(),failure.getClass().getSimpleName());
             }
         }
+        if (!footprints.isEmpty()) redis.recordFootprintSummary(footprints);
     }
 
     private record Locator(long campaign,long reservation,long epoch) {}

@@ -31,8 +31,17 @@ local requestBinding = redis.call('HGET', KEYS[4], requestKey)
 local pending = redis.call('ZSCORE', KEYS[6], reservation)
 if hold.state == 'RELEASING' or hold.state == 'RESERVING' then return 'INCOMPLETE_WRITE' end
 if hold.state == 'RELEASED' then
-    if hold.releaseApplied ~= true or userBinding == reservation or requestBinding == reservation or pending then
+    if hold.releaseApplied ~= true or userBinding == reservation or pending then
         return 'INCOMPLETE_WRITE'
+    end
+    if hold.persistent == true then
+        if orphan then return 'OWNER_MISMATCH' end
+        if requestBinding ~= reservation then return 'INCOMPLETE_WRITE' end
+    else
+        -- Orphan release (persistent == false) or legacy pre-C02 format (persistent == nil):
+        -- request mapping must be cleared so the original key can be re-submitted after ABORTED guard.
+        if not orphan and hold.persistent == false then return 'OWNER_MISMATCH' end
+        if requestBinding == reservation then return 'INCOMPLETE_WRITE' end
     end
     if target == 'RELEASED' or target == 'CONFIRMED' or target == 'QUEUED' then return 'OK' end
     return 'NOT_READY'
@@ -61,14 +70,21 @@ if target == 'RELEASED' then
     hold.state = 'RELEASING'
     started = cjson.encode(hold)
     hold.releaseApplied = true
+    hold.persistent = not orphan
 end
 hold.state = target
 local completed = cjson.encode(hold)
 if target == 'RELEASED' then
     redis.call('HSET', KEYS[5], reservation, started)
     redis.call('INCR', KEYS[2])
-    redis.call('HDEL', KEYS[3], hold.user)
-    redis.call('HDEL', KEYS[4], requestKey)
+    if userBinding == reservation then
+        redis.call('HDEL', KEYS[3], hold.user)
+    end
+    -- Durable rejected/released purchases retain requests[user:request] -> reservation in the current epoch;
+    -- only ABORTED orphan placeholders remove their own request mapping to allow same-key retry.
+    if orphan and requestBinding == reservation then
+        redis.call('HDEL', KEYS[4], requestKey)
+    end
 end
 redis.call('ZREM', KEYS[6], reservation)
 redis.call('HSET', KEYS[5], reservation, completed)
