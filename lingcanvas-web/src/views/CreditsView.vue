@@ -492,6 +492,7 @@ async function submitPurchaseRequest(target: PendingPurchaseSubmission, fromModa
   const session = authStore.session
   if (!session) return
   const existing = creditsStore.pendingPurchases[target.idempotencyKey]
+  const hadUncertainPrior = Boolean(existing?.verifyBeforeRetry)
   if (existing?.state === 'CONFLICT') {
     openPurchaseProgress(target.idempotencyKey, target.templateId)
     return
@@ -499,8 +500,15 @@ async function submitPurchaseRequest(target: PendingPurchaseSubmission, fromModa
   const waitMs = (existing?.retryAt ?? 0) - Date.now()
   if (waitMs > 0) {
     const message = `请在 ${Math.ceil(waitMs / 1000)} 秒后按原请求号重试。`
-    if (fromModal) purchaseError.value = { code: 'CAMPAIGN_BUSY', message }
-    else uiStore.pushToast(message, 'warning')
+    if (fromModal) {
+      purchaseError.value = {
+        code: 'CAMPAIGN_BUSY',
+        message,
+        existingRequestId: hadUncertainPrior ? target.idempotencyKey : undefined
+      }
+    } else {
+      uiStore.pushToast(message, 'warning')
+    }
     return
   }
   if (existing?.state === 'IN_FLIGHT') {
@@ -606,6 +614,39 @@ async function submitPurchaseRequest(target: PendingPurchaseSubmission, fromModa
       const message = formatApiErrorMessage(err)
       if (fromModal) purchaseError.value = { code: err.code, message, existingRequestId: target.idempotencyKey }
       else openPurchaseProgress(target.idempotencyKey, target.templateId)
+      return
+    }
+
+    // V9.2 C03: If this key previously had an unknown outcome (lost response / 5xx), a subsequent
+    // 4xx refusal (e.g. SOLD_OUT or PRICE_CHANGED after a transient pre-check 404) does NOT prove
+    // the earlier submission rolled back. Retain the pending record and lookup link with bounded
+    // backoff, and NEVER auto-rotate idempotencyKey.
+    if (hadUncertainPrior) {
+      const backoffMs = Math.max(3000, retryDeadline(err.retryAfter) - Date.now())
+      creditsStore.upsertPendingPurchase({
+        ...target,
+        state: 'UNCERTAIN',
+        verifyBeforeRetry: true,
+        retryAt: Date.now() + backoffMs
+      })
+      if (err.status === 409 && err.code === 'PRICE_CHANGED') {
+        void Promise.all([catalogStore.loadPackages(), catalogStore.loadCampaigns()])
+      } else if (err.status === 409 && (err.code === 'CAMPAIGN_SOLD_OUT' || err.code === 'CAMPAIGN_NOT_OPEN')) {
+        void catalogStore.loadCampaigns()
+      }
+      const uncertainMsg =
+        err.status === 409 && err.code === 'PRICE_CHANGED'
+          ? '价格已变动，但原请求结果仍未核实。已保留原请求号与核对入口，请先查询原购买，切勿直接换键重复下单。'
+          : '本次重试未受理，但原请求结果仍未核实。已保留原请求号与核对入口，请稍后核对原购买结果。'
+      if (fromModal) {
+        purchaseError.value = {
+          code: err.code ?? 'UNCERTAIN',
+          message: uncertainMsg,
+          existingRequestId: target.idempotencyKey
+        }
+      } else {
+        uiStore.pushToast(uncertainMsg, 'warning')
+      }
       return
     }
 
