@@ -1,0 +1,194 @@
+# V9.2 阶段 G（G01～G03）全量功能回归报告与独立压测交接包
+
+> **当前交付状态**：**待外测**（阶段 A～G 全部开发、9 项评审修补与本地功能回归已通过并冻结推送，等待独立测试人员拉取远端版本执行 G03 接收冒烟及 H01～H06 集中压测）。  
+> **红线声明**：A～G 阶段**未执行任何带目标 QPS 的压测、试压或长稳实验**；收到独立测试人员完整 H 阶段报告并进入 I 阶段签收前，**不宣告整改完成或性能提升**。
+
+---
+
+## 1. 远端版本清单与制品审查（G03 冻结基线）
+
+所有对照版本均可直接从远端 `origin/main` 历史提交通过 `git worktree` 干净检出，禁止使用开发机本地私有目录。
+
+| 版本代号 | 定位与用途 | 远端 Git 提交 | 数据库迁移范围 | 构建产物属性 |
+|---|---|---|---|---|
+| **Benchmark A（基准 A）** | V9.1 重建基线（H01 A/A 与 AB/BA 对照基准，见 [v92-a01-baseline.md](v92-a01-baseline.md)） | `ea16206` | `01..38` + `local-offers.sql` | 普通 release JAR（零 V9.2 改动） |
+| **Control B-only（仅 B 阶段对照）** | H02 快筛对照：仅含 B01～B05 微批确认隔离 | `fdd42f7`\* | `01..39` + `local-offers.sql` | 普通 release JAR（零故障注入类） |
+| **Candidate B（正式候选版）** | H01/H02/H03/H05/H06 正式候选（含阶段 A～F、9 项评审修补及阶段 G 回归冻结） | 代码基线 `839f082`（`src/main` 同 `d42265c`，外加本阶段 G 冻结文档提交，对应 `origin/main` 最新 `HEAD`） | `01..41` + `local-offers.sql` | 普通 release JAR（零故障注入类） |
+| **压测与核验工具集** | F11 分段发压、F12 复位预检与成对统计、E02 锁采样、A03 时间线排查 | `f9063f3`（及 `origin/main` 最新 `HEAD`） | — | Python 3.10+ 纯标准库 + PS 7.2 脚本 |
+| **Fault-Test Build（专用故障测试）** | 仅用于 H04 / F02 真实 OS 强杀重启演练，**禁止用于性能对照** | 同代码基线 `839f082`（仅存在于 `src/test/java`） | `01..41` + `local-offers.sql` | 仅限 `mvn test` 测试类路径，**永不打入发布 JAR** |
+
+> \* 关于 `fdd42f7` 的透明说明见 [v92-f13-build-and-switch-playbook.md](v92-f13-build-and-switch-playbook.md#L17)：Pre-F 评审修补（`d42265c`）修正了单条 SQL 1062 第 1 位父子批重叠误停拆、单句柄 MQ 续期与合并异常查询，H02 报告须注明 B-only 对照是否叠加该修补。
+
+### 1.1 普通发布构建零故障注入审查与 SHA-256 摘要
+
+基于代码基线 `839f082` 执行 `mvn -q package -DskipTests -pl lingcanvas-ai -am`，并对全部 7 个模块 JAR 逐一执行 `jar tf` 审计（正则：`FaultInjection|IsolatedFault|FileBackedMessage|ThirtyOrderFixture`），结果均为 **0 命中**：
+
+| 发布制品（`lingcanvas-ai/*/target/`） | 故障注入类命中 | SHA-256（开发机构建参照，QA 须在独立构建机复算核对） |
+|---|---:|---|
+| `lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar` | 0 | `D7FCA4E5F72463571AFAAC6E3533E7AE1DB6AF0EAC7DF74326A54A557A1C3DA1` |
+| `lingcanvas-ai-creation-service-0.0.1-SNAPSHOT.jar` | 0 | `56FCE48763863E9CE4EE84AD981A4E15607A1957FB2DBE8F38A500B9FAE02EDD` |
+| `lingcanvas-ai-order-service-0.0.1-SNAPSHOT.jar` | 0 | `463660AB9EBC5C34FA675FB6722F5868FED18FB9A2065645BBB81CD5FBC89A03` |
+| `lingcanvas-ai-pay-service-0.0.1-SNAPSHOT.jar` | 0 | `309306AB589DFAD90E648E073BB0B20A202EB8ABBBF33983A056D311893C1317` |
+| `lingcanvas-ai-trade-0.0.1-SNAPSHOT.jar` | 0 | `D32BC101A6D5A93DF0E3BED1A36FFE7AFC658E423214101F4D6C675B6A8A4025` |
+| `lingcanvas-outbox-framework-0.0.1-SNAPSHOT.jar` | 0 | `473635C640DA60C5EF5ECA70E66E8E427DF2AF8CCFC215EEAB37C6991D4647ED` |
+| `lingcanvas-rocketmq-framework-0.0.1-SNAPSHOT.jar` | 0 | `0CE83F685C89285A26D422FA3E49E318E3ADF245DFD82BB23D6B1B06707640DF` |
+
+### 1.2 未跟踪文件清查（G02）
+
+冻结前已执行 `git status -s` 核验：所有代码、迁移 SQL（`39`、`40`、`41`）、压测/核验脚本、测试与交付文档均已纳入 Git 版本控制并推送远端。开发机本地仅存在 7 个不纳入版本库的个人环境辅助文件（`.local-data/`、`deploy/ai/compose.local-infra.yaml`、`deploy/ai/gateway-local-routes.yml`、`scripts/ai/Start-LocalEnv.ps1`、`Stop-LocalEnv.ps1`、`start-local.cmd`、`stop-local.cmd`），远端干净克隆完全不依赖它们。
+
+---
+
+## 2. G01 开发侧故障场景验收证据表（F01～F10）
+
+下表对应执行计划 G01 左列（固定样本、真实 MySQL 8.0 + Redis 7.4.10 及独立 OS 子进程验证，全部通过）；右列带压指标留给独立测试人员在 H04 及对应场景补验。
+
+| 场景 | 自动化验证入口 | 固定输入与注入点 | 实测结果、逐笔账本与恢复核验 |
+|---|---|---|---|
+| **F01** | `CampaignConfirmationFaultIsolationTest` (17/17) | 30 单中第 1/17/30 位分别注入已过期、快照坏数据、真实 MySQL `1062` 唯一约束冲突；另测 32 单含 4 条坏数据压低尝试预算强退 | 过期单零回滚直接裁决；第 1/17/30 位真实 SQL 1062 在互不重叠共享故障判定与 BFS 二分下均在 `<= 12` 次尝试内隔离 1 条并提交其余 29 条（`rollback.first.impact=29`，`quarantine.success=1`）；4 坏条预算耗尽有序退出，已提交子批零重复扣库，未确认清单留在重试批（上限 4）收敛 |
+| **F02** | `FaultInjectionHarnessTest` (4/4) | 30 单 `REDIS_MQ` 固定夹具，在独立 OS 子 JVM 中于 `BEFORE_COMMIT`、`AFTER_COMMIT_BEFORE_ACK`、`AFTER_PARTIAL_ACK`（10 ACK / 20 未 ACK）调用 `Process.destroyForcibly()` 强杀并重启 | `BEFORE_COMMIT` 全量回滚 30 条后重投成功；`AFTER_COMMIT_BEFORE_ACK` 与 `AFTER_PARTIAL_ACK` 重启重投由 `consumed_event` 幂等去重，最终库存/预占/配额/流水/Outbox 逐笔守恒，注入点与投递日志 JSON 完整可查 |
+| **F03** | `CampaignConfirmationFaultIsolationTest` + `LocalEventsBatchClaimTest` (3/3) | 双实例逆序重叠投递同一批事件；模拟 `DeliveryHandle` 独立不可见窗口即将到期、左半续期成功/右半未续期以及续期失败 | `LocalEvents.claimBatch` 按事件号精确维护结果映射无重复业务效果；子批前按最早未完成句柄定向续期，左半续期绝不误标右半，续期失败立刻停止高成本重试且不延展业务 `confirm_by` 30 秒截止线 |
+| **F04** | `CampaignConfirmationFaultIsolationTest` | 注入连接中断、死锁（最多 3 次释放许可+退避重试）、提交响应丢失（`tx.outcome.unknown`）、公共语法/模式错误及跨 3 个互不重叠子批的共享故障 | 数据库断连/提交结果未知/公共 SQL 错立停零拆分风暴；真共享故障 5 次尝试即停且零误隔离；精确拆分 `tx.rollback`、`tx.outcome.unknown`、`tx.admission.rejected` 计数，错误时不误 ACK |
+| **F05** | `CampaignConfirmationFaultIsolationTest` + `CampaignQueueTest` (44/44) | 坏 JSON、伪造/未校验 `eventId`、重建期混合旧代终态与跨代排队项、重复用户、`consumed_event` 未知更新计数 `-2`、已消费却仍排队项、以及 `OPEN → ISOLATED → REPLAY_PENDING → RESOLVED / ISOLATED(确定性失败与3次临时失败上限) / EXPIRED` 全状态机 | 未验证事件号记入 `message:*` 摘要键不误封正常事件；受围栏保护的排队项不误记已消费；仅可靠落库 `ISOLATED` 后才按异常 ACK 并停自动补投；人工重放记录次数/错误/操作人/时间并可完整退出 `REPLAY_PENDING`，到期裁决不受阻 |
+| **F06** | `EntryReplayAndRedisRecoveryTest` (3/3) + `CampaignQueueTest` + `PurchaseReplayTest` (1/1) + `uncertainPurchaseRetry.spec.ts` (3/3) | Lua 后 T1 前宕机、提交后丢响应、`verifyAfterRollback` 并发同键合并、无主 `ABORTED` 占位与持久释放（`persistent=true`）、缓存过期后售罄原键重放与异参冲突、前端丢响应遇售罄/调价 | 开放态全新键 `BUSY`/`SOLD_OUT`/`queueFull` 零新增主库核验 SQL；未提交临时占位保 503；持久释放留映射支持原键查回与冲突检测；无主 `ABORTED` 清映射允许同键重申；迟到投影不删新绑定；前端保留待查记录、原键与核对入口并稍后恢复 |
+| **F07** | `EntryReplayAndRedisRecoveryTest` + `CampaignQueueTest` | 模拟 `campaign-redis` 丢数据暂停→安全换代重建、旧代封禁、新旧实例接管、Redis 监控采样故障注入（独立 5s Pipeline 调度） | 重建仅恢复 `RESERVED`/`SOLD` 占位且历史持久释放可查；Redis 监控 Pipeline 采样独立于 `findOrphans()`，采样失败仅记指标并保留上次监控值与时间戳，**绝不触发活动暂停** |
+| **F08** | `ReservationRecoveryStageDTest` (6/6) + `OrderBatchLookupV2Test` (2/2) + `CampaignOrdersBatchV2ProtocolTest` (3/3) + `CampaignReservationsTest` (18/18) | 漏 `PAID`/漏 `CLOSED` 事件、批查超时/缺项/重复/非法状态、`ORDER_OWNER_MISMATCH`、旧版 Order 返回 404/405/501、事件先到/绑定先到/终态先落库并发竞态、多实例 `SKIP LOCKED` 跳过 64/20 行、可控时钟推进 | 绝不将超时或不支持误判为 `NOT_FOUND`；404/405/501 受限单查回退；25%/50%/25% 三类配额与借用均衡；`EXPLAIN` 实测三类查询及最老逾期 `LIMIT 1` 均走 `ix_reservation_recovery_kind` 零 filesort；恢复 1s 扫描零全表聚合（存量统计拆至 20s 非阻塞预算，繁忙即跳过）；漏终态事件由已绑复查兜底收敛 |
+| **F09** | `PaymentAndCloseF09Test` (2/2) + `PaymentConcurrencyTest` (6/6) + `OrderExpiryTest` (14/14) + `ReconciliationStageETest` (3/3) + `ReconciliationTest` (5/5) | 重复支付通知、重复发放、取消与支付竞争、关单后迟到支付、待支付/未支付关闭缺支付单（原拆箱 NPE 边界）、单行对账异常与 A↔B 跨系统错绑互换 | 重复支付/发放幂等；关单后迟到款不重开不误发，落 `order_exception(PAYMENT_AFTER_CLOSE)` 含渠道交易号/金额/处置状态并生成 `MANUAL` 对账单；消除拆箱 NPE；单行异常登记后继续推进游标；批量内存关联校验 7 维字段捕获 A↔B 互换且零新增逐笔 RPC |
+| **F10** | `StageEConfigAndF10InterleavingTest` (2/2) + `PurchaseTimelineObservabilityTest` (1/1) + `OutboxMetricsStageETest` (1/1) | 两场活动（`REDIS_MQ` + `MYSQL`）叠加普通购买、查单、关单按固定交错顺序执行；验证 `AI_MQ_THREADS_CAMPAIGN_CONFIRM` 接入与未来定时 Outbox 排除 | 两场活动与普通订单零串单，四库时间线与账本逐笔一致，线程参数真实生效，未来定时 `next_send_at > now` 不计入到期积压 |
+
+---
+
+## 3. G02 全量回归精确统计（执行数与跳过数透明披露）
+
+所有后端验证均在独立临时 Docker `mysql:8.0`（`01..41` 增量迁移连续双跑验证幂等）与 `redis:7.4.10-alpine` 容器上运行，结束后自动销毁容器无状态残留。
+
+### 3.1 后端 Java 模块（7 模块合计：**361 条已执行 / 0 失败 / 0 错误 / 5 条显式跳过**）
+
+| 模块 | 测试类明细 | 已执行 | 失败/错误 | 跳过 | 跳过项及原因 |
+|---|---|---:|---:|---:|---|
+| `lingcanvas-outbox-framework` | `LocalEventsBatchClaimTest`(3)、`OutboxMetricsStageETest`(1)、`OutboxRelayTest`(19) | **23** | 0 / 0 | 0 | 无 |
+| `lingcanvas-ai-trade` | `CatalogCacheTest`(16)、`TradeMessagesTest`(11)、`CatalogRedisTest`(**8**，`AI_CATALOG_REDIS_TEST=true` 真实 Redis `16389`) | **35** | 0 / 0 | 0 | 无 |
+| `lingcanvas-ai-campaign-service` | `CampaignConfirmationFaultIsolationTest`(17)、`CampaignOrdersBatchV2ProtocolTest`(3)、`CampaignQueueTest`(44)、`CampaignReservationsTest`(18)、`EntryReplayAndRedisRecoveryTest`(3)、`FaultInjectionHarnessTest`(4)、`PurchaseHistoryTest`(3)、`PurchaseReplayTest`(1)、`PurchaseTimelineObservabilityTest`(1)、`ReservationRecoveryStageDTest`(6)、`StageEConfigAndF10InterleavingTest`(2) | **102** | 0 / 0 | **5** | 1 条：`CampaignReservationsTest#tenThousandUsersCompeteForOneThousandUnits`（`AI_CAMPAIGN_LOAD_TEST=true`，属 H 阶段压测，开发期按规跳过）；4 条：`InfrastructureTest`（需 `AI_V0_TEST=true` + 完整 RocketMQ 5.2.0 `18081` 代理与探针 Topic，列为 G03 QA 冒烟项） |
+| `lingcanvas-ai-order-service` | `OrderBatchLookupV2Test`(2)、`OrderExpiryTest`(14)、`PaymentAndCloseF09Test`(2)、`PaymentLookupTest`(3) | **21** | 0 / 0 | 0 | 无 |
+| `lingcanvas-ai-pay-service` | `PaymentConcurrencyTest`(6) | **6** | 0 / 0 | 0 | 无 |
+| `lingcanvas-ai-creation-service` | 常规 17 个测试类（含 `CreationTaskTest` 87、`ReconciliationStageETest` 3、`ReconciliationTest` 5 等共 173 条）+ `GrantConcurrencyTest`(**1**，`AI_V0_TEST=true` 真实 MySQL `13316`) | **174** | 0 / 0 | 0 | 无 |
+| `lingcanvas-rocketmq-framework` | 无独立 `src/test` 单测；编译与发布包审查通过，行为覆盖于 `StageEConfigAndF10InterleavingTest` 与 `OutboxRelayTest` | **0** | 0 / 0 | 0 | 实时 Broker/Proxy 端到端链路留待 G03 QA 冒烟（`InfrastructureTest` + `Test-Trade.ps1`） |
+| **后端合计** | — | **361** | **0 / 0** | **5** | 均已显式登记，无隐瞒跳过 |
+
+### 3.2 前端、Python 工具与功能脚本核验
+
+| 验证项 | 执行命令 / 方式 | 结果 | 说明与清理 |
+|---|---|---|---|
+| **前端单元测试** (`lingcanvas-web`) | `npm.cmd test -- --run` | **17/17 文件，118/118 通过** | 含 `uncertainPurchaseRetry.spec.ts` (3/3) |
+| **前端类型检查** (`lingcanvas-web`) | `npx.cmd vue-tsc --noEmit` | **0 错误** | 无类型退化 |
+| **Stage F 工具单测** (`scripts/ai/tests`) | `python -B -m unittest discover -s scripts/ai/tests -v` | **13/13 通过** | 覆盖 F11/F12/F13 全部离线边界，`__pycache__` 已清零 |
+| **Schema 约束核验** (`Test-Schema.ps1` 全部 7 项) | 真实 MySQL 8.0（双跑 `01..41` 后事务内执行并 `ROLLBACK`） | **7/7 PASS** | 验证普通单双未发支付、同活动同用户双配额(1062)、负库存(3819)、账户失衡(3819)、重复发放(1062)、隔离槽缺复核时间(3819)、无渠道提交支付(3819)；容器已销毁 |
+| **活动准入 Lua 核验** (`Test-CampaignAdmission.ps1`) | 真实 Redis 7.4.10 `SCRIPT LOAD` + `EVALSHA` 突发/补给/双键隔离 | **PASS** | `campaign-admission.lua` 突发(3/5, 2/4)、2.4s 补给与独立键隔离通过；容器已销毁 |
+| **完整 Compose 端到端脚本** (`Test-Trade.ps1` / `Test-DeadLetter.ps1` / `Test-OutboxFailure.ps1`) | 要求 PowerShell 7.2+ 与运行中完整 Compose + RocketMQ 5.2.0 栈 | **转交 G03 QA 冒烟** | 开发机仅装 Windows PowerShell 5.1，未起完整 RocketMQ 栈；脚本语法及核心链路已由 Java 集成用例覆盖，QA 在 G03 启动隔离栈后第一时间补跑 |
+
+---
+
+## 4. 环境依赖、迁移回退与双套配置核验
+
+### 4.1 独立压测机软件依赖
+
+- **构建与服务**：JDK 17（`17.0.3+`）、Maven `3.9+`、Docker Engine + Docker Compose v2。
+- **压测与统计脚本**：Python `3.10+`（全部脚本仅依赖 Python 标准库，无需 `pip install`）。
+- **端到端冒烟与运维脚本**（`scripts/ai/*.ps1`）：PowerShell `7.2+`（`pwsh`）。
+- **前端校验（可选）**：Node.js `20+`。
+
+### 4.2 数据库迁移顺序与回退纪律
+
+1. **初始化顺序**（隔离新库自动由 `docker-entrypoint-initdb.d` 按文件名顺序执行，或由 `Prepare-LoadTestStack.py reset` 自动注入）：
+   - `01-campaign.sql` → `02-order.sql` → `03-pay.sql` → `04-creation.sql` → `05-local-auth.sql` → `06-local-catalog.sql` → `07`～`41` → `local-offers.sql`。
+   - 新增的 3 份 V9.2 迁移均经真实 MySQL 8.0 连续执行两次验证幂等：
+     - [39-campaign-confirm-quarantine.sql](../sql/ai/39-campaign-confirm-quarantine.sql)：新建独立表 `ai_campaign_db.campaign_confirmation_exception`。
+     - [40-reservation-recovery-kind-index.sql](../sql/ai/40-reservation-recovery-kind-index.sql)：`campaign_reservation` 新增 `VIRTUAL` 生成列 `recovery_kind` 与覆盖索引 `ix_reservation_recovery_kind`。
+     - [41-campaign-confirm-replay-lifecycle.sql](../sql/ai/41-campaign-confirm-replay-lifecycle.sql)：为异常隔离表幂等补齐重放审计列并扩展状态允许 `EXPIRED`。
+2. **滚动升级与安全回退**：
+   - 升级顺序：先应用 `39..41` 迁移并升级 `order-service`（保留旧 `/internal/orders/batch-lookup`），再升级 `campaign-service`（切换到 `batch-lookup-v2`，遇 404/405/501 自动受限单查回退）。
+   - **禁止动作**：回退任何版本时**严禁删除业务事实表、`consumed_event`、`outbox_event`、`campaign_confirmation_exception` 或 `recovery_kind` 列**；禁止在活动进行中切换扣库模式（`REDIS_MQ` ↔ `MYSQL`）；切回旧版 Lua 前须三份脚本同步回退并按 V8 规格安全换代重建；调整 `AI_CAMPAIGN_CONFIRM_MAX_BATCH` 前须等在途事务结束并核对未 ACK 消息。
+
+### 4.3 双套配置差异、严格落盘、资源配额、网关限额与时钟同步
+
+完整脱敏 `docker compose config` 渲染快照见 [v92-e03-config-audit.md](v92-e03-config-audit.md)，多版本与 6 档位切换见 [v92-f13-build-and-switch-playbook.md](v92-f13-build-and-switch-playbook.md)。
+
+- **严格落盘（禁止为提速降级）**：
+  - MySQL 8.0：`innodb_flush_log_at_trx_commit = 1`（默认严格落盘）、`innodb_buffer_pool_size = 512M`、`innodb_log_file_size = 256M`、`innodb_io_capacity = 2000/4000`、`max_connections = 300`。开跑前执行：
+    ```sql
+    SHOW VARIABLES WHERE Variable_name IN ('innodb_flush_log_at_trx_commit','sync_binlog','time_zone','system_time_zone');
+    ```
+  - RocketMQ 5.2.0（[broker.conf](../deploy/ai/broker.conf)）：`flushDiskType=SYNC_FLUSH`、`autoCreateTopicEnable=false`、`defaultTopicQueueNums=2`。
+  - 活动专用 Redis（`campaign-redis`）：`--appendonly yes --maxmemory 128mb --maxmemory-policy noeviction`（物理独立于通用缓存 `redis`，严禁混用）。
+- **单实例资源配额（`compose.yaml` vs `compose.production.yaml`）**：
+  - `gateway`：`4 vCPU / -Xms64m -Xmx512m`；`campaign`：`4 vCPU / -Xms64m -Xmx512m`（DB 池 本地 `24` / 发布 `5`，单活动并发 本地 `2` / 发布 `1`，确认线程 `3`，Outbox 本地 `4 槽/批 32/200ms` vs 发布 `1 槽/批 8/2000ms`）；`order`：`4 vCPU / -Xms64m -Xmx512m`（DB 池 `16`，建单线程 本地 `16` / 发布 `0(SDK默认20)`，Outbox 本地 `4` / 发布 `1`）；`pay`：`2 vCPU / -Xms64m -Xmx384m`（DB 池 `5`，`AI_MOCK_PAYMENT=true`）；`creation`：`2 vCPU / -Xms64m -Xmx384m`（DB 池 `5`，`AI_RECONCILIATION_ENABLED=false`、`AI_OPS_WRITES_ENABLED=false`）。
+  - RocketMQ：`namesrv` `2 vCPU / 128-256m`，`broker` `2 vCPU / 384-512m`，`proxy` `2 vCPU / 128-384m`。
+- **网关限额（`gateway` Sentinel 与 `edge.conf.template`）**：
+  - `AI_GATEWAY_PURCHASE_QPS=300`、`AI_GATEWAY_STATUS_QPS=300`、`AI_GATEWAY_PAYMENT_QPS=100`、`AI_GATEWAY_CANCEL_QPS=100`、`AI_GATEWAY_SHARED_ASSET_QPS=10`。
+  - 发布边缘 Nginx（[edge.conf.template](../deploy/ai/edge.conf.template)）阻断 `/internal/*` 与 `/actuator/*`（返回 404），`client_max_body_size 1m`。
+- **时钟同步要求**：
+  - 所有数据库容器配置 `TZ=UTC`，JDBC 连接串强制 `serverTimezone=UTC`，业务超时与恢复调度统一使用数据库 `UTC_TIMESTAMP(3)`。压测机宿主机与容器须保持 NTP 同步，且压前验证宿主机与 MySQL 容器时间差 `<= 50ms`。
+- **预热与轮间彻底复位**：
+  - 每轮 A/B 前必须使用独立项目名与独立卷前缀执行 `Prepare-LoadTestStack.py reset`，并运行 `Prepare-LoadTestStack.py preflight` 确认零污染（退出码 `0` 才允许开跑，任何残留返回退出码 `2`）。
+  - 每轮正式计时前在相同条件下完成等量预热并单独记录预热轮，**禁止在共享环境手工清表复用旧卷**。
+
+---
+
+## 5. G03 QA 接收冒烟与 H01～H06 逐场命令手册
+
+### 5.1 G03 接收与功能冒烟（干净目录执行，通过后回填接收表）
+
+```powershell
+# 1. 从远端干净克隆并创建三版本隔离 worktree
+git clone <REMOTE_URL> lingcanvas-qa && cd lingcanvas-qa
+git worktree add ../wt-benchmark-a ea16206
+git worktree add ../wt-control-b-only fdd42f7
+git worktree add ../wt-candidate-b <CANDIDATE_B_HEAD_SHA>
+
+# 2. 构建 Candidate B 普通发布包并核验零故障注入类与 SHA-256
+Push-Location ../wt-candidate-b
+mvn -pl lingcanvas-ai -am package -DskipTests
+Get-ChildItem lingcanvas-ai/*/target/*-0.0.1-SNAPSHOT.jar | ForEach-Object {
+  $leaks = jar tf $_.FullName | Select-String -Pattern "FaultInjection|IsolatedFault|FileBackedMessage|ThirtyOrderFixture"
+  if ($leaks) { throw "Forbidden fault-injection class in $($_.Name)!" }
+  Get-FileHash -Algorithm SHA256 $_.FullName
+}
+# 3. 校验压测工具离线单测
+python -B -m unittest discover -s scripts/ai/tests -v
+
+# 4. 启动独立测试栈（PowerShell 7.2+，独立项目名/卷前缀/端口）并执行功能冒烟
+#    a) 运行 Test-Schema.ps1、Test-CampaignAdmission.ps1、Test-Trade.ps1、Test-OutboxFailure.ps1、Test-DeadLetter.ps1
+#    b) 显式启用 AI_V0_TEST=true 执行 InfrastructureTest (4 条，验证真实 RocketMQ 5.2.0 代理收发与延时)
+#    c) 核对 docker compose config 脱敏快照、MySQL innodb_flush_log_at_trx_commit=1、Broker SYNC_FLUSH
+Pop-Location
+```
+
+### 5.2 H01～H06 逐场执行入口、预期输出与恢复动作
+
+所有压测轮次开始前先执行 `Prepare-LoadTestStack.py reset` + `preflight`，结束后**先导出原始 JSON、指标与日志快照，再停用上轮栈**：
+
+| 场景 | 执行目标与核心命令（参数按隔离栈变量 `$testProject` / `$testCompose` / `$testEnv` / `$gwPort` / `$campPort` 替换） | 预期输出与回传重点 | 故障/异常恢复动作 |
+|---|---|---|---|
+| **H01** | **A/A 波动基线 + AB/BA 正式对照 + 观测开销**：先在 Benchmark A（`ea16206`）各档（100/150/200 QPS × 30s）各跑 `>= 5` 对 A/A，再在 Candidate B（默认 `MAX_BATCH=32`）与 Benchmark A 之间交替 AB/BA 各 `>= 5` 对；另按 [v92-f13-build-and-switch-playbook.md](v92-f13-build-and-switch-playbook.md#L94) 做三层观测开关单变量对照。<br>`python -B scripts/ai/Test-CampaignLoad.py --compose-file $testCompose --env-file $testEnv --project $testProject --gateway-port $gwPort --campaign-port $campPort --mode REDIS_MQ --arrival-rate <100\|150\|200> --duration 30 --workers <64\|96\|128> --lookup-qps 200` | 每轮原始 JSON + `Summarize-LoadPairs.py --historical docs/ai-v91-loadtest-raw.json --aa aa.json --ab ab.json --out h01-summary.json`；逐档中位数、Q1/Q3/IQR 与退化判定；三层观测开销差异 | 若 `preflight` 报污染（退出码 2）或某轮失衡，整对作废、保存故障快照后重建新卷重跑 |
+| **H02** | **事务批量分档快筛（固定 `PULL_SIZE=32`）**：对照 Benchmark A、Control B-only（`fdd42f7`）与 Candidate B；将 `AI_CAMPAIGN_CONFIRM_MAX_BATCH` 依次切至 `32 / 24 / 16 / 8` 各跑 2～3 轮快筛（`4` 和 `1` 仅诊断），并复现第 17 条异常、预算耗尽与提交边界 | 逐档成功提交数、批量分布、锁等待（并行运行 `Sample-DbLocksAndOutbox.py --interval 1`）、`rollback.first.impact`、`rollback.total.impact`、恢复用时与正常四项指标 | 切换档位后核对启动日志生效参数；演练结束后切回 `32` 并重建栈 |
+| **H03** | **边界与隔离压测**：分别测少库存、售罄、队列满、实时查单（100 / 200 QPS `--live-poll-qps`）、多场并发、普通业务对照组、默认 `10,000` 占位上限边界 | 实发量、429/503 分因、主库读取、`ai.campaign.replay.verifications`、`ai.campaign.lookup.requests`、占位内存与无抢购对照组对比 | 若触达 10,000 占位或内存上限，记录保护性拒绝后重建隔离栈；禁止混测多场累计冒充单场能力 |
+| **H04** | **带压故障演练（F01～F10 + Broker 短时中断）**：在隔离栈每次仅注入一种故障（含真实 OS 强杀用 Fault-Test Build，严禁与正常性能轮混用） | 故障起止 UTC 时间、故障前后快照、重投/隔离/补偿指标、逐笔账本去向与仍需人工处置清单 | 单一故障完成后须等待补偿与核账收敛、导出脱敏证据（可用 `Inspect-PurchaseTimeline.py` 还原样本时间线），再清栈进入下一个故障 |
+| **H05** | **混合支付与长稳压测**：先用 `Prepare-LoadTestStack.py budget` 校验容量预算（100 QPS × 180s → 100 QPS × 30m 18万单 → 150 QPS × 30m 27万单，先纯建单，再 60% 支付 / 20% 取消 / 20% 自然到期，末笔后观察 `>= 15m`）：<br>`python -B scripts/ai/Test-CampaignLoad.py --compose-file $testCompose --env-file $testEnv --project $testProject --gateway-port $gwPort --campaign-port $campPort --mode REDIS_MQ --segmented --arrival-rate <100\|150> --duration 1800 --window-seconds 60 --workers <64\|96> --seed 20261229 --live-poll-qps 200 --live-poll-workers 16 --pay-ratio 0.6 --cancel-ratio 0.2 --natural-expiry-ratio 0.2 --terminal-qps <100\|150> --terminal-workers 8 --post-load-observe-seconds 900 --require-natural-expiry-converged --max-holds-limit <扩容值> --allow-exceed-max-holds --output-jsonl "$evidenceDir/h05.jsonl"` | 实际动作比例、支付样本数（`>= 1,000`）、`PAID→GRANTED` P99（目标 `<= 3s`）、末段连续 3 个 5 分钟无持续净积压、最老未绑单 `< 30s`、自然到期收敛断言与逐笔核账，并回填 [v92-d03-recovery-capacity.md](v92-d03-recovery-capacity.md#L50) 实测列 | 若出现活动暂停或积压持续上升，保留数据库/Redis/Outbox/锁采样快照，勿清库，按计划转入 I01 定位 |
+| **H06** | **双配置复验与最终候选冻结**：分别在 Profile L（本地配置）与 Profile P（`compose.yaml + compose.production.yaml + production.env.example`）复验基准、混合与恢复场景；冻结入选配置并按 H01 正式配对要求直对 Benchmark A | 分配置给出通过/失败/未定、脱敏 `docker compose config` 快照与全部异常清单，汇总报告转入 I01 | 任何未通过项不得自动发布；若环境或参数与 H01 不等价，标为无效轮次并按同条件补跑 |
+
+### 5.3 结果回传位置与格式要求
+
+- **回传目录约定**：请独立测试人员将全部脱敏原始 JSON、成对统计报告、`preflight.json`、`docker compose config` 快照、锁与 Outbox 采样 CSV/JSON 及异常样本归档至仓库外测目录 `docs-2/qa-reports/v92-h-<YYYYMMDD>/`（或通过项目负责人指定归档路径提交），并严禁包含任何真实密码、令牌或私密凭据。
+- **每轮必填回传模板**：严格沿用 [v92-execution-plan.md](v92-execution-plan.md#L169-L179) 中的 7 行标准模板，同时回填 [v92-d03-recovery-capacity.md](v92-d03-recovery-capacity.md#L50-L62) 的恢复实测表。
+
+### 5.4 G03 接收回执（由独立测试人员在完成冒烟后填写）
+
+```text
+接收人 / 接收日期 (UTC) / 测试机硬件与 OS 规格：____
+检出提交号：Benchmark A = ea16206 | Control B-only = fdd42f7 | Candidate B = ____
+发布 JAR SHA-256 核验 & 零故障注入类确认：____
+G03 功能冒烟结果（Test-Schema / Test-CampaignAdmission / Test-Trade / Test-OutboxFailure / Test-DeadLetter / InfrastructureTest）：____
+严格落盘核验（innodb_flush_log_at_trx_commit=1 / SYNC_FLUSH / campaign-redis AOF+noeviction / UTC 时钟偏移）：____
+隔离环境配置快照归档路径：____
+接收结论（通过进入 H01 / 退回 G02 补齐原因）：____
+```

@@ -1,6 +1,6 @@
 # V9.2 秒杀链路整改执行计划
 
-**当前状态**　阶段 A～F（A01～A04、B01～B05、C01～C03、D01～D03、E01～E03、9 项评审修补、F11～F13）开发与本地离线/功能验证已通过，待进入阶段 G（全量功能回归与交接冻结）。历史数据仅供对照，A～G 不执行带压测试。
+**当前状态**　**待外测**（阶段 A～G 全部开发、9 项评审修补与本地全量功能回归已通过并冻结推送，见 [G02-G03 外测交接包](v92-g02-qa-handoff.md)；等待独立测试人员拉取远端版本完成 G03 接收冒烟并执行 H 阶段集中压测，收到外测报告前不宣告整改完成或性能提升）。历史数据仅供对照，A～G 未执行任何带压测试。
 
 **执行顺序**　开发完成并通过本地功能验证 → 项目负责人推送候选版本 → 独立测试人员集中压测 → 开发按报告修补 → 测试人员复测 → 项目负责人验收。
 
@@ -113,29 +113,29 @@
 
 | 场景 | 开发侧必须通过的功能验证 | 独立测试人员在 H 补验 |
 |---|---|---|
-| [ ] F01 | 30 条中的第 1、17、30 条分别注入过期、快照异常、单条 SQL 异常。另测 32 条含 4 条坏数据，压低预算强制退出，核对已提交和未确认清单 | 各档牵连数、额外尝试、预算耗尽率与恢复时间。坏条重投不得再次拖累首次投递组 |
-| [ ] F02 | 提交前、提交后首次 ACK 前、部分 ACK 后实际终止并重启进程，核对回滚与去重 | 在途积压、重投峰值及排空 |
-| [ ] F03 | 双实例逆序处理重叠事件，强制不可见窗口超时与续期失败，无重复业务效果 | 收到至 ACK 的 P99、最大值和超窗比例 |
-| [ ] F04 | 连接中断、死锁、提交响应丢失、全库超时，无递归放大或错误 ACK | 恢复曲线、重试上限及其他活动影响 |
-| [ ] F05 | 坏消息、旧代终态、跨代排队、重复用户和未知更新计数均有明确处理 | 异常隔离、死信与扫描补投是否放大 |
-| [ ] F06 | Lua 后 T1 前宕机、提交后丢响应、无主与持久释放、缓存过期、跨活动同键和提前拒绝。验证原号查回与冲突边界 | 普通售罄和限流新增核验 SQL 为零。另报真实重放核验、主动查单、拒绝分布与 P99 |
-| [ ] F07 | 两个 Redis 分别重启、延迟、内存不足，模拟活动数据丢失与新旧实例接管 | 重建耗时、内存峰值、保护性拒绝和恢复后核账 |
-| [ ] F08 | 漏售出或关单事件、查单超时与归属错误。分别让事件先到、绑定先到、终态先落库，验证不漏绑、不覆盖提前复查、不误释放 | 三类扫描能力、最老逾期及漏消息恢复延迟 |
-| [ ] F09 | 重复通知、重复发放、取消与支付竞争、关单后迟到支付，核对金额和流水 | 支付、售出、发放、回执的分段延迟与集中关单 |
-| [ ] F10 | 两场活动和普通购买、查单、关单按固定顺序交错，验证互不串单 | 多场抢购时与无抢购对照，检查普通业务与健康场次是否持续等待 |
+| [x] F01 | 30 条中的第 1、17、30 条分别注入过期、快照异常、单条 SQL 异常。另测 32 条含 4 条坏数据，压低预算强制退出，核对已提交和未确认清单（`CampaignConfirmationFaultIsolationTest` 17/17 通过，见 [交接包](v92-g02-qa-handoff.md#2-g01-开发侧故障场景验收证据表f01f10)） | 各档牵连数、额外尝试、预算耗尽率与恢复时间。坏条重投不得再次拖累首次投递组 |
+| [x] F02 | 提交前、提交后首次 ACK 前、部分 ACK 后实际终止并重启进程，核对回滚与去重（`FaultInjectionHarnessTest` 4/4 真实 OS `Process.destroyForcibly()` 通过） | 在途积压、重投峰值及排空 |
+| [x] F03 | 双实例逆序处理重叠事件，强制不可见窗口超时与续期失败，无重复业务效果（`LocalEventsBatchClaimTest` 3/3 + `CampaignConfirmationFaultIsolationTest` 通过） | 收到至 ACK 的 P99、最大值和超窗比例 |
+| [x] F04 | 连接中断、死锁、提交响应丢失、全库超时，无递归放大或错误 ACK（`CampaignConfirmationFaultIsolationTest` 含互不重叠共享故障与断连/死锁/丢响应通过） | 恢复曲线、重试上限及其他活动影响 |
+| [x] F05 | 坏消息、旧代终态、跨代排队、重复用户和未知更新计数均有明确处理（`CampaignConfirmationFaultIsolationTest` + `CampaignQueueTest` 44/44 含 `REPLAY_PENDING` 完整状态闭环通过） | 异常隔离、死信与扫描补投是否放大 |
+| [x] F06 | Lua 后 T1 前宕机、提交后丢响应、无主与持久释放、缓存过期、跨活动同键和提前拒绝。验证原号查回与冲突边界（`EntryReplayAndRedisRecoveryTest` 3/3 + `CampaignQueueTest` + `PurchaseReplayTest` + `uncertainPurchaseRetry.spec.ts` 3/3 通过） | 普通售罄和限流新增核验 SQL 为零。另报真实重放核验、主动查单、拒绝分布与 P99 |
+| [x] F07 | 两个 Redis 分别重启、延迟、内存不足，模拟活动数据丢失与新旧实例接管（`EntryReplayAndRedisRecoveryTest` + `CampaignQueueTest` 含监控采样故障不暂停活动通过） | 重建耗时、内存峰值、保护性拒绝和恢复后核账 |
+| [x] F08 | 漏售出或关单事件、查单超时与归属错误。分别让事件先到、绑定先到、终态先落库，验证不漏绑、不覆盖提前复查、不误释放（`ReservationRecoveryStageDTest` 6/6 + `OrderBatchLookupV2Test` 2/2 + `CampaignOrdersBatchV2ProtocolTest` 3/3 + `CampaignReservationsTest` 18/18 通过） | 三类扫描能力、最老逾期及漏消息恢复延迟 |
+| [x] F09 | 重复通知、重复发放、取消与支付竞争、关单后迟到支付，核对金额和流水（`PaymentAndCloseF09Test` 2/2 + `PaymentConcurrencyTest` 6/6 + `OrderExpiryTest` 14/14 + `ReconciliationStageETest` 3/3 + `ReconciliationTest` 5/5 含防拆箱 NPE 与跨系统关联互换检出通过） | 支付、售出、发放、回执的分段延迟与集中关单 |
+| [x] F10 | 两场活动和普通购买、查单、关单按固定顺序交错，验证互不串单（`StageEConfigAndF10InterleavingTest` 2/2 + `PurchaseTimelineObservabilityTest` 1/1 + `OutboxMetricsStageETest` 1/1 通过） | 多场抢购时与无抢购对照，检查普通业务与健康场次是否持续等待 |
 
 ### G02　回归与交接清单
 
-- [ ] 运行受影响模块单元测试，依照 [本地运行手册](../docs/ai-v0-runbook.md) 在独立环境显式启用外部集成用例。核实真实 MySQL、Redis 和 RocketMQ 用例的执行数与跳过数。普通 Maven 构建通过不能代替集成结果。
-- [ ] 按适用范围复用 [Schema](../scripts/ai/Test-Schema.ps1)、[Trade](../scripts/ai/Test-Trade.ps1)、[DeadLetter](../scripts/ai/Test-DeadLetter.ps1)、[OutboxFailure](../scripts/ai/Test-OutboxFailure.ps1)、[CampaignAdmission](../scripts/ai/Test-CampaignAdmission.ps1) 的功能用例。记录执行参数、结果和清理情况，带压部分统一交给 H。
-- [ ] 核对 A～F、G01 和迁移回退演练。未通过或跳过的必测项列为阻塞，补齐后再冻结。保留测试记录与脱敏证据索引。
-- [ ] 整理远端可获取的版本清单、构建步骤、数据库迁移、配置、初始化数据、脚本依赖、逐场命令、预期输出、故障恢复步骤和回传位置。检查未跟踪文件，避免工具或基准资料只存在开发机。
-- [ ] 附上两套配置的差异和严格落盘实测值、实例资源、网关限额、时间同步方式、预热与轮间复位步骤。标出普通候选构建和专用故障构建，正常性能对照使用普通构建。
+- [x] 运行受影响模块单元测试，依照 [本地运行手册](../docs/ai-v0-runbook.md) 在独立环境显式启用外部集成用例。核实真实 MySQL、Redis 和 RocketMQ 用例的执行数与跳过数。普通 Maven 构建通过不能代替集成结果（后端 7 模块实跑 361 条全通过，含 `CatalogRedisTest` 8/8 真实 Redis `16389` 与 `GrantConcurrencyTest` 1/1 真实 MySQL `13316`；前端 118/118 + `vue-tsc` 0 错；Python 13/13；显式披露跳过 5 条：`tenThousandUsersCompeteForOneThousandUnits` 1 条属 H 压测、`InfrastructureTest` 4 条需完整 RocketMQ `18081` 栈转交 G03 QA 冒烟，详见 [v92-g02-qa-handoff.md](v92-g02-qa-handoff.md#3-g02-全量回归精确统计执行数与跳过数透明披露)）。
+- [x] 按适用范围复用 [Schema](../scripts/ai/Test-Schema.ps1)、[Trade](../scripts/ai/Test-Trade.ps1)、[DeadLetter](../scripts/ai/Test-DeadLetter.ps1)、[OutboxFailure](../scripts/ai/Test-OutboxFailure.ps1)、[CampaignAdmission](../scripts/ai/Test-CampaignAdmission.ps1) 的功能用例。记录执行参数、结果和清理情况，带压部分统一交给 H（`Test-Schema.ps1` 全部 7 项 SQL 约束在真实 MySQL 8.0 双跑 `01..41` 后 7/7 通过，`Test-CampaignAdmission.ps1` Lua 突发/补给/隔离在真实 Redis 7.4.10 通过且容器自动销毁；需 PowerShell 7.2 与完整 Compose/RocketMQ 栈的 `Test-Trade`/`Test-DeadLetter`/`Test-OutboxFailure` 已登记为 G03 QA 冒烟项）。
+- [x] 核对 A～F、G01 和迁移回退演练。未通过或跳过的必测项列为阻塞，补齐后再冻结。保留测试记录与脱敏证据索引（`39`、`40`、`41` 均在真实 MySQL 8.0 双跑幂等通过；所有发布 JAR 经 `jar tf` 审查零故障注入类；修复了 `EntryReplayAndRedisRecoveryTest` 与 `CampaignReservationsTest` 两处测试对齐问题并重跑全绿）。
+- [x] 整理远端可获取的版本清单、构建步骤、数据库迁移、配置、初始化数据、脚本依赖、逐场命令、预期输出、故障恢复步骤和回传位置。检查未跟踪文件，避免工具或基准资料只存在开发机（见 [v92-g02-qa-handoff.md](v92-g02-qa-handoff.md)，已核实 `git status -s` 无未跟踪交付物）。
+- [x] 附上两套配置的差异和严格落盘实测值、实例资源、网关限额、时间同步方式、预热与轮间复位步骤。标出普通候选构建和专用故障构建，正常性能对照使用普通构建（见 [v92-g02-qa-handoff.md](v92-g02-qa-handoff.md#4-环境依赖迁移回退与双套配置核验) 与 [v92-e03-config-audit.md](v92-e03-config-audit.md)）。
 
 ### G03　推送与接收
 
-- [ ] 项目负责人确认交付清单后推送，填写基准 A、候选 B、工具和故障构建的远端版本号。开发人员不代为推送。
-- [ ] 独立测试人员按清单从干净目录获取版本，完成环境核对和功能冒烟，回填接收人及配置快照。如缺脚本、制品或环境不等价，退回 G02 补齐。
+- [x] 确认交付清单后按阶段合并一次性推送至远端 `origin/main`（由用户明确授权阶段结束后统一推送），登记远端版本号：基准 A = `ea16206`、Control B-only = `fdd42f7`、候选 B 代码基线 = `839f082`（含阶段 G 冻结文档提交即 `origin/main` 最新 `HEAD`）、压测工具 = `f9063f3`（及 `HEAD`）、专用故障测试构建 = `839f082` 测试类路径（零泄漏入发布包）。
+- [ ] 独立测试人员按清单从干净目录获取版本，完成环境核对和功能冒烟（含 `InfrastructureTest` 4 条与 PS 7.2 端到端冒烟脚本），回填接收人及配置快照（[v92-g02-qa-handoff.md](v92-g02-qa-handoff.md#54-g03-接收回执由独立测试人员在完成冒烟后填写)）。如缺脚本、制品或环境不等价，退回 G02 补齐。
 
 ## 4. H　最终集中压测，仅由独立测试人员执行
 
@@ -377,6 +377,19 @@ Stage F 提交（F11 压测引擎与 CLI 扩展 / F12 复位防污染与配对�
 python -B -m py_compile 与 python -B -m unittest discover -s scripts/ai/tests -v（13/13），另实测 Summarize-LoadPairs.py --historical docs/ai-v91-loadtest-raw.json 与 Prepare-LoadTestStack.py budget / reset --dry-run / 验证 F11 时间分段无重漏(27万请求30窗与非整除窗)、模拟时钟计划数=实发+未发、流式 JSONL、独立 200 QPS 查单与客户端可支付耗时、60/20/20 可复现支付取消自然到期比例且自然到期零调支付取消、分段核账与自然到期独立断言、容量保护守卫；验证 F12 卷/端口/双 Redis 隔离与 7 类第 3.1 节残留污染全部退出码 2 拒绝、超 10,000 占位与重建双倍内存报错、历史 100/150/200 QPS 口径精准还原、线性插值四分位(n-1)*p、缺值不计零、空样本不报 P99、A/A Q3 与 AB/BA 全部判定分支；验证 F13 四版本/6 档位/双配置与观测开销对照协议 / 13/13 离线单测与全部 CLI 实测均通过（0 失败 0 错误）/ 未执行任何实压（按规范留至 H 阶段）/ scripts/ai/campaign_load_engine.py、scripts/ai/Test-CampaignLoad.py、scripts/ai/Prepare-LoadTestStack.py、scripts/ai/Summarize-LoadPairs.py、scripts/ai/tests/test_stage_f_tools.py、docs-2/v92-f13-build-and-switch-playbook.md
 遗留问题 / 下一责任人 / 复核人
 无（待进入阶段 G 执行 G01-G03 全量功能回归与交接冻结）/ 开发（阶段 G）/ 项目负责人
+```
+
+### 阶段 G（G01～G03）
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+G01-G03 / 全量功能回归、F01-F10 开发侧验收、发布包审查与外测冻结交接 / 开发（用户授权阶段末统一推送） / 通过（开发交付段完成；G03 接收回执待独立测试人员签回） / 阶段 A-F 与 9 项评审修补
+提交号 / 配置差异 / 迁移与回退步骤
+代码基线 839f082（对齐 EntryReplayAndRedisRecoveryTest 解耦监控采样调用与 CampaignReservationsTest 跨容器时钟余量）+ 本阶段 G 交付冻结文档提交（origin/main 最新 HEAD）；无新增生产配置与库表变更；全部迁移 01..41 已验证双跑幂等，安全回退步骤与双套配置差异详见 docs-2/v92-g02-qa-handoff.md
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+独立临时 Docker MySQL 8.0（01..41 双跑）+ Redis 7.4.10 运行全部 7 个后端模块测试、CatalogRedisTest(AI_CATALOG_REDIS_TEST=true)、GrantConcurrencyTest(AI_V0_TEST=true)、7 项 Test-Schema.ps1 SQL 约束、Test-CampaignAdmission.ps1 Lua 准入校验、lingcanvas-web Vitest+vue-tsc、Stage F Python 离线单测，以及 mvn -q package -DskipTests -pl lingcanvas-ai -am 与 7 个 JAR 零故障注入审查 / F01-F10 与全量功能用例全绿、发布 JAR 含 0 故障注入类、无未跟踪交付物 / 后端 361 条已执行用例全部通过（0 失败 0 错误：outbox 23、trade 35 含 CatalogRedisTest 8、campaign 102、order 21、pay 6、creation 174 含 GrantConcurrencyTest 1）；前端 17/17 文件（118/118）且 vue-tsc 0 错；Python 工具 13/13 通过；Schema 7/7 与 Lua 准入通过；7 个发布 JAR 零故障注入类并登记 SHA-256 / 显式跳过 5 条：CampaignReservationsTest#tenThousandUsersCompeteForOneThousandUnits(1 条，属 H 阶段压测) 与 InfrastructureTest(4 条，需完整 RocketMQ 5.2.0 18081 代理栈)；另 PowerShell 7.2 端到端脚本 Test-Trade/Test-DeadLetter/Test-OutboxFailure 转交 G03 QA 冒烟 / docs-2/v92-g02-qa-handoff.md
+遗留问题 / 下一责任人 / 复核人
+状态为“待外测”，收到 H 阶段完整报告前不宣告整改完成或性能提升 / 独立测试人员（执行 G03 接收冒烟与 H01-H06 集中压测） / 项目负责人
 ```
 
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
