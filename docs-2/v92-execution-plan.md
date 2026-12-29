@@ -87,9 +87,9 @@
 
 | 任务 | 实施内容 | 本地完成条件及交付物 |
 |---|---|---|
-| [ ] E01 | 复用支付幂等、GrantRecovery、OrderExpiry 和库存审计。准备默认关闭的只读对账，记录关单后迟到款的证据与处置状态 | F09 通过。对账区分传播中与超时差异。重复通知不多发，迟到款不重开已释放订单。沿用模拟支付，本轮不执行真实退款 |
-| [ ] E02 | 在 [OutboxRelay](../lingcanvas-ai/lingcanvas-outbox-framework/src/main/java/com/lingcanvas/ai/outbox/OutboxRelay.java) 等路径按服务、主题采集到期可投量、最老年龄、发送等待和消费延迟。采样阻塞 SQL、索引、持锁阶段和事务 | 用固定事件验证未来定时消息不误计为积压。能分别识别 EXPIRE、PAID、关单、发放与售出耗时，以及队列桶、库存、配额、凭证和 Outbox 的锁等待 |
-| [ ] E03 | 比对 [本地配置](../deploy/ai/compose.yaml) 与 [发布示例](../deploy/ai/production.env.example)，核对线程参数是否实际控制消费者、连接池、并发、批量和卷前缀 | 输出两份脱敏生效配置。标明无效参数的修复或弃用方式，确认测试环境资源隔离。F10 完成功能检查 |
+| [x] E01 | 复用支付幂等、`GrantRecovery`、`OrderExpiry` 和 `CampaignStockAudit`。扩展只读 `ReconciliationOrders`/`ReconciliationReservations`、Campaign `/internal/reconciliation/{reservations,campaigns/{id}/audit}` 及默认关闭的 `ReconciliationScanner`（覆盖支付单、订单、预占、库存流水和算力账本）；在 `OrderEvents.confirm` 与 `ReconciliationFacts` 中记录 `PAYMENT_AFTER_CLOSE` 渠道交易号、金额、证据与处置状态（`PENDING_RECEIPT_VERIFICATION` / `NO_REOPEN_NO_AUTO_REFUND`） | F09 通过（`PaymentAndCloseF09Test` 2/2、`ReconciliationStageETest` 1/1、`PaymentConcurrencyTest` 6/6、`OrderExpiryTest` 14/14、`ReconciliationTest` 5/5）。对账默认关闭且区分 5 分钟传播中（隐藏 `pending=true`）与超时差异/硬冲突（可见 `OPEN`/`MANUAL`）；重复通知不多发、迟到款不重开已释放订单；沿用模拟支付、不执行真实退款 |
+| [x] E02 | 在 `OutboxBacklogMetrics`、`OutboxRelay`、`OutboxConfiguration` 按受限 `service` 与 `topic` 采集到期可投量、最老年龄、发送等待（`send.wait`）、认领年龄（`claim.age.topic`）、未来定时排除项（`scheduled.future.count`）与 Broker 延时待交量（`broker_delay.pending.count`）；修正 `TradeMessages` 对延迟消息消费年龄按 `deliveryTimestamp` 计算；在 `OrderExpiry.expire` 增加 `ai.order.stage{stage=expire}` 计时；新增只读采样脚本 [Sample-DbLocksAndOutbox.py](../scripts/ai/Sample-DbLocksAndOutbox.py) | `OutboxMetricsStageETest`（1/1）及真实 MySQL 8.0 实测采样均验证未来定时消息（`next_send_at > now`）绝不误计入到期积压；可独立识别 EXPIRE、PAID、关单、发放与售出耗时，以及队列桶、库存、配额、凭证和 Outbox 五类锁等待、索引、阻塞 SQL 与 T1/T2 阶段（明确标注轮询遗漏短等待的局限及全局行锁计数增量） |
+| [x] E03 | 比对 [本地配置](../deploy/ai/compose.yaml)、[发布覆盖](../deploy/ai/compose.production.yaml) 与 [发布示例](../deploy/ai/production.env.example)，将无效参数 `AI_MQ_THREADS_CAMPAIGN_CONFIRM` 接入 `CampaignConfirmation` `SimpleConsumer` 工作线程池，在 `RocketTransport`/`OutboxRelay`/`CampaignConfirmation`/`TradeConfiguration` 增加脱敏启动生效参数日志，修复发布合并时 `campaign-redis-data` 卷前缀漏覆盖问题，透传 B 阶段确认分档环境变量 | 输出两份经 `docker compose config` 实测渲染的脱敏生效配置与参数审计报告 [v92-e03-config-audit.md](v92-e03-config-audit.md)；标注 `AI_MQ_THREADS_ORDER_CREATE=0` 为 SDK 默认 20 线程并显式补齐 `AI_ORDER_DB_POOL_SIZE=16`；`StageEConfigAndF10InterleavingTest`（2/2）完成配置绑定与 F10 两场活动（REDIS_MQ + MYSQL）叠加普通购买/查单/关单交错隔离验证 |
 
 **留待数据决定的事项**　Order 发送排队、库存行或队列桶锁竞争都需要 H 的分段证据。此阶段不默认增加发送器、扩桶、改 JDBC 参数或收小正常批次。若证据成立，在 I 单项改动并交回测试人员做对照。
 
@@ -326,6 +326,25 @@ Stage D 提交（按 40 号索引迁移 / D01 协议与客户端 / D02-D03 分�
 独立 Docker MySQL 8.0（含 40 号迁移连续双跑）运行 TradeMessagesTest(11/11)、OrderBatchLookupV2Test(2/2)、OrderExpiryTest(14/14)、PaymentLookupTest(3/3)、CampaignOrdersBatchV2ProtocolTest(3/3)、CampaignReservationsTest(19/19，1 个 10k 压测跳过)、ReservationRecoveryStageDTest(5/5) / 验证 batch-lookup-v2 显式 FOUND(含 userId)+NOT_FOUND、旧 v1 接口兼容、缺项/重复/非法状态/超时绝不误判 NOT_FOUND、404/405/501 受限单查回退、ORDER_OWNER_MISMATCH 与单批 QUOTA_MISMATCH 裁决一致、25%/50%/25% 配额及三向借用、EXPLAIN 确认三类均走 ix_reservation_recovery_kind 覆盖索引且无 filesort、多实例 SKIP LOCKED 跳过整页 64 行与部分 20 行继续推进（并修正 bindBatch IN 锁放大：FORCE INDEX PRIMARY + FOR UPDATE OF r）、事件先到/绑定先到/终态先落库竞态、零/未知更新计数(0/-2/-3)复核、NULL next_check_at 修复告警、以及可控时钟下 PENDING_PAYMENT/CLOSING/逾期有界退避与 F08 漏 PAID/CLOSED 兜底恢复 / 全部 56 条执行用例 0 失败 0 错误 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ OrderBatchLookupV2Test.java、CampaignOrdersBatchV2ProtocolTest.java、ReservationRecoveryStageDTest.java、40-reservation-recovery-kind-index.sql、docs-2/v92-d03-recovery-capacity.md
 遗留问题 / 下一责任人 / 复核人
 无（G01 的 F08 统一签收待阶段 G 最终回归；H 阶段补填容量表实测数据）/ 开发（阶段 E）/ 项目负责人
+```
+
+### 阶段 E（E01～E03）
+
+**配置变更与隔离修复登记（零库表结构变更，未预改发送器/桶数/JDBC 批量开关）**
+- `AI_MQ_THREADS_CAMPAIGN_CONFIRM`：由 `RocketTransport.configuredConsumerThreads("campaign-confirm")` 接入 `CampaignConfirmation.resolveWorkerCount`，实际控制 `SimpleConsumer` 工作线程数（校验 `1..16`，为 `0` 回退 `max(2, perActivity)`）；启动日志打印实际生效线程数。
+- `AI_MQ_THREADS_ORDER_CREATE=0`：保留原语义（RocketMQ PushConsumer SDK 默认 20 线程），在启动日志显式标注 `20 (sdk-default)` 并在 `production.env.example` 补充说明。
+- `compose.production.yaml`：补齐 `campaign-redis-data` 卷名 `${LC_RELEASE_VOLUME_PREFIX}_campaign-redis-data`，消除生产/压测合并配置落回 `lingcanvas-ai-v0_campaign-redis-data` 的卷隔离缺陷。
+- `compose.yaml` 与 `production.env.example`：透传 B 阶段微批确认环境变量（`PULL_SIZE=32 / MAX_BATCH=32 / RETRY_BATCH=4 / MAX_TX_ATTEMPTS=12 / MAX_SPLIT_DEPTH=5 / INVISIBLE_SECONDS=15`）并显式写出 `AI_ORDER_DB_POOL_SIZE=16`；`AI_RECONCILIATION_ENABLED` 保持默认 `false`。
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+E01-E03 / P1-03、P1-07、P1-08、P1-09、P1-12 / 开发 / 通过 / 阶段 D
+提交号 / 配置差异 / 迁移与回退步骤
+Stage E 提交（按 E01 只读对账与迟到款证据 / E02 Outbox 指标与锁采样脚本 / E03 线程参数与卷隔离修复 / 测试与审计文档四笔独立提交）/ 见上文配置变更及 docs-2/v92-e03-config-audit.md 两份脱敏生效配置；未改变既有业务默认值（池 24/5、批量 32/8、对账默认关闭、模拟支付保持开启）/ 无库表迁移，四笔提交均可按功能独立回退，不删任何异常台账与对账记录
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+独立 Docker MySQL 8.0 + Redis 7.4.10 运行 OutboxRelayTest(19/19)、LocalEventsBatchClaimTest(3/3)、OutboxMetricsStageETest(1/1)、TradeMessagesTest(11/11)、PurchaseTimelineObservabilityTest(1/1)、StageEConfigAndF10InterleavingTest(2/2)、OrderBatchLookupV2Test(2/2)、OrderExpiryTest(14/14)、PaymentAndCloseF09Test(2/2)、PaymentLookupTest(3/3)、PaymentConcurrencyTest(6/6)、ReconciliationTest(5/5)、ReconciliationStageETest(1/1)；实测 Sample-DbLocksAndOutbox.py（MySQL 8.0 五表并发锁等待 + 未来定时 Outbox）与 docker compose config 双环境渲染 / 验证 F09（重复支付/发放幂等、取消与支付竞争、关单后迟到款不重开不误发并形成含渠道交易号/金额/处置状态的 order_exception 与 MANUAL 对账单）、默认关闭只读四库对账区分 5m 传播中与超时差异、E02 按 service/topic 排除未来定时积压及捕获 queue_bucket/stock/quota/intent/outbox 五类锁等待与索引、E03 线程参数接入与卷前缀隔离、以及 F10 两场活动叠加普通业务交错零串单 / 70/70 自动化用例全部通过（0 失败 0 错误 0 跳过）；E02 实测采样命中全部 5 类锁等待且未来定时不计积压；docker compose config 核实本地/发布双栈卷名完全隔离 / 无跳过项；未执行任何带压实验（留至 H 阶段）/ PaymentAndCloseF09Test.java、ReconciliationStageETest.java、OutboxMetricsStageETest.java、StageEConfigAndF10InterleavingTest.java、scripts/ai/Sample-DbLocksAndOutbox.py、docs-2/v92-e03-config-audit.md
+遗留问题 / 下一责任人 / 复核人
+无（G01 的 F09、F10 统一签收待阶段 G 最终回归；Order 发送隔离与热点锁优化待 H 阶段实测数据决定）/ 开发（阶段 F）/ 项目负责人
 ```
 
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
