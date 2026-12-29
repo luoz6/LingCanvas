@@ -333,9 +333,35 @@ class ReservationRecoveryStageDTest {
             assertFalse(extra.contains("Using filesort"), "Unexpected filesort for kind=" + kind + ": " + extra);
         }
 
-        // Verify stock.by_kind and due.by_kind gauges after scan (stub empty/deferred so rows stay RESERVED for stock assertion).
+        // Patch #7: decoupled oldest-overdue LIMIT 1 query uses ix_reservation_recovery_kind without filesort!
+        for (int kind : List.of(0, 1, 2)) {
+            var oldestPlan = db.queryForList("""
+                    EXPLAIN SELECT created_at, next_check_at
+                      FROM campaign_reservation FORCE INDEX (ix_reservation_recovery_kind)
+                     WHERE status='RESERVED' AND recovery_kind=? AND next_check_at<=UTC_TIMESTAMP(3)
+                     ORDER BY next_check_at, reservation_id
+                     LIMIT 1
+                    """, kind);
+            var row = oldestPlan.get(0);
+            assertEquals("ix_reservation_recovery_kind", row.get("key"));
+            assertFalse(String.valueOf(row.get("Extra")).contains("Using filesort"),
+                    "Oldest overdue LIMIT 1 query must not filesort for kind=" + kind + ": " + row);
+        }
+        recovery.sampleOldestOverdue();
+        assertTrue(meters.get("lingcanvas.campaign.recovery.overdue.seconds.by_kind").tag("kind", "terminal_hint").gauge().value() > 0.0);
+        assertTrue(meters.get("lingcanvas.campaign.recovery.overdue.seconds.by_kind").tag("kind", "unbound").gauge().value() > 0.0);
+        assertTrue(meters.get("lingcanvas.campaign.recovery.overdue.seconds.by_kind").tag("kind", "bound").gauge().value() > 0.0);
+
+        // Patch #7: verify scan() does NOT run full-table stock aggregation; decoupled sampleStockCounts() populates it instead.
         when(orders.lookupBatchV2(anyList())).thenThrow(new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "DEFER"));
         recovery.scan();
+        assertEquals(0.0, meters.get("lingcanvas.campaign.recovery.stock.by_kind").tag("kind", "terminal_hint").gauge().value(),
+                "1s recovery scan must NOT execute full-table RESERVED stock aggregation");
+        assertEquals(0.0, meters.get("lingcanvas.campaign.recovery.stock.by_kind").tag("kind", "unbound").gauge().value());
+        assertEquals(0.0, meters.get("lingcanvas.campaign.recovery.stock.by_kind").tag("kind", "bound").gauge().value());
+
+        // Decoupled stock sampler updates stock.by_kind accurately.
+        recovery.sampleStockCounts();
         assertEquals(30.0, meters.get("lingcanvas.campaign.recovery.stock.by_kind").tag("kind", "terminal_hint").gauge().value());
         assertEquals(50.0, meters.get("lingcanvas.campaign.recovery.stock.by_kind").tag("kind", "unbound").gauge().value());
         assertEquals(30.0, meters.get("lingcanvas.campaign.recovery.stock.by_kind").tag("kind", "bound").gauge().value());
@@ -525,13 +551,14 @@ class ReservationRecoveryStageDTest {
                 List.of(new ReservationRecovery.BindOp(rUnbound.resId(), id(newId()), now, now.plusMinutes(5))),
                 new int[]{Statement.EXECUTE_FAILED}));
 
-        // Verify anomalous RESERVED with NULL next_check_at is repaired and alerted by scan():
+        // Verify anomalous RESERVED with NULL next_check_at is repaired by decoupled repairNullNextCheck() and then bound by scan():
         db.update("UPDATE campaign_reservation SET next_check_at=NULL WHERE reservation_id=?", rUnbound.resId());
         db.update("UPDATE campaign_reservation SET next_check_at='2099-01-01' WHERE reservation_id IN (?,?)", rEventFirst1.resId(), rTerm2.resId());
         String repairedOrder = newId();
         reset(orders);
         when(orders.lookup(rUnbound.purchaseNo(), rUnbound.userId()))
                 .thenReturn(new OrderView(repairedOrder, "PENDING_PAYMENT", "NONE", futureExpire, 45, 20, Long.toString(rUnbound.resId())));
+        recovery.repairNullNextCheck();
         recovery.scan();
         assertTrue(meters.get("lingcanvas.campaign.recovery.null_check.repaired").counter().count() >= 1.0);
         assertEquals(id(repairedOrder), db.queryForObject("SELECT order_no FROM campaign_reservation WHERE reservation_id=?", Long.class, rUnbound.resId()));
@@ -681,6 +708,37 @@ class ReservationRecoveryStageDTest {
             assertNull(db.queryForObject("SELECT next_check_at FROM campaign_reservation WHERE reservation_id=?", LocalDateTime.class, rClosing.resId()));
         } finally {
             clockMeters.close();
+        }
+    }
+
+    @Test
+    void patch07_decoupledRecoveryStatsSkipImmediatelyWhenTerminalBudgetIsBusy() throws Exception {
+        // Use a single-permit TERMINAL budget (pool=5) so holding 1 TERMINAL permit saturates background stats immediately.
+        var tightMeters = new SimpleMeterRegistry();
+        var tightBudget = new CampaignDbBudget(tightMeters, 5, 1, 1, 50);
+        var tightRecovery = new ReservationRecovery(db, tx, messages, orders, outcomes, lookups, tightMeters, tightBudget, new CampaignRuntime(db));
+        var acquired = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var holder = new Thread(() -> tightBudget.terminal(() -> {
+            acquired.countDown();
+            try { release.await(5, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        }));
+        holder.start();
+        try {
+            assertTrue(acquired.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            long start = System.nanoTime();
+            tightRecovery.sampleOldestOverdue();
+            tightRecovery.sampleStockCounts();
+            tightRecovery.repairNullNextCheck();
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertTrue(elapsedMs < 500, "Busy-skip stats tasks must return immediately without waiting, elapsedMs=" + elapsedMs);
+            assertEquals(1.0, tightMeters.get("lingcanvas.campaign.recovery.stats.skipped").tag("task", "oldest_overdue").counter().count());
+            assertEquals(1.0, tightMeters.get("lingcanvas.campaign.recovery.stats.skipped").tag("task", "stock_counts").counter().count());
+            assertEquals(1.0, tightMeters.get("lingcanvas.campaign.recovery.stats.skipped").tag("task", "null_repair").counter().count());
+        } finally {
+            release.countDown();
+            holder.join(2_000);
+            tightMeters.close();
         }
     }
 }

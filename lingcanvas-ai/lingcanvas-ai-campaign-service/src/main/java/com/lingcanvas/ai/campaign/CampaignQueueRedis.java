@@ -50,6 +50,7 @@ class CampaignQueueRedis {
     private final AtomicLong maxUsersObserved = new AtomicLong();
     private final AtomicLong maxReleasedMappingsObserved = new AtomicLong();
     private final AtomicLong maxPendingObserved = new AtomicLong();
+    private final AtomicLong footprintUpdatedEpochSeconds = new AtomicLong();
 
     CampaignQueueRedis(StringRedisTemplate redis, MeterRegistry meters, @Value("${AI_ENV:local}") String environment,
                        @Value("${AI_CAMPAIGN_RATE:50}") int rate, @Value("${AI_CAMPAIGN_BURST:100}") int burst,
@@ -68,6 +69,7 @@ class CampaignQueueRedis {
         meters.gauge("ai.campaign.redis.users.max", maxUsersObserved);
         meters.gauge("ai.campaign.redis.released.mappings.max", maxReleasedMappingsObserved);
         meters.gauge("ai.campaign.redis.pending.max", maxPendingObserved);
+        meters.gauge("ai.campaign.redis.footprint.updated.epoch.seconds", footprintUpdatedEpochSeconds);
     }
 
     private static DefaultRedisScript<String> script(String name) {
@@ -228,17 +230,44 @@ class CampaignQueueRedis {
     record Footprint(long users, long requests, long holds, long pending, long releasedMappings) {}
 
     Footprint sampleFootprint(CampaignRuntime.Route route) {
-        var k = keys(route);
-        Long u = redis.opsForHash().size(k.get(2));
-        Long r = redis.opsForHash().size(k.get(3));
-        Long h = redis.opsForHash().size(k.get(4));
-        Long p = redis.opsForZSet().zCard(k.get(5));
-        long users = Math.max(0L, (u == null ? 0L : u) - 1L);
-        long requests = Math.max(0L, (r == null ? 0L : r) - 1L);
-        long holds = Math.max(0L, (h == null ? 0L : h) - 1L);
-        long pending = Math.max(0L, (p == null ? 0L : p) - 1L);
-        long releasedMappings = Math.max(0L, requests - users);
-        return new Footprint(users, requests, holds, pending, releasedMappings);
+        return sampleFootprints(List.of(route)).get(0);
+    }
+
+    List<Footprint> sampleFootprints(List<CampaignRuntime.Route> routes) {
+        if (routes == null || routes.isEmpty()) return List.of();
+        List<Object> raw = redis.executePipelined((RedisCallback<Object>) connection -> {
+            for (var route : routes) {
+                var k = keys(route);
+                connection.hashCommands().hLen(k.get(2).getBytes(StandardCharsets.UTF_8));
+                connection.hashCommands().hLen(k.get(3).getBytes(StandardCharsets.UTF_8));
+                connection.hashCommands().hLen(k.get(4).getBytes(StandardCharsets.UTF_8));
+                connection.zSetCommands().zCard(k.get(5).getBytes(StandardCharsets.UTF_8));
+            }
+            return null;
+        });
+        int expected = routes.size() * 4;
+        if (raw == null || raw.size() != expected) {
+            throw new org.springframework.dao.DataRetrievalFailureException(
+                    "Incomplete Redis footprint pipeline response: expected=" + expected
+                            + " actual=" + (raw == null ? -1 : raw.size()));
+        }
+        var samples = new ArrayList<Footprint>(routes.size());
+        for (int i = 0; i < routes.size(); i++) {
+            int base = i * 4;
+            long users = Math.max(0L, asCount(raw.get(base)) - 1L);
+            long requests = Math.max(0L, asCount(raw.get(base + 1)) - 1L);
+            long holds = Math.max(0L, asCount(raw.get(base + 2)) - 1L);
+            long pending = Math.max(0L, asCount(raw.get(base + 3)) - 1L);
+            long releasedMappings = Math.max(0L, requests - users);
+            samples.add(new Footprint(users, requests, holds, pending, releasedMappings));
+        }
+        return samples;
+    }
+
+    private static long asCount(Object value) {
+        if (value instanceof Number n) return n.longValue();
+        throw new org.springframework.dao.DataRetrievalFailureException(
+                "Unexpected Redis footprint pipeline value: " + (value == null ? "null" : value.getClass().getSimpleName()));
     }
 
     void recordFootprintSummary(List<Footprint> samples) {
@@ -255,6 +284,11 @@ class CampaignQueueRedis {
         maxUsersObserved.set(maxU);
         maxReleasedMappingsObserved.set(maxRel);
         maxPendingObserved.set(maxP);
+        footprintUpdatedEpochSeconds.set(Instant.now().getEpochSecond());
+    }
+
+    void recordFootprintSampleOutcome(boolean ok) {
+        meters.counter("ai.campaign.redis.footprint.sample", "outcome", ok ? "ok" : "error").increment();
     }
 
     List<String> due(CampaignRuntime.Route route) {

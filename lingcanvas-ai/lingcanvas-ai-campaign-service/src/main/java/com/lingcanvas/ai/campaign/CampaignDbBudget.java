@@ -19,6 +19,7 @@ class CampaignDbBudget {
 
     private final Map<Work, Semaphore> permits;
     private final Semaphore replay;
+    private final Semaphore statsPermit = new Semaphore(1, true);
     private final MeterRegistry meters;
     private final long waitMs;
 
@@ -64,6 +65,26 @@ class CampaignDbBudget {
             operation.run();
             return null;
         });
+    }
+
+    /**
+     * Independent, bounded, non-blocking permit for low-priority recovery statistics and anomaly maintenance.
+     * Skips immediately when another stats task is running or when TERMINAL recovery permits are busy.
+     */
+    boolean tryBackgroundStats(Runnable operation) {
+        if (!statsPermit.tryAcquire()) return false;
+        Semaphore terminal = permits.get(Work.TERMINAL);
+        if (!terminal.tryAcquire()) {
+            statsPermit.release();
+            return false;
+        }
+        try {
+            operation.run();
+            return true;
+        } finally {
+            terminal.release();
+            statsPermit.release();
+        }
     }
 
     <T> T runWithPermit(Work work, Supplier<T> operation) {

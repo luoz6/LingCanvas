@@ -24,6 +24,7 @@ class RecoveryScheduling {
     ThreadPoolTaskScheduler reservationScheduler() {
         var scheduler=new ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("reservation-scan-");
+        scheduler.setPoolSize(2);
         return scheduler;
     }
 
@@ -31,6 +32,7 @@ class RecoveryScheduling {
     ThreadPoolTaskScheduler campaignQueueScheduler() {
         var scheduler = new ThreadPoolTaskScheduler();
         scheduler.setThreadNamePrefix("campaign-queue-");
+        scheduler.setPoolSize(2);
         return scheduler;
     }
 

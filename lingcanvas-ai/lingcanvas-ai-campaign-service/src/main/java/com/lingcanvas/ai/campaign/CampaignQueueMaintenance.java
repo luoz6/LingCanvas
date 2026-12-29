@@ -117,7 +117,6 @@ class CampaignQueueMaintenance {
     void findOrphans() {
         var routes = budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> runtime.redisRoutes(scanAfter));
         scanAfter = routes.size()<32 ? 0 : routes.get(routes.size()-1).campaign();
-        var footprints = new java.util.ArrayList<CampaignQueueRedis.Footprint>(routes.size());
         for (var route : routes) {
             if ("PREPARING".equals(route.state()) || "REBUILDING".equals(route.state())) continue;
             java.util.List<String> pending;
@@ -126,7 +125,6 @@ class CampaignQueueMaintenance {
                     pending=null;
                 } else {
                     pending=redis.due(route);
-                    footprints.add(redis.sampleFootprint(route));
                 }
             } catch (org.springframework.dao.DataAccessException unavailable) {
                 pending=null;
@@ -144,7 +142,35 @@ class CampaignQueueMaintenance {
                 LOG.warn("Campaign orphan scan deferred campaign={} type={}",route.campaign(),failure.getClass().getSimpleName());
             }
         }
-        if (!footprints.isEmpty()) redis.recordFootprintSummary(footprints);
+    }
+
+    @Scheduled(fixedDelayString="${ai.campaign.queue.metrics-ms:5000}",scheduler="campaignQueueScheduler")
+    void sampleRedisFootprints() {
+        long start = System.nanoTime();
+        try {
+            var eligible = new java.util.ArrayList<CampaignRuntime.Route>();
+            long after = 0L;
+            for (int page = 0; page < 16; page++) {
+                long cursor = after;
+                var batch = budget.runWithPermit(CampaignDbBudget.Work.QUEUE, () -> runtime.redisRoutes(cursor));
+                for (var route : batch) {
+                    if (!"PREPARING".equals(route.state()) && !"REBUILDING".equals(route.state())) {
+                        eligible.add(route);
+                    }
+                }
+                if (batch.size() < 32) break;
+                after = batch.get(batch.size() - 1).campaign();
+            }
+            var samples = eligible.isEmpty() ? List.<CampaignQueueRedis.Footprint>of() : redis.sampleFootprints(eligible);
+            redis.recordFootprintSummary(samples);
+            redis.recordFootprintSampleOutcome(true);
+        } catch (RuntimeException failure) {
+            // Monitoring failure must NEVER pause or alter campaign state; keep previous gauge values and timestamp.
+            redis.recordFootprintSampleOutcome(false);
+            LOG.warn("Campaign Redis footprint sampling failed type={}", failure.getClass().getSimpleName());
+        } finally {
+            recordScanDuration("redis_footprint", start);
+        }
     }
 
     private record Locator(long campaign,long reservation,long epoch) {}
@@ -207,6 +233,10 @@ class CampaignQueueMaintenance {
         if (!now.isBefore(intent.confirmBy())) {
             tasks.reject(new CampaignRuntime.Route(loc.campaign(),current.mode(),intent.epoch(),current.state()),
                     loc.reservation(),"QUEUE_EXPIRED");
+            if (exceptions != null) {
+                exceptions.markExpiredByReservation(CampaignConfirmation.GROUP, loc.reservation(),
+                        "CONFIRM_DEADLINE_EXPIRED", "QUEUE_EXPIRED");
+            }
             countReplay("expired");
             return true;
         }

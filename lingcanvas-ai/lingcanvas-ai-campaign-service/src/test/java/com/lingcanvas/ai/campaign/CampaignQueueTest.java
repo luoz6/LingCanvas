@@ -1296,4 +1296,35 @@ class CampaignQueueTest {
                 """,Integer.class,campaign));
         assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM campaign_intent WHERE campaign_id=?",Integer.class,campaign));
     }
+
+    @Test
+    void patch02_redisFootprintMonitoringFailureDoesNotPauseOpenCampaignAndRetainsPriorGauges() throws Exception {
+        open();
+        purchases.submit(user,"monitor-isolation",quote);
+
+        // 1. Initial independent pipelined monitoring sample succeeds and populates gauges + update timestamp.
+        maintenance.sampleRedisFootprints();
+        double initialHolds = meters.get("ai.campaign.redis.holds.max").gauge().value();
+        double initialUpdatedAt = meters.get("ai.campaign.redis.footprint.updated.epoch.seconds").gauge().value();
+        assertTrue(initialHolds >= 1.0, "Expected at least 1 observed hold, got " + initialHolds);
+        assertTrue(initialUpdatedAt > 0.0, "Expected non-zero footprint updated timestamp");
+        assertEquals(1.0, meters.get("ai.campaign.redis.footprint.sample").tag("outcome", "ok").counter().count());
+
+        // 2. Simulate Redis failure ONLY during monitoring sampling while health/due remain healthy.
+        var spyRedis = spy(redis);
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("Simulated monitoring pipeline timeout"))
+                .when(spyRedis).sampleFootprints(anyList());
+        var isolatedMaint = new CampaignQueueMaintenance(db,tx,json,runtime,spyRedis,tasks,budget,64,8);
+
+        isolatedMaint.findOrphans();
+        isolatedMaint.sampleRedisFootprints();
+
+        // Campaign MUST remain OPEN (monitoring failure never pauses business!), gauges & timestamp MUST be retained!
+        assertEquals("OPEN", runtime.read(campaign).state(), "Monitoring failure must NEVER pause an OPEN campaign");
+        assertEquals(initialHolds, meters.get("ai.campaign.redis.holds.max").gauge().value(),
+                "Sampling failure must retain previous gauge value");
+        assertEquals(initialUpdatedAt, meters.get("ai.campaign.redis.footprint.updated.epoch.seconds").gauge().value(),
+                "Sampling failure must retain previous update timestamp");
+        assertEquals(1.0, meters.get("ai.campaign.redis.footprint.sample").tag("outcome", "error").counter().count());
+    }
 }

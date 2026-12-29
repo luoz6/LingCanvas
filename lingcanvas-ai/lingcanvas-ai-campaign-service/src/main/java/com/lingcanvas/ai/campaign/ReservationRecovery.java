@@ -266,7 +266,6 @@ class ReservationRecovery {
     }
 
     private void scanDue() {
-        repairNullNextCheck();
         rescheduleDeferred();
         var skippedInScan = new LinkedHashSet<Long>();
         int emptySkipRetries = 0;
@@ -290,48 +289,97 @@ class ReservationRecovery {
                 break;
             }
         }
-        budget.terminal(() -> {
+    }
+
+    private record OldestRow(LocalDateTime createdAt, LocalDateTime nextCheckAt) {}
+
+    /**
+     * Independent fast O(log N) oldest-overdue sampler using ix_reservation_recovery_kind LIMIT 1 per kind.
+     * Runs on an independent bounded budget and skips cleanly when the database budget is busy.
+     */
+    @Scheduled(fixedDelayString = "${ai.campaign.recovery.overdue-ms:2000}", scheduler = "reservationScheduler")
+    void sampleOldestOverdue() {
+        boolean ran = budget.tryBackgroundStats(() -> {
+            LocalDateTime now = currentTime();
+            long hOld = 0L, hOver = 0L, uOld = 0L, uOver = 0L, bOld = 0L, bOver = 0L;
+            var h = queryOldestDueByKind(KIND_TERMINAL_HINT, now);
+            if (h != null) {
+                hOld = Math.max(0L, Duration.between(h.createdAt(), now).getSeconds());
+                hOver = Math.max(0L, Duration.between(h.nextCheckAt(), now).getSeconds());
+            }
+            var u = queryOldestDueByKind(KIND_UNBOUND, now);
+            if (u != null) {
+                uOld = Math.max(0L, Duration.between(u.createdAt(), now).getSeconds());
+                uOver = Math.max(0L, Duration.between(u.nextCheckAt(), now).getSeconds());
+            }
+            var b = queryOldestDueByKind(KIND_BOUND, now);
+            if (b != null) {
+                bOld = Math.max(0L, Duration.between(b.createdAt(), now).getSeconds());
+                bOver = Math.max(0L, Duration.between(b.nextCheckAt(), now).getSeconds());
+            }
+            terminalHintOldest.set(hOld);
+            terminalHintOverdue.set(hOver);
+            unboundOldest.set(uOld);
+            unboundOverdue.set(uOver);
+            boundOldest.set(bOld);
+            boundOverdue.set(bOver);
+            oldestDueSeconds.set(Math.max(hOld, Math.max(uOld, bOld)));
+        });
+        if (!ran) {
+            registry.counter("lingcanvas.campaign.recovery.stats.skipped", "task", "oldest_overdue").increment();
+        }
+    }
+
+    private OldestRow queryOldestDueByKind(int recoveryKind, LocalDateTime now) {
+        var rows = db.query("""
+                SELECT created_at, next_check_at
+                  FROM campaign_reservation FORCE INDEX (ix_reservation_recovery_kind)
+                 WHERE status='RESERVED' AND recovery_kind=? AND next_check_at<=?
+                 ORDER BY next_check_at, reservation_id
+                 LIMIT 1
+                """, (rs, i) -> new OldestRow(rs.getObject(1, LocalDateTime.class), rs.getObject(2, LocalDateTime.class)),
+                recoveryKind, now);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /**
+     * Low-frequency categorized RESERVED stock and due-count aggregation (15-30s default: 20s).
+     * Decoupled from 1s recovery scanning and skipped when the DB budget is busy.
+     */
+    @Scheduled(fixedDelayString = "${ai.campaign.recovery.stock-ms:20000}", scheduler = "reservationScheduler")
+    void sampleStockCounts() {
+        boolean ran = budget.tryBackgroundStats(() -> {
             LocalDateTime now = currentTime();
             db.query("""
                     SELECT COALESCE(SUM(CASE WHEN next_check_at<=? THEN 1 ELSE 0 END),0),
-                           COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN next_check_at<=? THEN created_at END),?),0),
                            COALESCE(SUM(CASE WHEN recovery_kind=0 THEN 1 ELSE 0 END),0),
                            COALESCE(SUM(CASE WHEN recovery_kind=1 THEN 1 ELSE 0 END),0),
                            COALESCE(SUM(CASE WHEN recovery_kind=2 THEN 1 ELSE 0 END),0),
                            COALESCE(SUM(CASE WHEN recovery_kind=0 AND next_check_at<=? THEN 1 ELSE 0 END),0),
-                           COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN recovery_kind=0 AND next_check_at<=? THEN created_at END),?),0),
-                           COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN recovery_kind=0 AND next_check_at<=? THEN next_check_at END),?),0),
                            COALESCE(SUM(CASE WHEN recovery_kind=1 AND next_check_at<=? THEN 1 ELSE 0 END),0),
-                           COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN recovery_kind=1 AND next_check_at<=? THEN created_at END),?),0),
-                           COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN recovery_kind=1 AND next_check_at<=? THEN next_check_at END),?),0),
-                           COALESCE(SUM(CASE WHEN recovery_kind=2 AND next_check_at<=? THEN 1 ELSE 0 END),0),
-                           COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN recovery_kind=2 AND next_check_at<=? THEN created_at END),?),0),
-                           COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN recovery_kind=2 AND next_check_at<=? THEN next_check_at END),?),0)
+                           COALESCE(SUM(CASE WHEN recovery_kind=2 AND next_check_at<=? THEN 1 ELSE 0 END),0)
                       FROM campaign_reservation WHERE status='RESERVED'
                     """, rs -> {
                 dueCount.set(rs.getLong(1));
-                oldestDueSeconds.set(Math.max(0, rs.getLong(2)));
-                terminalHintStock.set(rs.getLong(3));
-                unboundStock.set(rs.getLong(4));
-                boundStock.set(rs.getLong(5));
-                terminalHintDue.set(rs.getLong(6));
-                terminalHintOldest.set(Math.max(0, rs.getLong(7)));
-                terminalHintOverdue.set(Math.max(0, rs.getLong(8)));
-                unboundDue.set(rs.getLong(9));
-                unboundOldest.set(Math.max(0, rs.getLong(10)));
-                unboundOverdue.set(Math.max(0, rs.getLong(11)));
-                boundDue.set(rs.getLong(12));
-                boundOldest.set(Math.max(0, rs.getLong(13)));
-                boundOverdue.set(Math.max(0, rs.getLong(14)));
-            }, now, now, now,
-                    now, now, now, now, now,
-                    now, now, now, now, now,
-                    now, now, now, now, now);
+                terminalHintStock.set(rs.getLong(2));
+                unboundStock.set(rs.getLong(3));
+                boundStock.set(rs.getLong(4));
+                terminalHintDue.set(rs.getLong(5));
+                unboundDue.set(rs.getLong(6));
+                boundDue.set(rs.getLong(7));
+            }, now, now, now, now);
         });
+        if (!ran) {
+            registry.counter("lingcanvas.campaign.recovery.stats.skipped", "task", "stock_counts").increment();
+        }
     }
 
-    private void repairNullNextCheck() {
-        budget.terminal(() -> tx.executeWithoutResult(s -> {
+    /**
+     * Decoupled anomalous NULL next_check_at repair check (5-10s default: 10s), bounded and skippable under load.
+     */
+    @Scheduled(fixedDelayString = "${ai.campaign.recovery.null-repair-ms:10000}", scheduler = "reservationScheduler")
+    void repairNullNextCheck() {
+        boolean ran = budget.tryBackgroundStats(() -> tx.executeWithoutResult(s -> {
             LocalDateTime now = currentTime();
             var broken = db.queryForList("""
                     SELECT reservation_id FROM campaign_reservation FORCE INDEX (ix_reservation_check)
@@ -353,6 +401,9 @@ class ReservationRecovery {
                 LOG.warn("Repaired {} RESERVED reservation(s) with anomalous NULL next_check_at", repaired);
             }
         }));
+        if (!ran) {
+            registry.counter("lingcanvas.campaign.recovery.stats.skipped", "task", "null_repair").increment();
+        }
     }
 
     private record PendingBind(Due due, String userId, OrderView view) {}
