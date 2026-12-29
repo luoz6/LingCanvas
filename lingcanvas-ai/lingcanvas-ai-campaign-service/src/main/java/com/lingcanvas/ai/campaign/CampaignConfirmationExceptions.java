@@ -38,6 +38,10 @@ import static com.lingcanvas.ai.trade.Trade.*;
 class CampaignConfirmationExceptions {
     private static final Logger LOG = LoggerFactory.getLogger(CampaignConfirmationExceptions.class);
 
+    static final int MAX_TEMP_REPLAY_FAILURES = 3;
+
+    enum ReplayTempOutcome { NOT_REPLAY_PENDING, RETRYING, ISOLATED }
+
     record QuarantineResult(boolean persisted, String status, String identityKey, boolean verifiedEvent) {
         boolean canAck() {
             return persisted && "ISOLATED".equals(status);
@@ -103,7 +107,12 @@ class CampaignConfirmationExceptions {
                             last_seen_at = UTC_TIMESTAMP(3),
                             error_code = VALUES(error_code),
                             detail_summary = VALUES(detail_summary),
-                            status = IF(status = 'OPEN' AND VALUES(status) = 'ISOLATED', 'ISOLATED', status),
+                            last_replay_error = IF(status = 'REPLAY_PENDING', VALUES(error_code), last_replay_error),
+                            last_operated_at = IF(status = 'REPLAY_PENDING', UTC_TIMESTAMP(3), last_operated_at),
+                            disposition = IF(status = 'REPLAY_PENDING', 'REPLAY_DETERMINISTIC_FAILURE', disposition),
+                            replay_temp_failures = IF(status = 'REPLAY_PENDING', 0, replay_temp_failures),
+                            status = IF(status = 'REPLAY_PENDING', 'ISOLATED',
+                                        IF(status = 'OPEN' AND VALUES(status) = 'ISOLATED', 'ISOLATED', status)),
                             owner = COALESCE(owner, VALUES(owner)),
                             audit_ref = COALESCE(audit_ref, VALUES(audit_ref))
                         """,
@@ -178,10 +187,119 @@ class CampaignConfirmationExceptions {
         args.addAll(keys);
         int resolved = db.update("""
                 UPDATE campaign_confirmation_exception
-                   SET status='RESOLVED', handled_at=UTC_TIMESTAMP(3)
+                   SET status='RESOLVED',
+                       disposition='REPLAY_SUCCEEDED',
+                       last_replay_error=NULL,
+                       last_operated_at=UTC_TIMESTAMP(3),
+                       handled_at=UTC_TIMESTAMP(3)
                  WHERE consumer_group=? AND status='REPLAY_PENDING' AND identity_key IN (""" + placeholders + ")",
                 args.toArray());
         if (resolved > 0) count("resolved", "resolved");
+    }
+
+    /**
+     * Joins the caller's active transaction to record business-deadline expiration disposition for exceptions
+     * (OPEN / ISOLATED / REPLAY_PENDING -> EXPIRED) so expired manual replays never hang in REPLAY_PENDING.
+     */
+    int markExpiredByEvents(String consumerGroup, Collection<String> eventIds, String disposition, String errorCode) {
+        if (eventIds == null || eventIds.isEmpty()) return 0;
+        var keys = eventIds.stream().distinct().map(id -> "event:" + id).toList();
+        String placeholders = String.join(",", Collections.nCopies(keys.size(), "?"));
+        var args = new ArrayList<Object>(keys.size() + 3);
+        args.add(truncate(disposition, 64));
+        args.add(truncate(errorCode, 128));
+        args.add(consumerGroup);
+        args.addAll(keys);
+        int expired = db.update("""
+                UPDATE campaign_confirmation_exception
+                   SET status='EXPIRED',
+                       disposition=?,
+                       last_replay_error=?,
+                       last_operated_at=UTC_TIMESTAMP(3),
+                       handled_at=COALESCE(handled_at, UTC_TIMESTAMP(3))
+                 WHERE consumer_group=? AND status IN ('OPEN','ISOLATED','REPLAY_PENDING')
+                   AND identity_key IN (""" + placeholders + ")",
+                args.toArray());
+        if (expired > 0) count("expired", "expired");
+        return expired;
+    }
+
+    /**
+     * Joins the caller's active transaction when maintenance expires a queued intent past confirm_by.
+     */
+    int markExpiredByReservation(String consumerGroup, long reservationId, String disposition, String errorCode) {
+        int expired = db.update("""
+                UPDATE campaign_confirmation_exception
+                   SET status='EXPIRED',
+                       disposition=?,
+                       last_replay_error=?,
+                       last_operated_at=UTC_TIMESTAMP(3),
+                       handled_at=COALESCE(handled_at, UTC_TIMESTAMP(3))
+                 WHERE consumer_group=? AND reservation_id=? AND status IN ('OPEN','ISOLATED','REPLAY_PENDING')
+                """, truncate(disposition, 64), truncate(errorCode, 128), consumerGroup, reservationId);
+        if (expired > 0) count("expired", "expired");
+        return expired;
+    }
+
+    /**
+     * Records a bounded temporary failure during manual replay (REPLAY_PENDING).
+     * Allows up to MAX_TEMP_REPLAY_FAILURES retries before transitioning REPLAY_PENDING -> ISOLATED so the record
+     * can never remain stuck in REPLAY_PENDING indefinitely.
+     */
+    ReplayTempOutcome recordReplayTemporaryFailure(String consumerGroup, String eventId,
+                                                   String errorCode, String detailSummary) {
+        if (eventId == null || eventId.isBlank()) return ReplayTempOutcome.NOT_REPLAY_PENDING;
+        String safeError = truncate(errorCode == null || errorCode.isBlank() ? "TEMP_FAILURE" : errorCode, 128);
+        String safeDetail = truncate(detailSummary, 500);
+        try {
+            return isolatedTx.execute(status -> {
+                String identityKey = "event:" + eventId;
+                var rows = db.queryForList("""
+                        SELECT status, replay_temp_failures
+                          FROM campaign_confirmation_exception
+                         WHERE consumer_group=? AND identity_key=? FOR UPDATE
+                        """, consumerGroup, identityKey);
+                if (rows.size() != 1 || !"REPLAY_PENDING".equals(rows.get(0).get("status"))) {
+                    return ReplayTempOutcome.NOT_REPLAY_PENDING;
+                }
+                int currentTemp = ((Number) rows.get(0).get("replay_temp_failures")).intValue();
+                int nextTemp = currentTemp + 1;
+                boolean exhausted = nextTemp >= MAX_TEMP_REPLAY_FAILURES;
+                if (exhausted) {
+                    db.update("""
+                            UPDATE campaign_confirmation_exception
+                               SET status='ISOLATED',
+                                   replay_temp_failures=?,
+                                   last_replay_error=?,
+                                   detail_summary=COALESCE(?, detail_summary),
+                                   disposition='REPLAY_TEMP_RETRY_EXHAUSTED',
+                                   last_operated_at=UTC_TIMESTAMP(3),
+                                   last_seen_at=UTC_TIMESTAMP(3)
+                             WHERE consumer_group=? AND identity_key=? AND status='REPLAY_PENDING'
+                            """, nextTemp, safeError, safeDetail, consumerGroup, identityKey);
+                    count("replay_temp_exhausted", "isolated");
+                    LOG.warn("Manual replay temporary retries exhausted; re-isolated group={} event={} attempts={} error={}",
+                            consumerGroup, eventId, nextTemp, safeError);
+                    return ReplayTempOutcome.ISOLATED;
+                }
+                db.update("""
+                        UPDATE campaign_confirmation_exception
+                           SET replay_temp_failures=?,
+                               last_replay_error=?,
+                               detail_summary=COALESCE(?, detail_summary),
+                               disposition='REPLAY_TEMP_RETRYING',
+                               last_operated_at=UTC_TIMESTAMP(3),
+                               last_seen_at=UTC_TIMESTAMP(3)
+                         WHERE consumer_group=? AND identity_key=? AND status='REPLAY_PENDING'
+                        """, nextTemp, safeError, safeDetail, consumerGroup, identityKey);
+                count("replay_temp_retry", "replay_pending");
+                return ReplayTempOutcome.RETRYING;
+            });
+        } catch (RuntimeException unavailable) {
+            LOG.warn("Could not record temporary replay failure group={} event={} type={}",
+                    consumerGroup, eventId, unavailable.getClass().getSimpleName());
+            return ReplayTempOutcome.RETRYING;
+        }
     }
 
     /**
@@ -193,6 +311,8 @@ class CampaignConfirmationExceptions {
         if (operator == null || operator.isBlank() || auditRef == null || auditRef.isBlank()) {
             throw new IllegalArgumentException("Manual replay requires non-blank operator and auditRef");
         }
+        String safeOperator = truncate(operator, 96);
+        String safeAuditRef = truncate(auditRef, 128);
         return Boolean.TRUE.equals(isolatedTx.execute(status -> {
             String identityKey = "event:" + eventId;
             var excRows = db.queryForList("""
@@ -236,9 +356,18 @@ class CampaignConfirmationExceptions {
 
             int excChanged = db.update("""
                     UPDATE campaign_confirmation_exception
-                       SET status='REPLAY_PENDING', owner=?, audit_ref=?, last_seen_at=UTC_TIMESTAMP(3)
+                       SET status='REPLAY_PENDING',
+                           owner=?,
+                           audit_ref=?,
+                           replay_attempts=replay_attempts+1,
+                           replay_temp_failures=0,
+                           last_replay_error=NULL,
+                           last_operator=?,
+                           last_operated_at=UTC_TIMESTAMP(3),
+                           disposition=NULL,
+                           last_seen_at=UTC_TIMESTAMP(3)
                      WHERE consumer_group=? AND identity_key=? AND status='ISOLATED'
-                    """, truncate(operator, 96), truncate(auditRef, 128), consumerGroup, identityKey);
+                    """, safeOperator, safeAuditRef, safeOperator, consumerGroup, identityKey);
             if (excChanged != 1) throw new IllegalStateException("Quarantine state changed concurrently");
             count("manual_replay", "replay_pending");
             return true;

@@ -133,6 +133,9 @@ $quarantineUpdate = if ($FromQuarantine) {
 UPDATE campaign_confirmation_exception
    SET status='REPLAY_PENDING',owner=CONVERT(0x$actor USING utf8mb4),
        audit_ref=LEFT(CONCAT('replay:',CONVERT(0x$note USING utf8mb4)),128),
+       replay_attempts=replay_attempts+1,replay_temp_failures=0,
+       last_replay_error=NULL,last_operator=CONVERT(0x$actor USING utf8mb4),
+       last_operated_at=UTC_TIMESTAMP(3),disposition=NULL,
        last_seen_at=UTC_TIMESTAMP(3)
  WHERE consumer_group='campaign-confirm' AND identity_key=CONCAT('event:',@locked)
    AND status='ISOLATED' AND @accepted=1;

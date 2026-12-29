@@ -48,7 +48,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON $database.* TO 'ai_$db'@'%';
     Get-Content -Raw -Encoding utf8 ../../sql/ai/local-offers.sql |
         docker compose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot'
     if ($LASTEXITCODE) { throw 'Local offer initialization failed.' }
-    Get-Content -Raw -Encoding utf8 ../../sql/ai/23-reconciliation-indexes.sql,../../sql/ai/39-campaign-confirm-quarantine.sql,../../sql/ai/40-reservation-recovery-kind-index.sql |
+    Get-Content -Raw -Encoding utf8 ../../sql/ai/23-reconciliation-indexes.sql,../../sql/ai/39-campaign-confirm-quarantine.sql,../../sql/ai/40-reservation-recovery-kind-index.sql,../../sql/ai/41-campaign-confirm-replay-lifecycle.sql |
         docker compose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot'
     if ($LASTEXITCODE) { throw 'Purchase history, reconciliation index, confirm quarantine, or recovery index upgrade failed.' }
     foreach ($topic in @('ai-v0-probe', 'ai-v0-delay', 'ai-v1b-probe', 'ai-campaign-confirm', 'ai-order-create', 'ai-order-terminate', 'ai-order-expire',
