@@ -808,12 +808,13 @@ class CampaignQueueTest {
         var receipt=command(purchases.submit(user,"budget",quote));
         long task=rejectForTest(receipt);
         var redisSpy=spy(redis);
+        var tightBudget=new CampaignDbBudget(meters,5,1,1,50);
         var worker=Executors.newSingleThreadExecutor();
         var occupied=new CountDownLatch(1);
         var release=new CountDownLatch(1);
         try {
             doAnswer(call -> {
-                worker.submit(() -> budget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> {
+                worker.submit(() -> tightBudget.runWithPermit(CampaignDbBudget.Work.QUEUE,() -> {
                     occupied.countDown();
                     try { assertTrue(release.await(5,TimeUnit.SECONDS)); }
                     catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
@@ -821,8 +822,8 @@ class CampaignQueueTest {
                 }));
                 assertTrue(occupied.await(5,TimeUnit.SECONDS));
                 return call.callRealMethod();
-            }).when(redisSpy).apply(eq(route),any());
-            var projectionTasks=new CampaignQueueTasks(db,tx,budget,redisSpy,runtime,meters,
+            }).when(redisSpy).applyBatch(anyList());
+            var projectionTasks=new CampaignQueueTasks(db,tx,tightBudget,redisSpy,runtime,meters,
                     mock(org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler.class),1,32,8);
             assertThrows(RejectedExecutionException.class,() -> projectionTasks.process(task));
             assertEquals("OPEN",runtime.read(campaign).state());

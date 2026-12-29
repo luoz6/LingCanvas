@@ -114,7 +114,8 @@ class CampaignReservationsTest {
 
     @Test
     void unboundTerminalEvidenceGetsCapacityWithoutDisplacingOrdinaryRecovery() {
-        db.update("UPDATE campaign SET total=24,available=24 WHERE campaign_id=?",campaign);
+        // Under-page (24 < 64): returns all 24 distinct due rows (16 ordinary + 8 urgent).
+        db.update("UPDATE campaign SET total=64,available=64 WHERE campaign_id=?",campaign);
         for (int i=0;i<24;i++) {
             var accepted=purchases.submit(1000+i,"priority-"+i,quote);
             db.update("""
@@ -122,15 +123,169 @@ class CampaignReservationsTest {
                            unverified_order_no=IF(?<16,NULL,?) WHERE purchase_no=?
                     """,i,i,5000+i,id(accepted.purchaseNo()));
         }
-        var candidates=recovery.candidates();
-        assertEquals(16,candidates.size());
-        assertEquals(16,candidates.stream().distinct().count());
-        var urgent=db.queryForList("""
+        var underPage=recovery.candidates();
+        assertEquals(24,underPage.size());
+        assertEquals(24,underPage.stream().distinct().count());
+        var urgentUnder=db.queryForList("""
                 SELECT reservation_id FROM campaign_reservation WHERE campaign_id=? AND unverified_order_no IS NOT NULL
                 """,Long.class,campaign);
-        assertEquals(4,candidates.stream().filter(c -> urgent.contains(c.reservation())).count());
+        assertEquals(8,underPage.stream().filter(c -> urgentUnder.contains(c.reservation())).count());
+
+        // Exact full page (64 == 64): add 32 ordinary + 8 urgent -> all 64 returned (48 ordinary + 16 urgent).
+        for (int i=24;i<64;i++) {
+            boolean isOrdinary = i < 56;
+            var accepted=purchases.submit(1000+i,"priority-"+i,quote);
+            db.update("""
+                    UPDATE campaign_reservation SET next_check_at=IF(?,'2000-01-02','2001-01-02'),
+                           unverified_order_no=IF(?,NULL,?) WHERE purchase_no=?
+                    """,isOrdinary,isOrdinary,5000+i,id(accepted.purchaseNo()));
+        }
+        var fullPage=recovery.candidates();
+        assertEquals(64,fullPage.size());
+        assertEquals(64,fullPage.stream().distinct().count());
+        var urgentFull=db.queryForList("""
+                SELECT reservation_id FROM campaign_reservation WHERE campaign_id=? AND unverified_order_no IS NOT NULL
+                """,Long.class,campaign);
+        assertEquals(16,fullPage.stream().filter(c -> urgentFull.contains(c.reservation())).count());
+
+        // Frozen campaign hides all candidates.
         db.update("UPDATE campaign_runtime SET freeze_t3=TRUE WHERE campaign_id=?",campaign);
         assertTrue(recovery.candidates().isEmpty());
+    }
+
+    @Test
+    void overPageRecoveryEnforcesQuarterPriorityQuotaDeduplicationAndOrdinaryFairness() {
+        // Over-page (90 > 64):
+        // - 4 overlap rows: oldest timestamps (1999-12-31) AND have unverified_order_no (match BOTH urgent & ordinary queries)
+        // - 56 ordinary-only rows (2000-01-01 + i sec, unverified_order_no IS NULL)
+        // - 30 later urgent-only rows (2001-01-01 + i sec, unverified_order_no IS NOT NULL)
+        db.update("UPDATE campaign SET total=90,available=90 WHERE campaign_id=?",campaign);
+        var overlapIds = new ArrayList<Long>();
+        var ordinaryIds = new ArrayList<Long>();
+        var laterUrgentIds = new ArrayList<Long>();
+        for (int i=0;i<4;i++) {
+            var accepted=purchases.submit(2000+i,"overlap-"+i,quote);
+            long resId=id(reservation(accepted.purchaseNo()));
+            overlapIds.add(resId);
+            db.update("""
+                    UPDATE campaign_reservation
+                       SET next_check_at=TIMESTAMPADD(SECOND,?,'1999-12-31 23:59:50'),
+                           unverified_order_no=?
+                     WHERE reservation_id=?
+                    """,i,6000+i,resId);
+        }
+        for (int i=0;i<56;i++) {
+            var accepted=purchases.submit(3000+i,"ord-"+i,quote);
+            long resId=id(reservation(accepted.purchaseNo()));
+            ordinaryIds.add(resId);
+            db.update("""
+                    UPDATE campaign_reservation
+                       SET next_check_at=TIMESTAMPADD(SECOND,?,'2000-01-01 00:00:00'),
+                           unverified_order_no=NULL
+                     WHERE reservation_id=?
+                    """,i,resId);
+        }
+        for (int i=0;i<30;i++) {
+            var accepted=purchases.submit(4000+i,"urg-"+i,quote);
+            long resId=id(reservation(accepted.purchaseNo()));
+            laterUrgentIds.add(resId);
+            db.update("""
+                    UPDATE campaign_reservation
+                       SET next_check_at=TIMESTAMPADD(SECOND,?,'2001-01-01 00:00:00'),
+                           unverified_order_no=?
+                     WHERE reservation_id=?
+                    """,i,7000+i,resId);
+        }
+
+        var candidates=recovery.candidates();
+        assertEquals(RecoveryScheduling.BATCH_SIZE,candidates.size());
+        assertEquals(RecoveryScheduling.BATCH_SIZE,candidates.stream().distinct().count());
+        var selectedIds=candidates.stream().map(ReservationRecovery.Locator::reservation).toList();
+
+        // Priority quota: 64 / 4 = 16 urgent rows (4 overlap + oldest 12 later urgent), zero duplicates.
+        assertTrue(selectedIds.containsAll(overlapIds));
+        assertEquals(12,laterUrgentIds.subList(0,12).stream().filter(selectedIds::contains).count());
+        assertEquals(0,laterUrgentIds.subList(12,30).stream().filter(selectedIds::contains).count());
+
+        // Ordinary fairness: remaining 48 slots go to the 48 oldest ordinary rows without displacing them.
+        assertEquals(48,ordinaryIds.subList(0,48).stream().filter(selectedIds::contains).count());
+        assertEquals(0,ordinaryIds.subList(48,56).stream().filter(selectedIds::contains).count());
+
+        db.update("UPDATE campaign_runtime SET freeze_t3=TRUE WHERE campaign_id=?",campaign);
+        assertTrue(recovery.candidates().isEmpty());
+    }
+
+    @Test
+    void multiPageRecoveryUsesBatchLookupAndAppliesTerminalAndBindOutcomes() {
+        // Multi-page (140 > 2 * 64): 20 urgent PAID + 110 ordinary PENDING_PAYMENT + 10 ordinary CLOSED -> 3 batches (64, 64, 12).
+        int total=140;
+        db.update("UPDATE campaign SET total=?,available=? WHERE campaign_id=?",total,total,campaign);
+        var expectedViews=new java.util.HashMap<String,OrderView>();
+        var paidRes=new ArrayList<Long>();
+        var pendingRes=new ArrayList<Long>();
+        var closedRes=new ArrayList<Long>();
+        for (int i=0;i<total;i++) {
+            var accepted=purchases.submit(5000+i,"multi-"+i,quote);
+            String purchaseNo=accepted.purchaseNo();
+            String resStr=reservation(purchaseNo);
+            long resId=id(resStr);
+            String orderNo=newId();
+            if (i<20) {
+                paidRes.add(resId);
+                expectedViews.put(purchaseNo,new OrderView(orderNo,"PAID","GRANTED",null,45,20,resStr));
+                db.update("""
+                        UPDATE campaign_reservation
+                           SET next_check_at=TIMESTAMPADD(SECOND,?,'2000-01-01 00:00:00'),
+                               unverified_order_no=?
+                         WHERE reservation_id=?
+                        """,i,id(orderNo),resId);
+            } else if (i<130) {
+                pendingRes.add(resId);
+                expectedViews.put(purchaseNo,new OrderView(orderNo,"PENDING_PAYMENT","NONE",null,45,20,resStr));
+                db.update("""
+                        UPDATE campaign_reservation
+                           SET next_check_at=TIMESTAMPADD(SECOND,?,'2000-01-01 00:01:00')
+                         WHERE reservation_id=?
+                        """,i-20,resId);
+            } else {
+                closedRes.add(resId);
+                expectedViews.put(purchaseNo,new OrderView(orderNo,"CLOSED","NONE",null,45,20,resStr));
+                db.update("""
+                        UPDATE campaign_reservation
+                           SET next_check_at=TIMESTAMPADD(SECOND,?,'2000-01-01 00:05:00')
+                         WHERE reservation_id=?
+                        """,i-130,resId);
+            }
+        }
+        var batchSizes=new ArrayList<Integer>();
+        when(orders.lookupBatch(anyList())).thenAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            var requested=(java.util.List<String>) invocation.getArgument(0);
+            batchSizes.add(requested.size());
+            var page=new java.util.HashMap<String,OrderView>(requested.size()*2);
+            for (String p : requested) {
+                if (expectedViews.containsKey(p)) page.put(p,expectedViews.get(p));
+            }
+            return new CampaignOrders.BatchOrders(page);
+        });
+
+        recovery.scan();
+
+        // Explicit batch lookup path verification: 64 + 64 + 12 = 140, zero fallback to single lookup().
+        assertEquals(java.util.List.of(64,64,12),batchSizes);
+        verify(orders,never()).lookup(anyString(),anyLong());
+
+        assertEquals(20,db.queryForObject(
+                "SELECT COUNT(*) FROM campaign_reservation WHERE campaign_id=? AND status='SOLD' AND order_no IS NOT NULL AND unverified_order_no IS NULL",
+                Integer.class,campaign));
+        assertEquals(110,db.queryForObject(
+                "SELECT COUNT(*) FROM campaign_reservation WHERE campaign_id=? AND status='RESERVED' AND order_no IS NOT NULL AND unverified_order_no IS NULL",
+                Integer.class,campaign));
+        assertEquals(10,db.queryForObject(
+                "SELECT COUNT(*) FROM campaign_reservation WHERE campaign_id=? AND status='RELEASED' AND order_no IS NOT NULL",
+                Integer.class,campaign));
+        assertEquals(10,available());
+        assertEquals(3.0,meters.get("lingcanvas.campaign.recovery.rpc").tag("path","batch").tag("outcome","ok").counter().count());
     }
 
     @Test
@@ -431,22 +586,23 @@ class CampaignReservationsTest {
 
     @Test
     void oneScanDrainsMoreThanOneBatchAndBoundsConcurrentLookups() {
-        db.update("UPDATE campaign SET total=32,available=32 WHERE campaign_id=?",campaign);
-        for (int i=0;i<32;i++) purchases.submit(id(newId()),"backlog-"+i,quote);
+        // 70 > BATCH_SIZE (64), so one scan drains two waves (64 + 6) while bounding single-lookup fallback concurrency <= 8.
+        db.update("UPDATE campaign SET total=70,available=70 WHERE campaign_id=?",campaign);
+        for (int i=0;i<70;i++) purchases.submit(id(newId()),"backlog-"+i,quote);
         db.update("UPDATE campaign_reservation SET next_check_at='2000-01-01' WHERE campaign_id=?",campaign);
         var active=new java.util.concurrent.atomic.AtomicInteger();
         var peak=new java.util.concurrent.atomic.AtomicInteger();
         when(orders.lookup(anyString(),anyLong())).thenAnswer(call->{
             peak.accumulateAndGet(active.incrementAndGet(),Math::max);
             try {
-                Thread.sleep(125);
+                Thread.sleep(35);
                 return null;
             } finally {
                 active.decrementAndGet();
             }
         });
         recovery.scan();
-        verify(orders,times(32)).lookup(anyString(),anyLong());
+        verify(orders,times(70)).lookup(anyString(),anyLong());
         assertTrue(peak.get()>1 && peak.get()<=8);
         assertEquals(0,available());
     }
