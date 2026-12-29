@@ -7,6 +7,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -17,6 +18,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -30,6 +32,7 @@ import org.apache.rocketmq.client.apis.consumer.SimpleConsumer;
 import org.apache.rocketmq.client.apis.message.MessageView;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -63,7 +66,22 @@ class CampaignConfirmation {
     private final MeterRegistry meters;
     private final int perActivity;
     private final long waitMs;
+    private final ConfirmationHook hook;
     private final ConcurrentHashMap<Long,ActivityPermit> processing = new ConcurrentHashMap<>();
+
+    interface ConfirmationHook {
+        ConfirmationHook NOOP = new ConfirmationHook() {};
+
+        default void beforeCommit(long campaign, List<String> eventIds, List<Long> reservationIds) {}
+        default void afterCommitBeforeAck(long campaign, List<String> eventIds, List<Long> reservationIds) {}
+        default void afterAck(long campaign, String eventId, int ackedCount, int totalCount) {}
+    }
+
+    interface MessageChannel extends AutoCloseable {
+        List<MessageView> receive(int maxMessageNum, Duration invisibleDuration) throws ClientException;
+        CompletableFuture<Void> ackAsync(MessageView view);
+        @Override void close() throws IOException;
+    }
 
     private static final class ActivityPermit {
         final Semaphore semaphore;
@@ -76,10 +94,17 @@ class CampaignConfirmation {
         FallbackToSingle() { super(null, null, false, false); }
     }
 
+    @Autowired
     CampaignConfirmation(JdbcTemplate db,TransactionTemplate tx,TradeMessages messages,CampaignRuntime runtime,
                          CampaignReservations reservations,CampaignQueueTasks tasks,CampaignDbBudget budget,
                          MeterRegistry meters,@Value("${AI_CAMPAIGN_CONFIRM_PER_ACTIVITY:1}") int perActivity,
                          @Value("${AI_CAMPAIGN_CONFIRM_WAIT_MS:200}") long waitMs) {
+        this(db,tx,messages,runtime,reservations,tasks,budget,meters,perActivity,waitMs,ConfirmationHook.NOOP);
+    }
+
+    CampaignConfirmation(JdbcTemplate db,TransactionTemplate tx,TradeMessages messages,CampaignRuntime runtime,
+                         CampaignReservations reservations,CampaignQueueTasks tasks,CampaignDbBudget budget,
+                         MeterRegistry meters,int perActivity,long waitMs,ConfirmationHook hook) {
         if (perActivity < 1 || perActivity > 6 || waitMs < 0 || waitMs > 1000) {
             throw new IllegalArgumentException("Invalid Campaign confirmation concurrency");
         }
@@ -96,32 +121,47 @@ class CampaignConfirmation {
         this.meters=meters;
         this.perActivity=perActivity;
         this.waitMs=waitMs;
+        this.hook=hook == null ? ConfirmationHook.NOOP : hook;
     }
 
     @Bean(destroyMethod="close")
     AutoCloseable campaignConfirmationConsumer() throws ClientException {
         SimpleConsumer consumer = messages.transport().simpleSubscribe(
                 GROUP, Map.of(CAMPAIGN_CONFIRM, FilterExpression.SUB_ALL), Duration.ofSeconds(10));
-        int workers = Math.max(2, perActivity);
+        MessageChannel channel = new MessageChannel() {
+            @Override public List<MessageView> receive(int max, Duration invisible) throws ClientException {
+                return consumer.receive(max, invisible);
+            }
+            @Override public CompletableFuture<Void> ackAsync(MessageView view) {
+                return consumer.ackAsync(view);
+            }
+            @Override public void close() throws IOException {
+                consumer.close();
+            }
+        };
+        return startRunner(channel, Math.max(2, perActivity));
+    }
+
+    AutoCloseable startRunner(MessageChannel channel, int workers) {
         AtomicInteger seq = new AtomicInteger();
         ExecutorService pool = Executors.newFixedThreadPool(workers, r -> {
             Thread t = new Thread(r, "campaign-confirm-batch-" + seq.getAndIncrement());
             t.setDaemon(true);
             return t;
         });
-        var runner = new BatchRunner(consumer, pool);
+        var runner = new BatchRunner(channel, pool);
         for (int i = 0; i < workers; i++) pool.execute(runner);
         return runner;
     }
 
-    private record BatchMessage(MessageView view, String eventId, String traceId, CampaignConfirm event) {}
+    private record BatchMessage(MessageView view, String eventId, String traceId, CampaignConfirm event, long receivedNanos) {}
 
     private final class BatchRunner implements Runnable, AutoCloseable {
-        private final SimpleConsumer consumer;
+        private final MessageChannel consumer;
         private final ExecutorService pool;
         private volatile boolean closed;
 
-        BatchRunner(SimpleConsumer consumer, ExecutorService pool) {
+        BatchRunner(MessageChannel consumer, ExecutorService pool) {
             this.consumer = consumer;
             this.pool = pool;
         }
@@ -146,6 +186,8 @@ class CampaignConfirmation {
                     continue;
                 }
                 if (views == null || views.isEmpty()) continue;
+                long receivedNanos = System.nanoTime();
+                meters.summary("ai.campaign.confirm.pull.size").record(views.size());
 
                 var byCampaign = new LinkedHashMap<Long, List<BatchMessage>>();
                 for (MessageView view : views) {
@@ -160,7 +202,7 @@ class CampaignConfirmation {
                         var parsed = messages.parse(CAMPAIGN_CONFIRM, CampaignConfirm.class, view);
                         long campaign = id(parsed.payload().campaignId());
                         byCampaign.computeIfAbsent(campaign, k -> new ArrayList<>())
-                                .add(new BatchMessage(view, parsed.eventId(), parsed.traceId(), parsed.payload()));
+                                .add(new BatchMessage(view, parsed.eventId(), parsed.traceId(), parsed.payload(), receivedNanos));
                     } catch (IOException | IllegalArgumentException invalid) {
                         LOG.error("Rejected trade event topic={} message={} type={}", CAMPAIGN_CONFIRM,
                                 view.getMessageId(), invalid.getClass().getSimpleName());
@@ -174,6 +216,7 @@ class CampaignConfirmation {
         }
 
         private void processCampaignGroup(long campaign, List<BatchMessage> group) {
+            meters.summary("ai.campaign.confirm.group.size", "delivery", deliveryKind(group)).record(group.size());
             if (group.size() == 1) {
                 processSingleMessage(group.get(0));
                 return;
@@ -181,10 +224,41 @@ class CampaignConfirmation {
             try {
                 withActivityBudget(campaign, group.get(0).event(), () ->
                         LOCK_RETRY.execute(ctx -> {
-                            outerTx.executeWithoutResult(status -> confirmBatch(campaign, group));
-                            return null;
+                            meters.counter("ai.campaign.confirm.tx.attempts",
+                                    "path", "batch", "retry", Boolean.toString(ctx.getRetryCount() > 0)).increment();
+                            meters.summary("ai.campaign.confirm.subbatch.size", "path", "batch").record(group.size());
+                            try {
+                                outerTx.executeWithoutResult(status -> confirmBatch(campaign, group));
+                                meters.counter("ai.campaign.confirm.tx.outcome", "path", "batch", "outcome", "committed").increment();
+                                return null;
+                            } catch (PessimisticLockingFailureException lockConflict) {
+                                meters.counter("ai.campaign.confirm.tx.outcome", "path", "batch", "outcome", "rolled_back").increment();
+                                meters.counter("ai.campaign.confirm.rollback.impact", "path", "batch", "cause", "lock_conflict").increment(group.size());
+                                throw lockConflict;
+                            } catch (FallbackToSingle fallback) {
+                                meters.counter("ai.campaign.confirm.tx.outcome", "path", "batch", "outcome", "fallback_single").increment();
+                                meters.counter("ai.campaign.confirm.rollback.impact", "path", "batch", "cause", "fallback_single").increment(group.size());
+                                meters.counter("ai.campaign.confirm.split", "reason", "fallback_single", "depth", "1").increment();
+                                throw fallback;
+                            } catch (RejectedExecutionException fenced) {
+                                meters.counter("ai.campaign.confirm.tx.outcome", "path", "batch", "outcome", "fenced_busy").increment();
+                                meters.counter("ai.campaign.confirm.rollback.impact", "path", "batch", "cause", "fenced").increment(group.size());
+                                throw fenced;
+                            } catch (RuntimeException failure) {
+                                meters.counter("ai.campaign.confirm.tx.outcome", "path", "batch", "outcome", "error").increment();
+                                meters.counter("ai.campaign.confirm.rollback.impact", "path", "batch", "cause", "error").increment(group.size());
+                                throw failure;
+                            }
                         }));
-                for (var item : group) ackAsync(item.view());
+                var eventIds = group.stream().map(BatchMessage::eventId).toList();
+                var resIds = group.stream().map(m -> id(m.event().reservationId())).toList();
+                hook.afterCommitBeforeAck(campaign, eventIds, resIds);
+                int acked = 0;
+                for (var item : group) {
+                    ackAsync(item, "batch");
+                    acked++;
+                    hook.afterAck(campaign, item.eventId(), acked, group.size());
+                }
             } catch (FallbackToSingle fallback) {
                 for (var item : group) processSingleMessage(item);
             } catch (RejectedExecutionException busy) {
@@ -195,13 +269,35 @@ class CampaignConfirmation {
         }
 
         private void processSingleMessage(BatchMessage item) {
+            long campaign = id(item.event().campaignId());
             try {
                 LOCK_RETRY.execute(ctx -> {
-                    withBudget(item.event(), () ->
-                            messages.events().consumeOnce(GROUP, item.eventId(), () -> confirm(item.event(), item.traceId())));
-                    return null;
+                    meters.counter("ai.campaign.confirm.tx.attempts",
+                            "path", "single", "retry", Boolean.toString(ctx.getRetryCount() > 0)).increment();
+                    meters.summary("ai.campaign.confirm.subbatch.size", "path", "single").record(1);
+                    try {
+                        withBudget(item.event(), () ->
+                                messages.events().consumeOnce(GROUP, item.eventId(),
+                                        () -> confirm(item.event(), item.traceId(), item.eventId())));
+                        meters.counter("ai.campaign.confirm.tx.outcome", "path", "single", "outcome", "committed").increment();
+                        return null;
+                    } catch (PessimisticLockingFailureException lockConflict) {
+                        meters.counter("ai.campaign.confirm.tx.outcome", "path", "single", "outcome", "rolled_back").increment();
+                        meters.counter("ai.campaign.confirm.rollback.impact", "path", "single", "cause", "lock_conflict").increment();
+                        throw lockConflict;
+                    } catch (RejectedExecutionException fenced) {
+                        meters.counter("ai.campaign.confirm.tx.outcome", "path", "single", "outcome", "fenced_busy").increment();
+                        meters.counter("ai.campaign.confirm.rollback.impact", "path", "single", "cause", "fenced").increment();
+                        throw fenced;
+                    } catch (RuntimeException failure) {
+                        meters.counter("ai.campaign.confirm.tx.outcome", "path", "single", "outcome", "error").increment();
+                        meters.counter("ai.campaign.confirm.rollback.impact", "path", "single", "cause", "error").increment();
+                        throw failure;
+                    }
                 });
-                ackAsync(item.view());
+                hook.afterCommitBeforeAck(campaign, List.of(item.eventId()), List.of(id(item.event().reservationId())));
+                ackAsync(item, "single");
+                hook.afterAck(campaign, item.eventId(), 1, 1);
             } catch (RejectedExecutionException busy) {
                 // Redeliver later.
             } catch (Exception failure) {
@@ -209,10 +305,32 @@ class CampaignConfirmation {
             }
         }
 
-        private void ackAsync(MessageView view) {
+        private String deliveryKind(List<BatchMessage> group) {
+            boolean hasFirst = false;
+            boolean hasRetry = false;
+            for (var item : group) {
+                if (item.view().getDeliveryAttempt() > 1) hasRetry = true;
+                else hasFirst = true;
+            }
+            if (hasFirst && hasRetry) return "mixed";
+            return hasRetry ? "retry" : "first";
+        }
+
+        private void ackAsync(BatchMessage item, String path) {
+            MessageView view = item.view();
             consumer.ackAsync(view).whenComplete((ignored, err) -> {
-                if (err != null && !closed) {
-                    LOG.warn("Ack failed for confirm message={} ({})", view.getMessageId(), err.getClass().getSimpleName());
+                if (err != null) {
+                    meters.counter("ai.campaign.confirm.ack", "outcome", "error").increment();
+                    if (!closed) {
+                        LOG.warn("Ack failed for confirm message={} ({})", view.getMessageId(), err.getClass().getSimpleName());
+                    }
+                } else {
+                    meters.counter("ai.campaign.confirm.ack", "outcome", "ok").increment();
+                    long elapsed = System.nanoTime() - item.receivedNanos();
+                    if (elapsed >= 0) {
+                        meters.timer("ai.campaign.confirm.receive.to.ack", "path", path)
+                                .record(elapsed, TimeUnit.NANOSECONDS);
+                    }
                 }
             });
         }
@@ -534,7 +652,13 @@ class CampaignConfirmation {
         messages.events().appendBatch(CREATE, createEvents);
         runtime.releaseQueueSlots(route, confirmedResIds, bucketCounts, unbucketed);
 
+        var activeEventIds = active.stream().map(BatchMessage::eventId).toList();
+        hook.beforeCommit(campaign, activeEventIds, List.copyOf(confirmedResIds));
+
         int committedCount = ready.size();
+        var acceptedInstants = ready.stream()
+                .map(item -> item.intent().acceptedAt().toInstant(ZoneOffset.UTC))
+                .toList();
         TransactionSynchronizationManager.registerSynchronization(
                 new TransactionSynchronization() {
                     private long beforeCommit;
@@ -542,11 +666,21 @@ class CampaignConfirmation {
                     @Override public void afterCommit() {
                         meters.timer("ai.campaign.confirm.commit").record(System.nanoTime() - beforeCommit, TimeUnit.NANOSECONDS);
                         meters.counter("ai.campaign.confirm.committed").increment(committedCount);
+                        Instant nowUtc = Instant.now();
+                        var waitTimer = meters.timer("ai.campaign.confirm.order.wait", "path", "batch");
+                        for (Instant accepted : acceptedInstants) {
+                            long waitMillis = Math.max(0L, Duration.between(accepted, nowUtc).toMillis());
+                            waitTimer.record(waitMillis, TimeUnit.MILLISECONDS);
+                        }
                     }
                 });
     }
 
     void confirm(CampaignConfirm event,String trace) {
+        confirm(event, trace, event.purchaseNo());
+    }
+
+    private void confirm(CampaignConfirm event,String trace,String eventId) {
         long campaign=id(event.campaignId()),reservation=id(event.reservationId());
         var route=runtime.share(campaign);
         var intent=db.query("""
@@ -590,6 +724,8 @@ class CampaignConfirmation {
         messages.events().append(CREATE,event.purchaseNo(),trace,new Create(event.purchaseNo(),Long.toString(intent.user()),
                 "SECKILL",snapshot,event.reservationId(),intent.createBy().toInstant(ZoneOffset.UTC)),null);
         runtime.releaseQueueSlot(route,reservation,intent.bucket());
+        hook.beforeCommit(campaign, List.of(eventId), List.of(reservation));
+        Instant acceptedInstant = intent.acceptedAt().toInstant(ZoneOffset.UTC);
         TransactionSynchronizationManager.registerSynchronization(
                 new TransactionSynchronization() {
                     private long beforeCommit;
@@ -597,6 +733,9 @@ class CampaignConfirmation {
                     @Override public void afterCommit() {
                         meters.timer("ai.campaign.confirm.commit").record(System.nanoTime()-beforeCommit,TimeUnit.NANOSECONDS);
                         meters.counter("ai.campaign.confirm.committed").increment();
+                        long waitMillis = Math.max(0L, Duration.between(acceptedInstant, Instant.now()).toMillis());
+                        meters.timer("ai.campaign.confirm.order.wait", "path", "single")
+                                .record(waitMillis, TimeUnit.MILLISECONDS);
                     }
                 });
     }

@@ -39,11 +39,19 @@ class ReservationRecovery {
     private final CampaignOrders orders;
     private final ReservationEvents events;
     private final ExecutorService lookups;
+    private final MeterRegistry registry;
     private final Timer lookupTime;
+    private final Timer scanDuration;
     private final CampaignDbBudget budget;
     private final CampaignRuntime runtime;
     private final AtomicLong dueCount=new AtomicLong();
     private final AtomicLong oldestDueSeconds=new AtomicLong();
+    private final AtomicLong terminalHintDue=new AtomicLong();
+    private final AtomicLong terminalHintOldest=new AtomicLong();
+    private final AtomicLong unboundDue=new AtomicLong();
+    private final AtomicLong unboundOldest=new AtomicLong();
+    private final AtomicLong boundDue=new AtomicLong();
+    private final AtomicLong boundOldest=new AtomicLong();
     private final ArrayBlockingQueue<Due> deferred = new ArrayBlockingQueue<>(MAX_BATCHES_PER_SCAN*RecoveryScheduling.BATCH_SIZE);
     private final ConcurrentHashMap<Long,Due> inFlight = new ConcurrentHashMap<>();
     private final Counter budgetRejected;
@@ -62,11 +70,19 @@ class ReservationRecovery {
         this.orders=orders;
         this.events=events;
         this.lookups=lookups;
+        this.registry=registry;
         this.budget=budget;
         this.runtime=runtime;
         this.lookupTime=registry.timer("lingcanvas.campaign.order.lookup");
+        this.scanDuration=registry.timer("lingcanvas.campaign.recovery.scan.duration");
         registry.gauge("lingcanvas.campaign.recovery.due",dueCount);
         registry.gauge("lingcanvas.campaign.recovery.oldest.due.seconds",oldestDueSeconds);
+        registry.gauge("lingcanvas.campaign.recovery.due.by_kind",io.micrometer.core.instrument.Tags.of("kind","terminal_hint"),terminalHintDue);
+        registry.gauge("lingcanvas.campaign.recovery.due.by_kind",io.micrometer.core.instrument.Tags.of("kind","unbound"),unboundDue);
+        registry.gauge("lingcanvas.campaign.recovery.due.by_kind",io.micrometer.core.instrument.Tags.of("kind","bound"),boundDue);
+        registry.gauge("lingcanvas.campaign.recovery.oldest.seconds.by_kind",io.micrometer.core.instrument.Tags.of("kind","terminal_hint"),terminalHintOldest);
+        registry.gauge("lingcanvas.campaign.recovery.oldest.seconds.by_kind",io.micrometer.core.instrument.Tags.of("kind","unbound"),unboundOldest);
+        registry.gauge("lingcanvas.campaign.recovery.oldest.seconds.by_kind",io.micrometer.core.instrument.Tags.of("kind","bound"),boundOldest);
         registry.gauge("lingcanvas.campaign.recovery.inflight",inFlight,java.util.Map::size);
         registry.gauge("lingcanvas.campaign.recovery.deferred",deferred,java.util.Collection::size);
         registry.gauge("lingcanvas.campaign.recovery.unresolved.age.seconds",this,ReservationRecovery::oldestUnresolved);
@@ -76,14 +92,14 @@ class ReservationRecovery {
     }
 
     private record Due(long reservation,long campaign,String purchase,long user,LocalDateTime createBy,LocalDateTime createdAt,
-                       LocalDateTime claimedUntil, long claimedAtNanos, long ageAtClaimSeconds) {
+                       String kind,LocalDateTime claimedUntil, long claimedAtNanos, long ageAtClaimSeconds) {
         Due claim(LocalDateTime now, long sampledAt) {
             LocalDateTime until = now.plusSeconds(60);
             if (createBy.isAfter(now)) {
                 var shortLease = now.plusSeconds(15);
                 until = createBy.isBefore(shortLease) ? createBy : shortLease;
             }
-            return new Due(reservation,campaign,purchase,user,createBy,createdAt,until,sampledAt,
+            return new Due(reservation,campaign,purchase,user,createBy,createdAt,kind,until,sampledAt,
                     Duration.between(createdAt,now).toSeconds());
         }
 
@@ -100,11 +116,13 @@ class ReservationRecovery {
 
     @Scheduled(fixedDelayString="${ai.campaign.recovery-ms:1000}",scheduler="reservationScheduler")
     void scan() {
-        try {
-            scanDue();
-        } catch (RejectedExecutionException busy) {
-            budgetRejected.increment();
-        }
+        scanDuration.record(() -> {
+            try {
+                scanDue();
+            } catch (RejectedExecutionException busy) {
+                budgetRejected.increment();
+            }
+        });
     }
 
     private void scanDue() {
@@ -117,11 +135,24 @@ class ReservationRecovery {
             if (due.size()<RecoveryScheduling.BATCH_SIZE) break;
         }
         budget.terminal(() -> db.query("""
-                SELECT COUNT(*),COALESCE(TIMESTAMPDIFF(SECOND,MIN(created_at),UTC_TIMESTAMP(3)),0)
+                SELECT COUNT(*),
+                       COALESCE(TIMESTAMPDIFF(SECOND,MIN(created_at),UTC_TIMESTAMP(3)),0),
+                       COALESCE(SUM(CASE WHEN order_no IS NULL AND unverified_order_no IS NOT NULL THEN 1 ELSE 0 END),0),
+                       COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN order_no IS NULL AND unverified_order_no IS NOT NULL THEN created_at END),UTC_TIMESTAMP(3)),0),
+                       COALESCE(SUM(CASE WHEN order_no IS NULL AND unverified_order_no IS NULL THEN 1 ELSE 0 END),0),
+                       COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN order_no IS NULL AND unverified_order_no IS NULL THEN created_at END),UTC_TIMESTAMP(3)),0),
+                       COALESCE(SUM(CASE WHEN order_no IS NOT NULL THEN 1 ELSE 0 END),0),
+                       COALESCE(TIMESTAMPDIFF(SECOND,MIN(CASE WHEN order_no IS NOT NULL THEN created_at END),UTC_TIMESTAMP(3)),0)
                   FROM campaign_reservation WHERE status='RESERVED' AND next_check_at<=UTC_TIMESTAMP(3)
                 """,rs->{
             dueCount.set(rs.getLong(1));
             oldestDueSeconds.set(Math.max(0,rs.getLong(2)));
+            terminalHintDue.set(rs.getLong(3));
+            terminalHintOldest.set(Math.max(0,rs.getLong(4)));
+            unboundDue.set(rs.getLong(5));
+            unboundOldest.set(Math.max(0,rs.getLong(6)));
+            boundDue.set(rs.getLong(7));
+            boundOldest.set(Math.max(0,rs.getLong(8)));
         }));
     }
 
@@ -133,7 +164,11 @@ class ReservationRecovery {
             try {
                 var purchaseNos = due.stream().map(Due::purchase).distinct().toList();
                 batchOrders = lookupTime.record(() -> orders.lookupBatch(purchaseNos));
+                if (batchOrders != null) {
+                    registry.counter("lingcanvas.campaign.recovery.rpc", "path", "batch", "outcome", "ok").increment();
+                }
             } catch (RuntimeException unavailable) {
+                registry.counter("lingcanvas.campaign.recovery.rpc", "path", "batch", "outcome", "error").increment();
                 LoggerFactory.getLogger(ReservationRecovery.class)
                         .warn("Batch order lookup deferred ({})", unavailable.getClass().getSimpleName());
                 for (var row : due) inFlight.remove(row.reservation(), row);
@@ -164,12 +199,19 @@ class ReservationRecovery {
             try {
                 budget.terminal(() -> tx.executeWithoutResult(s -> bindBatch(pureBindings)));
                 completedChecks.increment(pureBindings.size());
+                for (var b : pureBindings) {
+                    registry.counter("lingcanvas.campaign.recovery.recheck", "kind", b.due().kind(), "outcome", "bound").increment();
+                }
             } catch (RejectedExecutionException busy) {
                 budgetRejected.increment();
                 for (var b : pureBindings) {
+                    registry.counter("lingcanvas.campaign.recovery.recheck", "kind", b.due().kind(), "outcome", "deferred").increment();
                     if (!deferred.offer(b.due())) retryOverflow.increment();
                 }
             } catch (RuntimeException retryLater) {
+                for (var b : pureBindings) {
+                    registry.counter("lingcanvas.campaign.recovery.recheck", "kind", b.due().kind(), "outcome", "error").increment();
+                }
                 LoggerFactory.getLogger(ReservationRecovery.class)
                         .warn("Batch reservation bind deferred ({})", retryLater.getClass().getSimpleName());
             } finally {
@@ -336,11 +378,16 @@ class ReservationRecovery {
 
     private Due claim(long reservation,long campaign) {
         var rows=db.query("""
-                SELECT purchase_no,user_id,create_by,created_at FROM campaign_reservation
+                SELECT purchase_no,user_id,create_by,created_at,order_no,unverified_order_no FROM campaign_reservation
                  WHERE reservation_id=? AND campaign_id=? AND status='RESERVED' AND next_check_at<=UTC_TIMESTAMP(3)
                  FOR UPDATE SKIP LOCKED
-                """,(r,i) -> new Due(reservation,campaign,r.getString(1),r.getLong(2),r.getObject(3,LocalDateTime.class),
-                r.getObject(4,LocalDateTime.class),null,0,0),reservation,campaign);
+                """,(r,i) -> {
+            Long orderNo = r.getObject(5, Long.class);
+            Long unverified = r.getObject(6, Long.class);
+            String kind = orderNo != null ? "bound" : (unverified != null ? "terminal_hint" : "unbound");
+            return new Due(reservation,campaign,r.getString(1),r.getLong(2),r.getObject(3,LocalDateTime.class),
+                    r.getObject(4,LocalDateTime.class),kind,null,0,0);
+        },reservation,campaign);
         if (rows.isEmpty()) return null;
         long sampledAt=System.nanoTime();
         var now=db.queryForObject("SELECT UTC_TIMESTAMP(3)",LocalDateTime.class);
@@ -350,18 +397,27 @@ class ReservationRecovery {
     }
 
     private void reconcile(Due due) {
-        var view=lookupTime.record(()->orders.lookup(due.purchase(),due.user()));
+        OrderView view;
+        try {
+            view=lookupTime.record(()->orders.lookup(due.purchase(),due.user()));
+            registry.counter("lingcanvas.campaign.recovery.rpc","path","single","outcome","ok").increment();
+        } catch (RuntimeException failure) {
+            registry.counter("lingcanvas.campaign.recovery.rpc","path","single","outcome","error").increment();
+            throw failure;
+        }
         applyView(due, view);
     }
 
     private void applyView(Due due, OrderView view) {
         if (view==null) {
             budget.terminal(() -> tx.executeWithoutResult(s->missing(due)));
+            registry.counter("lingcanvas.campaign.recovery.recheck","kind",due.kind(),"outcome","missing").increment();
             return;
         }
         long order=id(view.orderNo());
         if (!Long.toString(due.reservation()).equals(view.reservationId())) {
             budget.terminal(() -> events.exception(due.reservation(),order,"ORDER_RESERVATION_MISMATCH"));
+            registry.counter("lingcanvas.campaign.recovery.recheck","kind",due.kind(),"outcome","exception").increment();
             return;
         }
         Boolean sold=switch(view.orderStatus()) {
@@ -372,6 +428,8 @@ class ReservationRecovery {
         };
         budget.terminal(() -> tx.executeWithoutResult(s->events.observe(new ReservationEvents.Evidence(due.reservation(),order,
                 id(due.purchase()),due.user(),view.credits(),view.amountFen(),sold))));
+        String outcome = sold == null ? "bound" : (sold ? "sold" : "released");
+        registry.counter("lingcanvas.campaign.recovery.recheck","kind",due.kind(),"outcome",outcome).increment();
     }
 
     private record Missing(int terminations,int replays,boolean expired,Long boundOrder) {}

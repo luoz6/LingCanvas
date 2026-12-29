@@ -6,10 +6,14 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import org.apache.rocketmq.client.apis.ClientException;
@@ -21,10 +25,44 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.retry.support.RetryTemplate;
 
-public record TradeMessages(RocketTransport transport, LocalEvents events, ObjectMapper json) {
+public final class TradeMessages {
     private static final Logger LOG = LoggerFactory.getLogger(TradeMessages.class);
     private static final RetryTemplate LOCK_RETRY = RetryTemplate.builder().maxAttempts(3)
             .uniformRandomBackoff(15, 60).retryOn(PessimisticLockingFailureException.class).build();
+
+    private final RocketTransport transport;
+    private final LocalEvents events;
+    private final ObjectMapper json;
+    private final MeterRegistry meters;
+
+    public TradeMessages(RocketTransport transport, LocalEvents events, ObjectMapper json) {
+        this(transport, events, json, null);
+    }
+
+    public TradeMessages(RocketTransport transport, LocalEvents events, ObjectMapper json, MeterRegistry meters) {
+        this.transport = transport;
+        this.events = events;
+        this.json = json;
+        this.meters = meters;
+    }
+
+    public RocketTransport transport() { return transport; }
+    public LocalEvents events() { return events; }
+    public ObjectMapper json() { return json; }
+    public MeterRegistry meters() { return meters; }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof TradeMessages other)) return false;
+        return Objects.equals(transport, other.transport) && Objects.equals(events, other.events)
+                && Objects.equals(json, other.json);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(transport, events, json);
+    }
 
     private static String text(JsonNode node, String field) {
         String value = node.path(field).textValue();
@@ -100,6 +138,17 @@ public record TradeMessages(RocketTransport transport, LocalEvents events, Objec
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         return transport.subscribe(group, Map.of(topic, FilterExpression.SUB_ALL), message -> {
             onDelivery.accept(message);
+            if (meters != null) {
+                boolean redelivery = message.getDeliveryAttempt() > 1;
+                meters.counter("ai.trade.consume.deliveries", "group", group, "topic", topic,
+                        "redelivery", Boolean.toString(redelivery)).increment();
+                long born = message.getBornTimestamp();
+                long ageMs = System.currentTimeMillis() - born;
+                if (born > 0 && ageMs >= 0) {
+                    meters.timer("ai.trade.consume.delivery.age", "group", group, "topic", topic)
+                            .record(ageMs, TimeUnit.MILLISECONDS);
+                }
+            }
             String eventId;
             String trace;
             T value;
@@ -116,20 +165,45 @@ public record TradeMessages(RocketTransport transport, LocalEvents events, Objec
                 // Do not register malformed input as consumed or retry it in this process.
                 LOG.error("Rejected trade event topic={} message={} type={}", topic, message.getMessageId(),
                         invalid.getClass().getSimpleName());
+                if (meters != null) {
+                    meters.counter("ai.trade.consume.ack", "group", group, "topic", topic, "outcome", "invalid").increment();
+                }
                 return ConsumeResult.FAILURE;
             }
+            var txSample = meters == null ? null : Timer.start(meters);
+            String txOutcome = "rolled_back";
             try {
                 // LocalEvents starts a new transaction on each attempt, including the deduplication insert.
                 LOCK_RETRY.execute(context -> {
+                    if (meters != null) {
+                        meters.counter("ai.trade.consume.attempts", "group", group, "topic", topic,
+                                "retry", Boolean.toString(context.getRetryCount() > 0)).increment();
+                    }
                     databaseBudget.accept(value,() -> events.consumeOnce(group,eventId,() -> apply.accept(value,trace)));
                     return null;
                 });
+                txOutcome = "committed";
+                if (meters != null) {
+                    meters.counter("ai.trade.consume.ack", "group", group, "topic", topic, "outcome", "success").increment();
+                }
                 return ConsumeResult.SUCCESS;
             } catch (RejectedExecutionException busy) {
+                txOutcome = "busy";
+                if (meters != null) {
+                    meters.counter("ai.trade.consume.ack", "group", group, "topic", topic, "outcome", "busy").increment();
+                }
                 return ConsumeResult.FAILURE;
             } catch (Exception e) {
                 LOG.error("Transaction failed on {} message {}", topic, message.getMessageId(), e);
+                if (meters != null) {
+                    meters.counter("ai.trade.consume.ack", "group", group, "topic", topic, "outcome", "failure").increment();
+                }
                 return ConsumeResult.FAILURE;
+            } finally {
+                if (txSample != null) {
+                    txSample.stop(meters.timer("ai.trade.consume.transaction", "group", group, "topic", topic,
+                            "outcome", txOutcome));
+                }
             }
         });
     }

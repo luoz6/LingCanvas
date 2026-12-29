@@ -2,11 +2,16 @@ package com.lingcanvas.ai.order;
 
 import com.lingcanvas.ai.trade.TradeMessages;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.concurrent.TimeUnit;
 import org.apache.rocketmq.client.apis.ClientException;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -17,10 +22,21 @@ import static com.lingcanvas.ai.trade.Trade.*;
 class OrderEvents {
     private final JdbcTemplate db;
     private final TradeMessages messages;
+    private final MeterRegistry meters;
 
     OrderEvents(JdbcTemplate db, TradeMessages messages) {
+        this(db, messages, (MeterRegistry) null);
+    }
+
+    @Autowired
+    OrderEvents(JdbcTemplate db, TradeMessages messages, ObjectProvider<MeterRegistry> meters) {
+        this(db, messages, meters == null ? null : meters.getIfAvailable());
+    }
+
+    OrderEvents(JdbcTemplate db, TradeMessages messages, MeterRegistry meters) {
         this.db = db;
         this.messages = messages;
+        this.meters = meters;
     }
 
     @Bean(destroyMethod = "close")
@@ -44,12 +60,25 @@ class OrderEvents {
     }
 
     void create(Create c, String trace) {
-        save(c, trace, false);
+        timed("create", () -> save(c, trace, false));
     }
 
     void terminate(Create c, String trace) {
-        if (!"SECKILL".equals(c.orderType())) throw new IllegalArgumentException("No campaign reservation");
-        if (pastDeadline(c.createBy())) save(c, trace, true);
+        timed("terminate", () -> {
+            if (!"SECKILL".equals(c.orderType())) throw new IllegalArgumentException("No campaign reservation");
+            if (pastDeadline(c.createBy())) save(c, trace, true);
+        });
+    }
+
+    private void timed(String stage, Runnable work) {
+        var sample = meters == null ? null : Timer.start(meters);
+        String outcome = "error";
+        try {
+            work.run();
+            outcome = "ok";
+        } finally {
+            if (sample != null) sample.stop(meters.timer("ai.order.stage", "stage", stage, "outcome", outcome));
+        }
     }
 
     private boolean pastDeadline(Instant deadline) {
@@ -107,40 +136,53 @@ class OrderEvents {
     }
 
     void confirm(Confirmed payment, String trace) {
-        var row = lock(payment.orderNo());
-        if (payment.channelTradeNo() == null || payment.channelTradeNo().isBlank()
-                || payment.channelTradeNo().length()>128) throw new IllegalArgumentException("Invalid trade number");
-        id(payment.paymentNo());
-        if ("CLOSED".equals(row.status()) || row.amount()!=payment.amountFen()
-                || ("PAID".equals(row.status()) && (!payment.paymentNo().equals(row.paymentNo())
-                || !payment.channelTradeNo().equals(row.tradeNo())))) {
-            OrderExceptions.record(db,messages,payment.orderNo(),
-                    "CLOSED".equals(row.status()) ? "PAYMENT_AFTER_CLOSE" : "PAYMENT_MISMATCH",payment);
-            return;
-        }
-        if ("PAID".equals(row.status())) return;
-        int changed = db.update("""
-                UPDATE orders SET status='PAID', paid_at=UTC_TIMESTAMP(3), fulfillment_status='PENDING',
-                       payment_no=?,channel_trade_no=?,check_count=0,next_check_at=UTC_TIMESTAMP(3)+INTERVAL 5 MINUTE
-                WHERE order_no=? AND status IN ('PENDING_PAYMENT','CLOSING') AND amount_fen=?
-                """, id(payment.paymentNo()),payment.channelTradeNo(),id(payment.orderNo()), payment.amountFen());
-        if (changed != 1) throw new IllegalStateException("Order cannot accept payment");
-        messages.events().append(PAID, payment.orderNo(), trace,
-                new Paid(payment.orderNo(),row.user(),row.reservation(),row.credits(),
-                        row.reservation()==null ? null : row.purchase()),null);
+        timed("paid", () -> {
+            var row = lock(payment.orderNo());
+            if (payment.channelTradeNo() == null || payment.channelTradeNo().isBlank()
+                    || payment.channelTradeNo().length()>128) throw new IllegalArgumentException("Invalid trade number");
+            id(payment.paymentNo());
+            if ("CLOSED".equals(row.status()) || row.amount()!=payment.amountFen()
+                    || ("PAID".equals(row.status()) && (!payment.paymentNo().equals(row.paymentNo())
+                    || !payment.channelTradeNo().equals(row.tradeNo())))) {
+                OrderExceptions.record(db,messages,payment.orderNo(),
+                        "CLOSED".equals(row.status()) ? "PAYMENT_AFTER_CLOSE" : "PAYMENT_MISMATCH",payment);
+                return;
+            }
+            if ("PAID".equals(row.status())) return;
+            int changed = db.update("""
+                    UPDATE orders SET status='PAID', paid_at=UTC_TIMESTAMP(3), fulfillment_status='PENDING',
+                           payment_no=?,channel_trade_no=?,check_count=0,next_check_at=UTC_TIMESTAMP(3)+INTERVAL 5 MINUTE
+                    WHERE order_no=? AND status IN ('PENDING_PAYMENT','CLOSING') AND amount_fen=?
+                    """, id(payment.paymentNo()),payment.channelTradeNo(),id(payment.orderNo()), payment.amountFen());
+            if (changed != 1) throw new IllegalStateException("Order cannot accept payment");
+            messages.events().append(PAID, payment.orderNo(), trace,
+                    new Paid(payment.orderNo(),row.user(),row.reservation(),row.credits(),
+                            row.reservation()==null ? null : row.purchase()),null);
+        });
     }
 
     void fulfill(Granted grant, String trace) {
-        var row = lock(grant.orderNo());
-        id(grant.ledgerId());
-        if (!"PAID".equals(row.status()) || row.credits() != grant.credits()) {
-            throw new IllegalStateException("Grant mismatch");
-        }
-        if ("GRANTED".equals(row.fulfillment())) return;
-        int changed = db.update("""
-                UPDATE orders SET fulfillment_status='GRANTED',next_check_at=NULL
-                WHERE order_no=? AND status='PAID' AND fulfillment_status='PENDING'
-                """, id(grant.orderNo()));
-        if (changed != 1) throw new IllegalStateException("Cannot mark fulfilled");
+        timed("fulfill", () -> {
+            var row = lock(grant.orderNo());
+            id(grant.ledgerId());
+            if (!"PAID".equals(row.status()) || row.credits() != grant.credits()) {
+                throw new IllegalStateException("Grant mismatch");
+            }
+            if ("GRANTED".equals(row.fulfillment())) return;
+            int changed = db.update("""
+                    UPDATE orders SET fulfillment_status='GRANTED',next_check_at=NULL
+                    WHERE order_no=? AND status='PAID' AND fulfillment_status='PENDING'
+                    """, id(grant.orderNo()));
+            if (changed != 1) throw new IllegalStateException("Cannot mark fulfilled");
+            if (meters != null) {
+                Long lagMs = db.queryForObject("""
+                        SELECT TIMESTAMPDIFF(MICROSECOND,paid_at,UTC_TIMESTAMP(3)) DIV 1000
+                          FROM orders WHERE order_no=? AND paid_at IS NOT NULL
+                        """, Long.class, id(grant.orderNo()));
+                if (lagMs != null && lagMs >= 0) {
+                    meters.timer("ai.order.paid.to.fulfilled").record(lagMs, TimeUnit.MILLISECONDS);
+                }
+            }
+        });
     }
 }

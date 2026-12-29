@@ -44,4 +44,9 @@ public class OutboxConfiguration {
                             PlatformTransactionManager manager) {
         return new LocalEvents(jdbc, mapper, relay, new TransactionTemplate(manager));
     }
+
+    @Bean
+    OutboxBacklogMetrics outboxBacklogMetrics(JdbcTemplate jdbc, ObjectProvider<MeterRegistry> meters) {
+        return new OutboxBacklogMetrics(jdbc, meters.getIfAvailable(SimpleMeterRegistry::new));
+    }
 }

@@ -1,12 +1,16 @@
 package com.lingcanvas.ai.order;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
@@ -24,10 +28,18 @@ class OrderController {
     private record Payable(PaymentRequest request, boolean paid, boolean expired) {}
     private final JdbcTemplate db;
     private final RestClient pay;
+    private final MeterRegistry meters;
 
     OrderController(JdbcTemplate db, RestClient client, @Value("${AI_PAY_URL:http://127.0.0.1:16103}") String url) {
+        this(db, client, url, null);
+    }
+
+    @Autowired
+    OrderController(JdbcTemplate db, RestClient client, @Value("${AI_PAY_URL:http://127.0.0.1:16103}") String url,
+                    ObjectProvider<MeterRegistry> meters) {
         this.db = db;
         this.pay = client.mutate().baseUrl(url).build();
+        this.meters = meters == null ? null : meters.getIfAvailable();
     }
 
     @GetMapping("/internal/orders/purchase/{no}")
@@ -69,24 +81,31 @@ class OrderController {
 
     @PostMapping("/internal/orders/batch-lookup")
     Map<String, OrderView> batchLookup(@RequestBody PurchaseNumbers input) {
-        var numbers = input.purchaseNos();
-        if (numbers == null || numbers.isEmpty() || numbers.size() > 64
-                || numbers.stream().anyMatch(number -> Objects.isNull(number) || !number.isTextual())) {
-            throw new IllegalArgumentException("Invalid purchase numbers");
+        var sample = meters == null ? null : Timer.start(meters);
+        String outcome = "error";
+        try {
+            var numbers = input.purchaseNos();
+            if (numbers == null || numbers.isEmpty() || numbers.size() > 64
+                    || numbers.stream().anyMatch(number -> Objects.isNull(number) || !number.isTextual())) {
+                throw new IllegalArgumentException("Invalid purchase numbers");
+            }
+            var ids = numbers.stream().map(number -> id(number.textValue())).distinct().toList();
+            Map<String, OrderView> items = new HashMap<>(ids.size() * 2);
+            new NamedParameterJdbcTemplate(db).query("""
+                    SELECT purchase_no,order_no,status,fulfillment_status,expire_at,amount_fen,credits,reservation_id
+                      FROM orders WHERE purchase_no IN (:ids)
+                    """, Map.of("ids", ids), row -> {
+                var expiry = row.getObject("expire_at", LocalDateTime.class);
+                items.put(row.getString("purchase_no"), new OrderView(
+                        row.getString("order_no"), row.getString("status"), row.getString("fulfillment_status"),
+                        expiry == null ? null : expiry.toInstant(ZoneOffset.UTC),
+                        row.getLong("amount_fen"), row.getLong("credits"), row.getString("reservation_id")));
+            });
+            outcome = "ok";
+            return items;
+        } finally {
+            if (sample != null) sample.stop(meters.timer("ai.order.stage", "stage", "batch_lookup", "outcome", outcome));
         }
-        var ids = numbers.stream().map(number -> id(number.textValue())).distinct().toList();
-        Map<String, OrderView> items = new HashMap<>(ids.size() * 2);
-        new NamedParameterJdbcTemplate(db).query("""
-                SELECT purchase_no,order_no,status,fulfillment_status,expire_at,amount_fen,credits,reservation_id
-                  FROM orders WHERE purchase_no IN (:ids)
-                """, Map.of("ids", ids), row -> {
-            var expiry = row.getObject("expire_at", LocalDateTime.class);
-            items.put(row.getString("purchase_no"), new OrderView(
-                    row.getString("order_no"), row.getString("status"), row.getString("fulfillment_status"),
-                    expiry == null ? null : expiry.toInstant(ZoneOffset.UTC),
-                    row.getLong("amount_fen"), row.getLong("credits"), row.getString("reservation_id")));
-        });
-        return items;
     }
 
     @GetMapping("/api/payments/channels")
@@ -110,30 +129,37 @@ class OrderController {
     Payment submit(@RequestHeader(USER) long user, @PathVariable("orderNo") String no,
                    @RequestParam(value = "channel", required = false) String channel,
                    @RequestBody(required = false) String body) {
-        if (body != null && !body.isBlank() && !"{}".equals(body.trim())) {
-            throw new ResponseStatusException(BAD_REQUEST, "PAYMENT_BODY_NOT_ALLOWED");
-        }
-        String chosenChannel = channel == null || channel.isBlank() ? null : channel.trim().toUpperCase();
-        if (chosenChannel != null && !"MOCK".equals(chosenChannel) && !"ALIPAY_SANDBOX".equals(chosenChannel)) {
-            throw new ResponseStatusException(BAD_REQUEST, "UNSUPPORTED_PAYMENT_CHANNEL");
-        }
-        Payable target = db.query("""
-                SELECT amount_fen,expire_at,status,expire_at>UTC_TIMESTAMP(3) FROM orders
-                WHERE order_no=? AND user_id=?
-                """, (r, i) -> {
-            String state = r.getString(3);
-            if (!"PAID".equals(state) && !"PENDING_PAYMENT".equals(state) && !"CLOSING".equals(state)) {
-                throw new ResponseStatusException(CONFLICT, "ORDER_NOT_PAYABLE");
+        var sample = meters == null ? null : Timer.start(meters);
+        String outcome = "error";
+        try {
+            if (body != null && !body.isBlank() && !"{}".equals(body.trim())) {
+                throw new ResponseStatusException(BAD_REQUEST, "PAYMENT_BODY_NOT_ALLOWED");
             }
-            var request = new PaymentRequest(no, r.getLong(1),
-                    r.getObject(2, LocalDateTime.class).toInstant(ZoneOffset.UTC), chosenChannel);
-            return new Payable(request, "PAID".equals(state), "CLOSING".equals(state) || !r.getBoolean(4));
-        }, id(no), user).stream().findFirst().orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "ORDER_NOT_FOUND"));
-        // Payment may have committed before expiry while its confirmation is still in transit.
-        if (target.paid() || target.expired()) {
-            return existingPayment(no, target.paid());
+            String chosenChannel = channel == null || channel.isBlank() ? null : channel.trim().toUpperCase();
+            if (chosenChannel != null && !"MOCK".equals(chosenChannel) && !"ALIPAY_SANDBOX".equals(chosenChannel)) {
+                throw new ResponseStatusException(BAD_REQUEST, "UNSUPPORTED_PAYMENT_CHANNEL");
+            }
+            Payable target = db.query("""
+                    SELECT amount_fen,expire_at,status,expire_at>UTC_TIMESTAMP(3) FROM orders
+                    WHERE order_no=? AND user_id=?
+                    """, (r, i) -> {
+                String state = r.getString(3);
+                if (!"PAID".equals(state) && !"PENDING_PAYMENT".equals(state) && !"CLOSING".equals(state)) {
+                    throw new ResponseStatusException(CONFLICT, "ORDER_NOT_PAYABLE");
+                }
+                var request = new PaymentRequest(no, r.getLong(1),
+                        r.getObject(2, LocalDateTime.class).toInstant(ZoneOffset.UTC), chosenChannel);
+                return new Payable(request, "PAID".equals(state), "CLOSING".equals(state) || !r.getBoolean(4));
+            }, id(no), user).stream().findFirst().orElseThrow(() -> new ResponseStatusException(NOT_FOUND, "ORDER_NOT_FOUND"));
+            // Payment may have committed before expiry while its confirmation is still in transit.
+            Payment payment = (target.paid() || target.expired())
+                    ? existingPayment(no, target.paid())
+                    : pay.post().uri("/internal/payments").body(target.request()).retrieve().body(Payment.class);
+            outcome = "ok";
+            return payment;
+        } finally {
+            if (sample != null) sample.stop(meters.timer("ai.order.stage", "stage", "payment_submit", "outcome", outcome));
         }
-        return pay.post().uri("/internal/payments").body(target.request()).retrieve().body(Payment.class);
     }
 
     Payment existingPayment(String no, boolean alreadyPaid) {

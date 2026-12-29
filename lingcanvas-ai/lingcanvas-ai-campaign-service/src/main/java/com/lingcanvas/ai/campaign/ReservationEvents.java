@@ -1,9 +1,13 @@
 package com.lingcanvas.ai.campaign;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import com.lingcanvas.ai.trade.TradeMessages;
 import org.apache.rocketmq.client.apis.ClientException;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,15 +23,29 @@ class ReservationEvents {
     private final CampaignRuntime runtime;
     private final CampaignReservations reservations;
     private final CampaignQueueTasks tasks;
+    private final MeterRegistry meters;
 
     ReservationEvents(JdbcTemplate db,TradeMessages messages,CampaignDbBudget budget,CampaignRuntime runtime,
                       CampaignReservations reservations,CampaignQueueTasks tasks) {
+        this(db,messages,budget,runtime,reservations,tasks,(MeterRegistry) null);
+    }
+
+    @Autowired
+    ReservationEvents(JdbcTemplate db,TradeMessages messages,CampaignDbBudget budget,CampaignRuntime runtime,
+                      CampaignReservations reservations,CampaignQueueTasks tasks,
+                      ObjectProvider<MeterRegistry> meters) {
+        this(db,messages,budget,runtime,reservations,tasks,meters.getIfAvailable());
+    }
+
+    private ReservationEvents(JdbcTemplate db,TradeMessages messages,CampaignDbBudget budget,CampaignRuntime runtime,
+                              CampaignReservations reservations,CampaignQueueTasks tasks,MeterRegistry meters) {
         this.db=db;
         this.messages=messages;
         this.budget=budget;
         this.runtime=runtime;
         this.reservations=reservations;
         this.tasks=tasks;
+        this.meters=meters;
     }
 
     @Bean(destroyMethod="close")
@@ -62,6 +80,22 @@ class ReservationEvents {
     }
 
     private void apply(Evidence event,boolean verifiedByOrder) {
+        long started = System.nanoTime();
+        String action = event.sold()==null ? "bind" : (event.sold() ? "sold" : "released");
+        String source = verifiedByOrder ? "recovery" : "event";
+        String outcome = "error";
+        try {
+            outcome = applyInternal(event, verifiedByOrder);
+        } finally {
+            if (meters != null) {
+                meters.timer("ai.campaign.reservation.terminal",
+                        "action", action, "source", source, "outcome", outcome)
+                        .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+            }
+        }
+    }
+
+    private String applyInternal(Evidence event,boolean verifiedByOrder) {
         var owners=db.query("""
                 SELECT r.campaign_id,r.user_id,r.purchase_no,p.snapshot->>'$.credits',p.snapshot->>'$.amountFen',p.admission_mode
                   FROM campaign_reservation r JOIN purchase_request p ON p.purchase_no=r.purchase_no
@@ -70,7 +104,7 @@ class ReservationEvents {
                 event.reservation());
         if (owners.isEmpty()) {
             exception(event.reservation(),event.order(),"UNKNOWN_RESERVATION");
-            return;
+            return "exception";
         }
         var owner=owners.get(0);
         var route=runtime.terminal(owner.campaign());
@@ -80,7 +114,7 @@ class ReservationEvents {
                 || (event.credits()!=null && owner.credits()!=event.credits())
                 || (event.amount()!=null && owner.amount()!=event.amount())) {
             exception(event.reservation(),event.order(),"ORDER_SNAPSHOT_MISMATCH");
-            return;
+            return "exception";
         }
         var quotas=db.query("""
                 SELECT reservation_id,status FROM campaign_user_quota WHERE campaign_id=? AND user_id=? FOR UPDATE
@@ -90,19 +124,20 @@ class ReservationEvents {
                 """,(r,i)->new Reservation(r.getString(1),r.getObject(2,Long.class),r.getObject(3,Long.class)),event.reservation());
         if (row.order()!=null && !Objects.equals(row.order(),event.order())) {
             exception(event.reservation(),event.order(),"ORDER_NUMBER_MISMATCH");
-            return;
+            return "exception";
         }
         String target=event.sold()==null ? null : event.sold() ? "SOLD" : "RELEASED";
         if (!"RESERVED".equals(row.status())) {
             if (target!=null && !target.equals(row.status())) {
                 exception(event.reservation(),event.order(),"CONFLICTING_ORDER_RESULT");
+                return "exception";
             }
-            return;
+            return "idempotent";
         }
         if (quotas.size()!=1 || quotas.get(0).reservation()!=event.reservation()
                 || !"RESERVED".equals(quotas.get(0).status())) {
             exception(event.reservation(),event.order(),"QUOTA_MISMATCH");
-            return;
+            return "exception";
         }
         if (row.order()==null) {
             if (!verifiedByOrder) {
@@ -115,7 +150,7 @@ class ReservationEvents {
                                next_check_at=LEAST(COALESCE(next_check_at,UTC_TIMESTAMP(3)),UTC_TIMESTAMP(3))
                          WHERE reservation_id=?
                         """,event.order(),event.reservation());
-                return;
+                return "unverified_deferred";
             }
             if (row.unverifiedOrder()!=null && !Objects.equals(row.unverifiedOrder(),event.order())) {
                 exception(event.reservation(),row.unverifiedOrder(),"ORDER_NUMBER_MISMATCH");
@@ -125,7 +160,7 @@ class ReservationEvents {
                      WHERE reservation_id=? AND order_no IS NULL
                     """,event.order(),event.reservation()));
         }
-        if (target==null) return;
+        if (target==null) return "applied";
         requireOne(db.update("""
                 UPDATE campaign_user_quota SET status=?,version=version+1
                  WHERE campaign_id=? AND user_id=? AND reservation_id=? AND status='RESERVED'
@@ -142,6 +177,7 @@ class ReservationEvents {
         if (route.mode()==CampaignRuntime.Mode.REDIS_MQ) {
             tasks.append(route,event.reservation(),target);
         }
+        return "applied";
     }
 
     void exception(long reservation,Long order,String reason) {

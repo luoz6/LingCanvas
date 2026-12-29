@@ -14,7 +14,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health,metrics
 ai:
   outbox:
     senders: ${AI_ORDER_OUTBOX_SENDERS:1}

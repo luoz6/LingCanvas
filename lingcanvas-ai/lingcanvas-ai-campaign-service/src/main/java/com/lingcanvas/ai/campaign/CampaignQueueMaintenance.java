@@ -2,10 +2,14 @@ package com.lingcanvas.ai.campaign;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,14 +32,29 @@ class CampaignQueueMaintenance {
     private final CampaignQueueRedis redis;
     private final CampaignQueueTasks tasks;
     private final CampaignDbBudget budget;
+    private final MeterRegistry meters;
     private final int batchSize;
     private final int maxBatches;
     private long scanAfter;
 
     CampaignQueueMaintenance(JdbcTemplate db,TransactionTemplate transaction,ObjectMapper json,CampaignRuntime runtime,
                              CampaignQueueRedis redis,CampaignQueueTasks tasks,CampaignDbBudget budget,
+                             int batchSize,int maxBatches) {
+        this(db,transaction,json,runtime,redis,tasks,budget,(MeterRegistry) null,batchSize,maxBatches);
+    }
+
+    @Autowired
+    CampaignQueueMaintenance(JdbcTemplate db,TransactionTemplate transaction,ObjectMapper json,CampaignRuntime runtime,
+                             CampaignQueueRedis redis,CampaignQueueTasks tasks,CampaignDbBudget budget,
+                             ObjectProvider<MeterRegistry> meters,
                              @Value("${ai.campaign.queue.batch-size:64}") int batchSize,
                              @Value("${ai.campaign.queue.max-batches:8}") int maxBatches) {
+        this(db,transaction,json,runtime,redis,tasks,budget,meters.getIfAvailable(),batchSize,maxBatches);
+    }
+
+    private CampaignQueueMaintenance(JdbcTemplate db,TransactionTemplate transaction,ObjectMapper json,CampaignRuntime runtime,
+                                     CampaignQueueRedis redis,CampaignQueueTasks tasks,CampaignDbBudget budget,
+                                     MeterRegistry meters,int batchSize,int maxBatches) {
         if (batchSize<1 || batchSize>256 || maxBatches<1 || maxBatches>32) {
             throw new IllegalArgumentException("Invalid Campaign queue scan settings");
         }
@@ -48,21 +67,41 @@ class CampaignQueueMaintenance {
         this.redis = redis;
         this.tasks = tasks;
         this.budget = budget;
+        this.meters = meters;
         this.batchSize = batchSize;
         this.maxBatches = maxBatches;
     }
 
     @Scheduled(fixedDelayString="${ai.campaign.queue.scan-ms:${ai.campaign.queue-scan-ms:500}}",scheduler="campaignQueueScheduler")
     void scan() {
+        long intentStart = System.nanoTime();
         try {
             scanIntents();
         } catch (RejectedExecutionException | DataAccessException unavailable) {
             LOG.debug("Campaign intent scan deferred",unavailable);
+        } finally {
+            recordScanDuration("intents", intentStart);
         }
+        long orphanStart = System.nanoTime();
         try {
             findOrphans();
         } catch (RejectedExecutionException | DataAccessException unavailable) {
             LOG.debug("Campaign orphan scan deferred",unavailable);
+        } finally {
+            recordScanDuration("orphans", orphanStart);
+        }
+    }
+
+    private void recordScanDuration(String kind, long startNanos) {
+        if (meters != null) {
+            meters.timer("ai.campaign.queue.scan.duration", "kind", kind)
+                    .record(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+        }
+    }
+
+    private void countReplay(String outcome) {
+        if (meters != null) {
+            meters.counter("ai.campaign.confirm.replay", "outcome", outcome).increment();
         }
     }
 
@@ -156,6 +195,7 @@ class CampaignQueueMaintenance {
         if (!now.isBefore(intent.confirmBy())) {
             tasks.reject(new CampaignRuntime.Route(loc.campaign(),current.mode(),intent.epoch(),current.state()),
                     loc.reservation(),"QUEUE_EXPIRED");
+            countReplay("expired");
             return true;
         }
         int added = intent.attempts()<3 && replayConfirmation(loc,intent) ? 1 : 0;
@@ -181,6 +221,7 @@ class CampaignQueueMaintenance {
                 CAMPAIGN_CONFIRM,Long.toString(intent.purchase()));
         if (originals.size()!=1 || !matches(loc,intent,originals.get(0))) {
             LOG.error("Campaign confirmation event missing or mismatched campaign={} purchase={}",loc.campaign(),intent.purchase());
+            countReplay("mismatch");
             return false;
         }
         var event = originals.get(0);
@@ -188,15 +229,21 @@ class CampaignQueueMaintenance {
                 SELECT EXISTS(SELECT 1 FROM consumed_event WHERE consumer_group=? AND event_id=?)
                 """,Boolean.class,CampaignConfirmation.GROUP,event.id()))) {
             LOG.error("Consumed confirmation still has queued intent campaign={} purchase={}",loc.campaign(),intent.purchase());
+            countReplay("already_consumed");
             return false;
         }
         if (event.attempts()>=10 || !(event.state().equals("SENT")
                 || event.state().equals("FAILED") && event.lastError()!=null && !List.of("DEADLINE_EXPIRED","DEADLINE_MISSING",
-                "MISSING_BUSINESS","INVALID_PAYLOAD","INVALID_BUSINESS_ID").contains(event.lastError()))) return false;
-        return db.update("""
+                "MISSING_BUSINESS","INVALID_PAYLOAD","INVALID_BUSINESS_ID").contains(event.lastError()))) {
+            countReplay("skipped");
+            return false;
+        }
+        boolean requeued = db.update("""
                 UPDATE outbox_event SET state='PENDING',next_send_at=UTC_TIMESTAMP(3)
                  WHERE event_id=? AND state=? AND attempts<10 AND UTC_TIMESTAMP(3)<?
                 """,event.id(),event.state(),intent.confirmBy())==1;
+        countReplay(requeued ? "requeued" : "skipped");
+        return requeued;
     }
 
     private boolean matches(Locator loc,Intent intent,Event event) {

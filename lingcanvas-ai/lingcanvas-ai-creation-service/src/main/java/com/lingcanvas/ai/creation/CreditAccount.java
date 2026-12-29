@@ -1,12 +1,15 @@
 package com.lingcanvas.ai.creation;
 
 import com.lingcanvas.ai.trade.TradeMessages;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import org.apache.rocketmq.client.apis.ClientException;
 import org.apache.rocketmq.client.apis.consumer.PushConsumer;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Bean;
 import org.springframework.dao.DuplicateKeyException;
@@ -23,17 +26,29 @@ class CreditAccount {
     private final TradeMessages messages;
     private final GrantReceipts receipts;
     private final TransactionTemplate tx;
+    private final MeterRegistry meters;
 
     CreditAccount(JdbcTemplate db, TradeMessages messages, GrantReceipts receipts) {
-        this(db, messages, receipts, null);
+        this(db, messages, receipts, null, (MeterRegistry) null);
+    }
+
+    CreditAccount(JdbcTemplate db, TradeMessages messages, GrantReceipts receipts, TransactionTemplate tx) {
+        this(db, messages, receipts, tx, (MeterRegistry) null);
     }
 
     @Autowired
-    CreditAccount(JdbcTemplate db, TradeMessages messages, GrantReceipts receipts, TransactionTemplate tx) {
+    CreditAccount(JdbcTemplate db, TradeMessages messages, GrantReceipts receipts, TransactionTemplate tx,
+                  ObjectProvider<MeterRegistry> meters) {
+        this(db, messages, receipts, tx, meters == null ? null : meters.getIfAvailable());
+    }
+
+    CreditAccount(JdbcTemplate db, TradeMessages messages, GrantReceipts receipts, TransactionTemplate tx,
+                  MeterRegistry meters) {
         this.db = db;
         this.messages = messages;
         this.receipts = receipts;
         this.tx = tx;
+        this.meters = meters;
     }
 
     record WelcomeGrant(String userId, long credits) {}
@@ -99,41 +114,51 @@ class CreditAccount {
     }
 
     void grant(Paid paid, String trace) {
-        long user = id(paid.userId());
-        long order = id(paid.orderNo());
-        if (paid.credits() <= 0) throw new IllegalArgumentException();
-        if (paid.reservationId() != null) {
-            id(paid.reservationId());
-            id(paid.purchaseNo());
-        }
-        // The account row serializes concurrent first grants for this user.
-        db.update("INSERT INTO credit_account(user_id) VALUES (?) ON DUPLICATE KEY UPDATE user_id=user_id", user);
-        // Let uk_action arbitrate. Locking a missing key first can deadlock unrelated inserts.
-        String ledgerId = newId();
+        var sample = meters == null ? null : Timer.start(meters);
+        String stage = "grant";
+        String outcome = "error";
         try {
-            db.update("""
-                    INSERT INTO credit_ledger(ledger_id,user_id,biz_type,biz_id,action,delta_available,delta_frozen,delta_consumed)
-                    VALUES (?,?,'ORDER',?,'GRANT',?,0,0)
-                    """, id(ledgerId), user, order, paid.credits());
-        } catch (DuplicateKeyException duplicate) {
-            String original = db.query("""
-                    SELECT user_id,delta_available,ledger_id FROM credit_ledger
-                    WHERE biz_type='ORDER' AND biz_id=? AND action='GRANT' FOR UPDATE
-                    """, (r, i) -> {
-                if (r.getLong(1) != user || r.getLong(2) != paid.credits()) {
-                    throw new IllegalStateException("Conflicting credit grant");
-                }
-                return r.getString(3);
-            }, order).stream().findFirst().orElseThrow(() -> duplicate);
-            receipts.repair(new Granted(paid.orderNo(), original, paid.credits()), trace);
-            return;
+            long user = id(paid.userId());
+            long order = id(paid.orderNo());
+            if (paid.credits() <= 0) throw new IllegalArgumentException();
+            if (paid.reservationId() != null) {
+                id(paid.reservationId());
+                id(paid.purchaseNo());
+            }
+            // The account row serializes concurrent first grants for this user.
+            db.update("INSERT INTO credit_account(user_id) VALUES (?) ON DUPLICATE KEY UPDATE user_id=user_id", user);
+            // Let uk_action arbitrate. Locking a missing key first can deadlock unrelated inserts.
+            String ledgerId = newId();
+            try {
+                db.update("""
+                        INSERT INTO credit_ledger(ledger_id,user_id,biz_type,biz_id,action,delta_available,delta_frozen,delta_consumed)
+                        VALUES (?,?,'ORDER',?,'GRANT',?,0,0)
+                        """, id(ledgerId), user, order, paid.credits());
+            } catch (DuplicateKeyException duplicate) {
+                stage = "grant_duplicate";
+                String original = db.query("""
+                        SELECT user_id,delta_available,ledger_id FROM credit_ledger
+                        WHERE biz_type='ORDER' AND biz_id=? AND action='GRANT' FOR UPDATE
+                        """, (r, i) -> {
+                    if (r.getLong(1) != user || r.getLong(2) != paid.credits()) {
+                        throw new IllegalStateException("Conflicting credit grant");
+                    }
+                    return r.getString(3);
+                }, order).stream().findFirst().orElseThrow(() -> duplicate);
+                receipts.repair(new Granted(paid.orderNo(), original, paid.credits()), trace);
+                outcome = "ok";
+                return;
+            }
+            int changed = db.update("""
+                    UPDATE credit_account SET available=available+?,granted=granted+? WHERE user_id=?
+                    """, paid.credits(), paid.credits(), user);
+            if (changed != 1) throw new IllegalStateException("Account update failed");
+            InboxNotice.insert(db,user,InboxNotice.Kind.CREDIT_GRANTED,paid.orderNo(),order);
+            messages.events().append(GRANTED, paid.orderNo(), trace,
+                    new Granted(paid.orderNo(), ledgerId, paid.credits()), null);
+            outcome = "ok";
+        } finally {
+            if (sample != null) sample.stop(meters.timer("ai.creation.stage", "stage", stage, "outcome", outcome));
         }
-        int changed = db.update("""
-                UPDATE credit_account SET available=available+?,granted=granted+? WHERE user_id=?
-                """, paid.credits(), paid.credits(), user);
-        if (changed != 1) throw new IllegalStateException("Account update failed");
-        InboxNotice.insert(db,user,InboxNotice.Kind.CREDIT_GRANTED,paid.orderNo(),order);
-        messages.events().append(GRANTED, paid.orderNo(), trace,
-                new Granted(paid.orderNo(), ledgerId, paid.credits()), null);
     }
 }

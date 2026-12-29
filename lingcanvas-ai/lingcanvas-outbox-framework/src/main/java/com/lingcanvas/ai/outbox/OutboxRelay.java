@@ -212,6 +212,13 @@ public final class OutboxRelay implements AutoCloseable {
                 } else {
                     var age = Duration.between(event.createdAt(),now);
                     if (!age.isNegative()) meters.timer("ai.outbox.claim.age","topic",policy(event).tag()).record(age);
+                    String boundedTopic = OutboxBacklogMetrics.boundedTopic(event.topic());
+                    if ("SENDING".equals(event.previousState())) {
+                        meters.counter("ai.outbox.lease.reclaimed", "topic", boundedTopic).increment();
+                    }
+                    if (event.attempt() > 1) {
+                        meters.counter("ai.outbox.send.retry", "topic", boundedTopic, "outcome", "claimed").increment();
+                    }
                     batch.add(event);
                 }
             }
@@ -288,15 +295,18 @@ public final class OutboxRelay implements AutoCloseable {
             var timer=Timer.start(meters);
             pending++;
             try {
+                String boundedTopic = OutboxBacklogMetrics.boundedTopic(e.topic());
                 transport.publishAsync(e.topic(),e.key(),e.json().getBytes(StandardCharsets.UTF_8),e.deliverAt(),timeout)
                         .whenComplete((ack,failure) -> {
                             replies.add(new Receipt(e,failure));
-                            timer.stop(meters.timer("ai.outbox.publish","topic",policy.tag(),
-                                    "outcome",failure==null ? "sent" : "failed"));
+                            String outcome = failure == null ? "sent" : "failed";
+                            timer.stop(meters.timer("ai.outbox.publish","topic",policy.tag(),"outcome",outcome));
+                            meters.counter("ai.outbox.publish.topic","topic",boundedTopic,"outcome",outcome).increment();
                         });
             } catch (RuntimeException failure) {
                 replies.add(new Receipt(e,failure));
                 timer.stop(meters.timer("ai.outbox.publish","topic",policy.tag(),"outcome","failed"));
+                meters.counter("ai.outbox.publish.topic","topic",OutboxBacklogMetrics.boundedTopic(e.topic()),"outcome","failed").increment();
             }
         }
         while (pending>0) {
@@ -324,11 +334,21 @@ public final class OutboxRelay implements AutoCloseable {
             var args=new ArrayList<Object>();
             args.add(owner);
             for (var e : locked) Collections.addAll(args,e.id(),e.version());
-            return jdbc.update("""
+            int updated = jdbc.update("""
                     UPDATE outbox_event SET state='SENT',owner=NULL,lease_until=NULL,last_error=NULL
                      WHERE owner=? AND state='SENDING' AND lease_until>UTC_TIMESTAMP(3)
                        AND (
                     """+String.join(" OR ",Collections.nCopies(locked.size(),"(event_id=? AND lease_version=?)"))+")",args.toArray());
+            if (updated > 0) {
+                var finishedAt = LocalDateTime.now(ZoneOffset.UTC);
+                for (var e : locked) {
+                    var wait = Duration.between(e.createdAt(), finishedAt);
+                    if (!wait.isNegative()) {
+                        meters.timer("ai.outbox.send.wait", "topic", OutboxBacklogMetrics.boundedTopic(e.topic())).record(wait);
+                    }
+                }
+            }
+            return updated;
         }));
         if (changed<sent.size()) meters.counter("ai.outbox.late.acks","topic","batch").increment(sent.size()-changed);
     }
@@ -468,7 +488,9 @@ public final class OutboxRelay implements AutoCloseable {
             failure = notAcknowledged;
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
         } finally {
-            elapsed.stop(meters.timer("ai.outbox.publish", "topic",policy.tag(),"outcome",acknowledged ? "sent" : "failed"));
+            String outcome = acknowledged ? "sent" : "failed";
+            elapsed.stop(meters.timer("ai.outbox.publish", "topic",policy.tag(),"outcome",outcome));
+            meters.counter("ai.outbox.publish.topic", "topic", OutboxBacklogMetrics.boundedTopic(event.topic()), "outcome", outcome).increment();
         }
         if (failure != null) {
             LOG.warn("RocketMQ publish failed for {}",event.id(),failure);
@@ -479,6 +501,12 @@ public final class OutboxRelay implements AutoCloseable {
                 UPDATE outbox_event SET state='SENT',owner=NULL,lease_until=NULL,last_error=NULL
                  WHERE event_id=? AND state='SENDING' AND owner=? AND lease_version=? AND lease_until>UTC_TIMESTAMP(3)
                 """,event.id(),owner,event.version()),0);
+        if (changed == 1) {
+            var wait = Duration.between(event.createdAt(), LocalDateTime.now(ZoneOffset.UTC));
+            if (!wait.isNegative()) {
+                meters.timer("ai.outbox.send.wait", "topic", OutboxBacklogMetrics.boundedTopic(event.topic())).record(wait);
+            }
+        }
         if (changed == 0) {
             meters.counter("ai.outbox.late.acks","topic",policy.tag()).increment();
             LOG.warn("Ignoring late acknowledgement event={} version={}",event.id(),event.version());
@@ -497,6 +525,7 @@ public final class OutboxRelay implements AutoCloseable {
     }
 
     private void recordFailure(Event event, Throwable failure) {
+        meters.counter("ai.outbox.send.retry", "topic", OutboxBacklogMetrics.boundedTopic(event.topic()), "outcome", "failed").increment();
         long backoffMs = CONFIRM.equals(event.topic())
                 ? 1_000L * (1L << Math.min(2,event.attempt()-1)) - java.util.concurrent.ThreadLocalRandom.current().nextLong(250)
                 : 1_000L * (1L << Math.min(9,event.attempt()));

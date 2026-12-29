@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.cfg.CoercionAction;
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.databind.type.LogicalType;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.servlet.Filter;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -15,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Map;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.jackson.Jackson2ObjectMapperBuilderCustomizer;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -35,8 +37,9 @@ import org.springframework.web.server.ResponseStatusException;
 @Import({OutboxConfiguration.class, TradeConfiguration.Errors.class, OutboxInspection.class})
 public class TradeConfiguration {
     @Bean
-    TradeMessages tradeMessages(RocketTransport transport, LocalEvents events, ObjectMapper mapper) {
-        return new TradeMessages(transport, events, mapper);
+    TradeMessages tradeMessages(RocketTransport transport, LocalEvents events, ObjectMapper mapper,
+                                ObjectProvider<MeterRegistry> meters) {
+        return new TradeMessages(transport, events, mapper, meters.getIfAvailable());
     }
 
     @Bean

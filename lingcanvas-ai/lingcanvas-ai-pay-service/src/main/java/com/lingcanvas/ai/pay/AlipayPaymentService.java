@@ -1,6 +1,8 @@
 package com.lingcanvas.ai.pay;
 
 import com.lingcanvas.ai.outbox.LocalEvents;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -8,6 +10,8 @@ import java.time.ZoneOffset;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -27,6 +31,7 @@ class AlipayPaymentService {
     private final AlipaySandboxClient client;
     private final boolean mockEnabled;
     private final String configuredDefault;
+    private final MeterRegistry meters;
 
     AlipayPaymentService(
             JdbcTemplate db,
@@ -35,12 +40,36 @@ class AlipayPaymentService {
             AlipaySandboxClient client,
             @Value("${AI_MOCK_PAYMENT:true}") boolean mockEnabled,
             @Value("${AI_PAYMENT_CHANNEL:MOCK}") String configuredDefault) {
+        this(db, tx, events, client, mockEnabled, configuredDefault, (MeterRegistry) null);
+    }
+
+    @Autowired
+    AlipayPaymentService(
+            JdbcTemplate db,
+            TransactionTemplate tx,
+            LocalEvents events,
+            AlipaySandboxClient client,
+            @Value("${AI_MOCK_PAYMENT:true}") boolean mockEnabled,
+            @Value("${AI_PAYMENT_CHANNEL:MOCK}") String configuredDefault,
+            ObjectProvider<MeterRegistry> meters) {
+        this(db, tx, events, client, mockEnabled, configuredDefault, meters == null ? null : meters.getIfAvailable());
+    }
+
+    AlipayPaymentService(
+            JdbcTemplate db,
+            TransactionTemplate tx,
+            LocalEvents events,
+            AlipaySandboxClient client,
+            boolean mockEnabled,
+            String configuredDefault,
+            MeterRegistry meters) {
         this.db = db;
         this.tx = tx;
         this.events = events;
         this.client = client;
         this.mockEnabled = mockEnabled;
         this.configuredDefault = configuredDefault.trim().toUpperCase();
+        this.meters = meters;
     }
 
     PaymentChannels channels() {
@@ -156,37 +185,45 @@ class AlipayPaymentService {
     }
 
     boolean handleAsyncNotify(Map<String, String> params) {
-        if (!client.verifyNotify(params)) {
-            LOG.warn("Rejected Alipay async notify with invalid RSA2 signature");
-            return false;
-        }
-        if (!client.appId().equals(params.get("app_id"))) {
-            LOG.warn("Rejected Alipay async notify with mismatched app_id");
-            return false;
-        }
-        String tradeStatus = params.get("trade_status");
-        if (!"TRADE_SUCCESS".equals(tradeStatus) && !"TRADE_FINISHED".equals(tradeStatus)) {
-            return true;
-        }
-        String outTradeNo = params.get("out_trade_no");
-        String tradeNo = params.get("trade_no");
-        String totalAmount = params.get("total_amount");
-        if (outTradeNo == null || tradeNo == null || totalAmount == null) return false;
+        var sample = meters == null ? null : Timer.start(meters);
+        String outcome = "rejected";
+        try {
+            if (!client.verifyNotify(params)) {
+                LOG.warn("Rejected Alipay async notify with invalid RSA2 signature");
+                return false;
+            }
+            if (!client.appId().equals(params.get("app_id"))) {
+                LOG.warn("Rejected Alipay async notify with mismatched app_id");
+                return false;
+            }
+            String tradeStatus = params.get("trade_status");
+            if (!"TRADE_SUCCESS".equals(tradeStatus) && !"TRADE_FINISHED".equals(tradeStatus)) {
+                outcome = "ignored";
+                return true;
+            }
+            String outTradeNo = params.get("out_trade_no");
+            String tradeNo = params.get("trade_no");
+            String totalAmount = params.get("total_amount");
+            if (outTradeNo == null || tradeNo == null || totalAmount == null) return false;
 
-        record Target(long orderNo, long amountFen) {}
-        var targets = db.query("SELECT order_no,amount_fen FROM payment WHERE payment_no=? AND channel='ALIPAY_SANDBOX'",
-                (r, i) -> new Target(r.getLong(1), r.getLong(2)), id(outTradeNo));
-        if (targets.isEmpty()) {
-            LOG.warn("Alipay notify referenced unknown out_trade_no={}", outTradeNo);
-            return false;
+            record Target(long orderNo, long amountFen) {}
+            var targets = db.query("SELECT order_no,amount_fen FROM payment WHERE payment_no=? AND channel='ALIPAY_SANDBOX'",
+                    (r, i) -> new Target(r.getLong(1), r.getLong(2)), id(outTradeNo));
+            if (targets.isEmpty()) {
+                LOG.warn("Alipay notify referenced unknown out_trade_no={}", outTradeNo);
+                return false;
+            }
+            var target = targets.get(0);
+            if (!amountMatches(target.amountFen(), totalAmount)) {
+                recordException(target.orderNo(), tradeNo, "NOTIFY_AMOUNT_MISMATCH");
+                return false;
+            }
+            markPaid(target.orderNo(), outTradeNo, tradeNo, target.amountFen());
+            outcome = "ok";
+            return true;
+        } finally {
+            if (sample != null) sample.stop(meters.timer("ai.pay.stage", "stage", "alipay_notify", "outcome", outcome));
         }
-        var target = targets.get(0);
-        if (!amountMatches(target.amountFen(), totalAmount)) {
-            recordException(target.orderNo(), tradeNo, "NOTIFY_AMOUNT_MISMATCH");
-            return false;
-        }
-        markPaid(target.orderNo(), outTradeNo, tradeNo, target.amountFen());
-        return true;
     }
 
     /** Called by PaymentClosure when an order with channel=ALIPAY_SANDBOX receives a close request. */
