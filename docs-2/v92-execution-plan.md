@@ -1,6 +1,6 @@
 # V9.2 秒杀链路整改执行计划
 
-**当前状态**　阶段 A、B、C（A01～A04、B01～B05、C01～C03）开发与本地功能验证已通过，待进入阶段 D。历史数据仅供对照，A～G 不执行带压测试。
+**当前状态**　阶段 A～F（A01～A04、B01～B05、C01～C03、D01～D03、E01～E03、9 项评审修补、F11～F13）开发与本地离线/功能验证已通过，待进入阶段 G（全量功能回归与交接冻结）。历史数据仅供对照，A～G 不执行带压测试。
 
 **执行顺序**　开发完成并通过本地功能验证 → 项目负责人推送候选版本 → 独立测试人员集中压测 → 开发按报告修补 → 测试人员复测 → 项目负责人验收。
 
@@ -99,9 +99,9 @@
 
 | 任务 | 实施内容 | 本地完成条件及交付物 |
 |---|---|---|
-| [ ] F11 | 保留原口径，新增按时间分段生成、流式写入、分段核账、独立查单与支付取消调度。自然到期单单独断言 | 用模拟时钟、固定响应和离线样本验证分段无重漏、计划数与实发数可核对、比例可复现、异常可追踪。无需向服务发压 |
-| [ ] F12 | 准备独立测试栈、固定种子和轮间复位工具。按整改方案第 3.1 节检查实际挂载、历史订单、复查、未来定时事件、Broker 进度与两套 Redis 残留。准备负载清单、容量预算、结果汇总 | 离线验证有污染时拒绝开始、超出能力时报错。用固定样本校验历史口径、配对差、中位数和四分位数。缺值不计零，无样本不报 P99 |
-| [ ] F13 | 准备基准 A、候选 B、仅带 B 阶段故障隔离的对照版及各事务档位的构建或切换说明 | 每个版本可定位提交与制品。能核验生效参数、恢复原配置。记录观测开销的对照方法，不以关闭正确性保护作为提速选项 |
+| [x] F11 | 保留原口径，新增按时间分段生成、流式写入、分段核账、独立查单与支付取消调度。自然到期单单独断言（见 [campaign_load_engine.py](../scripts/ai/campaign_load_engine.py) 与 [Test-CampaignLoad.py](../scripts/ai/Test-CampaignLoad.py)） | 用模拟时钟、固定响应和离线样本验证分段无重漏、计划数与实发数可核对、比例可复现、异常可追踪。无需向服务发压 |
+| [x] F12 | 准备独立测试栈、固定种子和轮间复位工具（[Prepare-LoadTestStack.py](../scripts/ai/Prepare-LoadTestStack.py)）。按整改方案第 3.1 节检查实际挂载、历史订单、复查、未来定时事件、Broker 进度与两套 Redis 残留。准备负载清单、容量预算与结果汇总（[Summarize-LoadPairs.py](../scripts/ai/Summarize-LoadPairs.py)） | 离线验证有污染时拒绝开始、超出能力时报错。用固定样本校验历史口径、配对差、中位数和四分位数。缺值不计零，无样本不报 P99 |
+| [x] F13 | 准备基准 A（`ea16206`）、候选 B、仅带 B 阶段故障隔离的对照版（`fdd42f7`）及各事务档位（`32/24/16/8/4/1`）的构建或切换说明（见 [v92-f13-build-and-switch-playbook.md](v92-f13-build-and-switch-playbook.md)） | 每个版本可定位提交与制品。能核验生效参数、恢复原配置。记录观测开销的对照方法，不以关闭正确性保护作为提速选项 |
 
 **工具和容量前提**　现有脚本单轮最多 30,000 个请求，实时查单上限 100 QPS，实时终态探针只有一笔支付和一笔取消。`--lookup-qps 200` 只控制事后回查。实时 200 QPS 与 30 分钟场景依赖 F11、F12。默认单活动占位上限 10,000，释放后仍保留哈希记录。长稳前核算用户数、库存、占位、重建时内存峰值和存储。默认容量保护与提高测试容量、轮换活动分开出报告，禁止把多场累计当成单场持续能力。
 
@@ -364,6 +364,19 @@ Pre-F 1-9 / 评审修补 P0(#1-#4)、P1(#5-#8)、P2(#9) / 开发 / 通过 / 阶�
 独立 Docker MySQL 8.0（含 41 号迁移连续双跑）+ Redis 7.4.10 运行 TradeMessagesTest(11/11)、CampaignConfirmationFaultIsolationTest(17/17)、CampaignQueueTest(44/44)、CampaignReservationsTest(19/19，跳过 1 个 10k 压测)、ReservationRecoveryStageDTest(6/6)、ReconciliationStageETest(3/3)、ReconciliationTest(5/5)，及 mvn package 释放包检查 / 1) 30 单第 1/17/30 条真实 SQL 1062 二分隔离均 <=12 次尝试提交 29 单隔离 1 单，真共享故障 3 个互不重叠子批在 5 次尝试停拆零误隔离；2) Redis 监控 Pipeline 采样独立 5s 调度，采样异常不暂停活动、保留上次指标与时间戳并记录 error；3) 对账显式判空消除 PENDING_PAYMENT/CLOSED 自动拆箱 NPE，单行异常登记 MANUAL 后继续推进游标；4) 批量内存核对 purchaseNo/reservationId/orderNo/userId/amountFen/credits/库存流水，捕获 A↔B 互换错绑且不增逐笔 RPC；5) DeliveryHandle 独立续期截止时间，左半续期不误标右半；6) REPLAY_PENDING 完整流转 RESOLVED / ISOLATED(确定性失败与有界 3 次临时失败) / EXPIRED(维护与消费内联到期)；7) 恢复 1s 扫描零全表聚合，最老逾期 LIMIT 1 经 EXPLAIN 确认走 ix_reservation_recovery_kind 无 filesort，DB 预算繁忙立即跳过；8) 异常表查询移入 CONFIRM 并发预算并与 consumed_event 合并为单条 UNION ALL（EXPLAIN 确认 PRIMARY + uk_confirm_exc_identity）；9) 拆分 tx.rollback / tx.outcome.unknown / tx.admission.rejected / rollback.first.impact(29) / rollback.total.impact / quarantine.success / 执行 104 条用例全部通过（0 失败 0 错误）；release JAR 零注入类 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ CampaignConfirmationFaultIsolationTest.java、CampaignQueueTest.java、ReservationRecoveryStageDTest.java、ReconciliationStageETest.java、41-campaign-confirm-replay-lifecycle.sql
 遗留问题 / 下一责任人 / 复核人
 无（待进入阶段 F 完善压测与统计脚本）/ 开发（阶段 F）/ 项目负责人
+```
+
+### 阶段 F（F11～F13）
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+F11-F13 / P1-04、P1-06、P1-11、P1-12 / 开发 / 通过 / 阶段 E 与 9 项评审修补
+提交号 / 配置差异 / 迁移与回退步骤
+Stage F 提交（F11 压测引擎与 CLI 扩展 / F12 复位防污染与配对统计 / F13 构建切换手册与离线单测，阶段完成后统一推送一次）/ 无生产配置变更，保留 Test-CampaignLoad.py 原有全部参数与默认小规模口径，新增 --segmented 与独立调度/预算/统计工具 / 无库表迁移，纯脚本与文档可随时独立回退
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+python -B -m py_compile 与 python -B -m unittest discover -s scripts/ai/tests -v（13/13），另实测 Summarize-LoadPairs.py --historical docs/ai-v91-loadtest-raw.json 与 Prepare-LoadTestStack.py budget / reset --dry-run / 验证 F11 时间分段无重漏(27万请求30窗与非整除窗)、模拟时钟计划数=实发+未发、流式 JSONL、独立 200 QPS 查单与客户端可支付耗时、60/20/20 可复现支付取消自然到期比例且自然到期零调支付取消、分段核账与自然到期独立断言、容量保护守卫；验证 F12 卷/端口/双 Redis 隔离与 7 类第 3.1 节残留污染全部退出码 2 拒绝、超 10,000 占位与重建双倍内存报错、历史 100/150/200 QPS 口径精准还原、线性插值四分位(n-1)*p、缺值不计零、空样本不报 P99、A/A Q3 与 AB/BA 全部判定分支；验证 F13 四版本/6 档位/双配置与观测开销对照协议 / 13/13 离线单测与全部 CLI 实测均通过（0 失败 0 错误）/ 未执行任何实压（按规范留至 H 阶段）/ scripts/ai/campaign_load_engine.py、scripts/ai/Test-CampaignLoad.py、scripts/ai/Prepare-LoadTestStack.py、scripts/ai/Summarize-LoadPairs.py、scripts/ai/tests/test_stage_f_tools.py、docs-2/v92-f13-build-and-switch-playbook.md
+遗留问题 / 下一责任人 / 复核人
+无（待进入阶段 G 执行 G01-G03 全量功能回归与交接冻结）/ 开发（阶段 G）/ 项目负责人
 ```
 
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
