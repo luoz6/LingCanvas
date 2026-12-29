@@ -2,11 +2,15 @@ package com.lingcanvas.ai.creation;
 
 import com.lingcanvas.ai.trade.OutboxInspection;
 import com.lingcanvas.ai.trade.ReconciliationOrders;
+import com.lingcanvas.ai.trade.ReconciliationReservations;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import jakarta.annotation.PreDestroy;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -15,6 +19,8 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -40,13 +46,28 @@ class ReconciliationScanner {
     private final ReconciliationFacts facts;
     private final ReconciliationCases cases;
     private final boolean enabled;
+    private final MeterRegistry meters;
     private final ThreadPoolExecutor worker=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,
             new SynchronousQueue<>(),task -> new Thread(task,"creation-reconciliation"),
             new ThreadPoolExecutor.DiscardPolicy());
 
     ReconciliationScanner(JdbcTemplate db,TransactionTemplate transactions,ReconciliationSources sources,
                           ReconciliationFacts facts,ReconciliationCases cases,
-                          @Value("${AI_RECONCILIATION_ENABLED:false}") boolean enabled) {
+                          boolean enabled) {
+        this(db,transactions,sources,facts,cases,enabled,(MeterRegistry) null);
+    }
+
+    @Autowired
+    ReconciliationScanner(JdbcTemplate db,TransactionTemplate transactions,ReconciliationSources sources,
+                          ReconciliationFacts facts,ReconciliationCases cases,
+                          @Value("${AI_RECONCILIATION_ENABLED:false}") boolean enabled,
+                          ObjectProvider<MeterRegistry> meters) {
+        this(db,transactions,sources,facts,cases,enabled,meters==null ? null : meters.getIfAvailable());
+    }
+
+    ReconciliationScanner(JdbcTemplate db,TransactionTemplate transactions,ReconciliationSources sources,
+                          ReconciliationFacts facts,ReconciliationCases cases,
+                          boolean enabled,MeterRegistry meters) {
         this.db=db;
         tx=new TransactionTemplate(transactions.getTransactionManager());
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -54,7 +75,10 @@ class ReconciliationScanner {
         this.facts=facts;
         this.cases=cases;
         this.enabled=enabled;
+        this.meters=meters;
     }
+
+    boolean isEnabled() { return enabled; }
 
     @Scheduled(fixedDelayString="${ai.reconciliation.tick-ms:5000}")
     void wake() {
@@ -82,15 +106,29 @@ class ReconciliationScanner {
         isolate(source,() -> {
             var lease=claim(source,incremental);
             if (lease==null) return;
+            var sample=meters==null ? null : Timer.start(meters);
+            String outcome="error";
             try {
                 LocalDateTime observedAt=now();
-                commit(lease,reader.apply(lease),observedAt);
+                Page page=reader.apply(lease);
+                commit(lease,page,observedAt);
+                if (meters!=null) {
+                    for (var f : page.findings()) {
+                        meters.counter("ai.reconciliation.findings","kind",f.key().kind().name(),
+                                "status",f.status().name(),"pending",Boolean.toString(f.pending())).increment();
+                    }
+                }
+                outcome="ok";
             } catch (RuntimeException unavailable) {
                 db.update("""
                         UPDATE reconcile_checkpoint SET lease_until=NULL,lease_token=NULL,
                                next_run_at=UTC_TIMESTAMP(3)+INTERVAL 30 SECOND WHERE source=? AND lease_token=?
                         """,source,lease.token());
                 throw unavailable;
+            } finally {
+                if (sample!=null) {
+                    sample.stop(meters.timer("ai.reconciliation.scan.duration","source",source,"outcome",outcome));
+                }
             }
         });
     }
@@ -148,14 +186,26 @@ class ReconciliationScanner {
         var ids=List.copyOf(changed.keySet());
         var peers=index(sources.orders(source==ORDER ? PAY : ORDER,ids),ReconciliationOrders.Fact::orderNo);
         var grants=facts.grants(ids);
+        var reservationIds=ids.stream()
+                .map(id -> source==ORDER ? changed.get(id) : peers.get(id))
+                .filter(Objects::nonNull)
+                .map(ReconciliationOrders.Fact::reservationId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        boolean reservationsChecked=!reservationIds.isEmpty();
+        var reservations=reservationsChecked
+                ? index(sources.reservations(reservationIds),ReconciliationReservations.Fact::reservationId)
+                : Map.<String,ReconciliationReservations.Fact>of();
         var findings=new ArrayList<Finding>();
         LocalDateTime now=now();
         for (var id : ids.stream().sorted().toList()) {
             var order=source==ORDER ? changed.get(id) : peers.get(id);
             var pay=source==PAY ? changed.get(id) : peers.get(id);
-            var mismatch=facts.payment(PAYMENT_MISMATCH,id,order,pay,grants.get(id),now);
+            var res=order==null || order.reservationId()==null ? null : reservations.get(order.reservationId());
+            var mismatch=facts.payment(PAYMENT_MISMATCH,id,order,pay,grants.get(id),res,reservationsChecked,now);
             if (mismatch!=null) findings.add(mismatch);
-            else add(findings,facts.payment(PAID_NO_GRANT,id,order,pay,grants.get(id),now));
+            else add(findings,facts.payment(PAID_NO_GRANT,id,order,pay,grants.get(id),res,reservationsChecked,now));
         }
         Cursor next=null;
         if (page.hasMore()) {
@@ -201,11 +251,22 @@ class ReconciliationScanner {
             var orders=index(sources.orders(ORDER,ids),ReconciliationOrders.Fact::orderNo);
             var pay=index(sources.orders(PAY,ids),ReconciliationOrders.Fact::orderNo);
             var grants=facts.grants(ids);
+            var reservationIds=orders.values().stream()
+                    .map(ReconciliationOrders.Fact::reservationId)
+                    .filter(Objects::nonNull)
+                    .distinct()
+                    .toList();
+            boolean reservationsChecked=!reservationIds.isEmpty();
+            var reservations=reservationsChecked
+                    ? index(sources.reservations(reservationIds),ReconciliationReservations.Fact::reservationId)
+                    : Map.<String,ReconciliationReservations.Fact>of();
             LocalDateTime now=now();
             return check -> {
                 String id=check.key().id();
                 if (!orders.containsKey(id) && !pay.containsKey(id)) return ReconciliationFacts.missing(check.key(),now);
-                return facts.payment(check.key().kind(),id,orders.get(id),pay.get(id),grants.get(id),now);
+                var order=orders.get(id);
+                var res=order==null || order.reservationId()==null ? null : reservations.get(order.reservationId());
+                return facts.payment(check.key().kind(),id,order,pay.get(id),grants.get(id),res,reservationsChecked,now);
             };
         });
         for (var service : ReconciliationSources.Service.values()) {

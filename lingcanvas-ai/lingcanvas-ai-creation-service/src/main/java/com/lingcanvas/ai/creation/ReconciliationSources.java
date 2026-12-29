@@ -2,6 +2,7 @@ package com.lingcanvas.ai.creation;
 
 import com.lingcanvas.ai.trade.OutboxInspection;
 import com.lingcanvas.ai.trade.ReconciliationOrders;
+import com.lingcanvas.ai.trade.ReconciliationReservations;
 import com.lingcanvas.ai.trade.Trade;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -44,6 +45,13 @@ class ReconciliationSources {
         if (ids.isEmpty()) return List.of();
         return required(client.post().uri(base(source)+"/lookup").body(new ReconciliationOrders.Lookup(ids))
                 .retrieve().body(new ParameterizedTypeReference<List<ReconciliationOrders.Fact>>() {}));
+    }
+
+    List<ReconciliationReservations.Fact> reservations(List<String> reservationIds) {
+        if (reservationIds == null || reservationIds.isEmpty()) return List.of();
+        return required(client.post().uri(base(Service.CAMPAIGN)+"/reservations")
+                .body(new ReconciliationReservations.Lookup(reservationIds))
+                .retrieve().body(new ParameterizedTypeReference<List<ReconciliationReservations.Fact>>() {}));
     }
 
     OutboxInspection.Page outbox(Service source,LocalDateTime until,OutboxInspection.Cursor after) {

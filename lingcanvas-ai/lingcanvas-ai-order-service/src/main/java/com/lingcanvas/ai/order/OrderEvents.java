@@ -135,17 +135,28 @@ class OrderEvents {
                 id(no));
     }
 
+    private record LatePaymentAfterClose(String orderNo, String purchaseNo, String reservationId,
+                                         String paymentNo, String channelTradeNo, long amountFen,
+                                         long orderAmountFen, String orderStatus,
+                                         String disposition, boolean allowReopen, boolean allowAutoRefund) {}
+
     void confirm(Confirmed payment, String trace) {
         timed("paid", () -> {
             var row = lock(payment.orderNo());
             if (payment.channelTradeNo() == null || payment.channelTradeNo().isBlank()
                     || payment.channelTradeNo().length()>128) throw new IllegalArgumentException("Invalid trade number");
             id(payment.paymentNo());
-            if ("CLOSED".equals(row.status()) || row.amount()!=payment.amountFen()
+            if ("CLOSED".equals(row.status())) {
+                OrderExceptions.record(db, messages, payment.orderNo(), "PAYMENT_AFTER_CLOSE",
+                        new LatePaymentAfterClose(payment.orderNo(), row.purchase(), row.reservation(),
+                                payment.paymentNo(), payment.channelTradeNo(), payment.amountFen(),
+                                row.amount(), row.status(), "PENDING_RECEIPT_VERIFICATION", false, false));
+                return;
+            }
+            if (row.amount()!=payment.amountFen()
                     || ("PAID".equals(row.status()) && (!payment.paymentNo().equals(row.paymentNo())
                     || !payment.channelTradeNo().equals(row.tradeNo())))) {
-                OrderExceptions.record(db,messages,payment.orderNo(),
-                        "CLOSED".equals(row.status()) ? "PAYMENT_AFTER_CLOSE" : "PAYMENT_MISMATCH",payment);
+                OrderExceptions.record(db,messages,payment.orderNo(),"PAYMENT_MISMATCH",payment);
                 return;
             }
             if ("PAID".equals(row.status())) return;
