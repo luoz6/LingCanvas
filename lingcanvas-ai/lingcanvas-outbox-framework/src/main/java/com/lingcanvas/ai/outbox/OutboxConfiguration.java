@@ -33,10 +33,11 @@ public class OutboxConfiguration {
                             ObjectProvider<OutboxDeadlines> deadlines, ObjectProvider<MeterRegistry> meters,
                             @Value("${ai.outbox.senders:1}") int senders,
                             @Value("${ai.outbox.db-operations:1}") int dbOperations,
-                            @Value("${ai.outbox.purchase-batch:1}") int purchaseBatch) {
+                            @Value("${ai.outbox.purchase-batch:1}") int purchaseBatch,
+                            @Value("${spring.application.name:other}") String applicationName) {
         return new OutboxRelay(jdbc, new TransactionTemplate(manager), transport,
                 deadlines.getIfAvailable(() -> keys -> Map.of()), meters.getIfAvailable(SimpleMeterRegistry::new),
-                senders, dbOperations, purchaseBatch);
+                senders, dbOperations, purchaseBatch, applicationName);
     }
 
     @Bean
@@ -46,7 +47,8 @@ public class OutboxConfiguration {
     }
 
     @Bean
-    OutboxBacklogMetrics outboxBacklogMetrics(JdbcTemplate jdbc, ObjectProvider<MeterRegistry> meters) {
-        return new OutboxBacklogMetrics(jdbc, meters.getIfAvailable(SimpleMeterRegistry::new));
+    OutboxBacklogMetrics outboxBacklogMetrics(JdbcTemplate jdbc, ObjectProvider<MeterRegistry> meters,
+                                              @Value("${spring.application.name:other}") String applicationName) {
+        return new OutboxBacklogMetrics(jdbc, meters.getIfAvailable(SimpleMeterRegistry::new), applicationName);
     }
 }

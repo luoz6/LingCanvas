@@ -142,9 +142,9 @@ public final class TradeMessages {
                 boolean redelivery = message.getDeliveryAttempt() > 1;
                 meters.counter("ai.trade.consume.deliveries", "group", group, "topic", topic,
                         "redelivery", Boolean.toString(redelivery)).increment();
-                long born = message.getBornTimestamp();
-                long ageMs = System.currentTimeMillis() - born;
-                if (born > 0 && ageMs >= 0) {
+                long scheduledOrBorn = message.getDeliveryTimestamp().orElse(message.getBornTimestamp());
+                long ageMs = System.currentTimeMillis() - scheduledOrBorn;
+                if (scheduledOrBorn > 0 && ageMs >= 0) {
                     meters.timer("ai.trade.consume.delivery.age", "group", group, "topic", topic)
                             .record(ageMs, TimeUnit.MILLISECONDS);
                 }

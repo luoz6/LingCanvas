@@ -58,12 +58,23 @@ class OrderExpiry {
 
     // All message handlers already run in the consumer's local transaction.
     void expire(Expire event, String trace) {
-        var due = db.query("""
-                SELECT order_no,amount_fen,expire_at FROM orders
-                 WHERE order_no=? AND status='PENDING_PAYMENT' AND expire_at=? AND expire_at<=UTC_TIMESTAMP(3)
-                 FOR UPDATE
-                """, OrderExpiry::request, id(event.orderNo()), utc(event.expireAt()));
-        if (!due.isEmpty()) begin(due.get(0),trace);
+        var sample = meters == null ? null : Timer.start(meters);
+        String outcome = "error";
+        try {
+            var due = db.query("""
+                    SELECT order_no,amount_fen,expire_at FROM orders
+                     WHERE order_no=? AND status='PENDING_PAYMENT' AND expire_at=? AND expire_at<=UTC_TIMESTAMP(3)
+                     FOR UPDATE
+                    """, OrderExpiry::request, id(event.orderNo()), utc(event.expireAt()));
+            if (!due.isEmpty()) {
+                begin(due.get(0),trace);
+                outcome = "closing";
+            } else {
+                outcome = "noop";
+            }
+        } finally {
+            if (sample != null) sample.stop(meters.timer("ai.order.stage", "stage", "expire", "outcome", outcome));
+        }
     }
 
     private static CloseRequest request(java.sql.ResultSet row, int index) throws java.sql.SQLException {
