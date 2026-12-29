@@ -5,6 +5,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -105,6 +106,46 @@ class OrderController {
             return items;
         } finally {
             if (sample != null) sample.stop(meters.timer("ai.order.stage", "stage", "batch_lookup", "outcome", outcome));
+        }
+    }
+
+    @PostMapping("/internal/orders/batch-lookup-v2")
+    List<BatchOrderItem> batchLookupV2(@RequestBody PurchaseNumbers input) {
+        var sample = meters == null ? null : Timer.start(meters);
+        String outcome = "error";
+        try {
+            var numbers = input == null ? null : input.purchaseNos();
+            if (numbers == null || numbers.isEmpty() || numbers.size() > 64
+                    || numbers.stream().anyMatch(number -> Objects.isNull(number) || !number.isTextual())) {
+                throw new IllegalArgumentException("Invalid purchase numbers");
+            }
+            var ids = numbers.stream().map(number -> id(number.textValue())).distinct().toList();
+            Map<Long, BatchOrderItem> found = new HashMap<>(ids.size() * 2);
+            new NamedParameterJdbcTemplate(db).query("""
+                    SELECT purchase_no,user_id,order_no,status,fulfillment_status,expire_at,amount_fen,credits,reservation_id
+                      FROM orders WHERE purchase_no IN (:ids)
+                    """, Map.of("ids", ids), row -> {
+                var expiry = row.getObject("expire_at", LocalDateTime.class);
+                long purchaseNo = row.getLong("purchase_no");
+                found.put(purchaseNo, new BatchOrderItem(
+                        Long.toString(purchaseNo),
+                        row.getString("user_id"),
+                        BatchOrderItem.FOUND,
+                        new OrderView(
+                                row.getString("order_no"), row.getString("status"), row.getString("fulfillment_status"),
+                                expiry == null ? null : expiry.toInstant(ZoneOffset.UTC),
+                                row.getLong("amount_fen"), row.getLong("credits"), row.getString("reservation_id"))));
+            });
+            var items = new ArrayList<BatchOrderItem>(ids.size());
+            for (long purchaseNo : ids) {
+                var item = found.get(purchaseNo);
+                items.add(item != null ? item
+                        : new BatchOrderItem(Long.toString(purchaseNo), null, BatchOrderItem.NOT_FOUND, null));
+            }
+            outcome = "ok";
+            return items;
+        } finally {
+            if (sample != null) sample.stop(meters.timer("ai.order.stage", "stage", "batch_lookup_v2", "outcome", outcome));
         }
     }
 

@@ -135,4 +135,11 @@ public final class Trade {
             this(orderNo,orderStatus,fulfillmentStatus,expireAt,amountFen,credits,null);
         }
     }
+    public record BatchOrderItem(String purchaseNo,
+                                 @JsonInclude(JsonInclude.Include.NON_NULL) String userId,
+                                 String result,
+                                 @JsonInclude(JsonInclude.Include.NON_NULL) OrderView order) {
+        public static final String FOUND = "FOUND";
+        public static final String NOT_FOUND = "NOT_FOUND";
+    }
 }
