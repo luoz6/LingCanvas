@@ -1,6 +1,6 @@
 # V9.2 秒杀链路整改执行计划
 
-**当前状态**　阶段 A、B（A01～A04、B01～B05）开发与本地功能验证已通过，待进入阶段 C。历史数据仅供对照，A～G 不执行带压测试。
+**当前状态**　阶段 A、B、C（A01～A04、B01～B05、C01～C03）开发与本地功能验证已通过，待进入阶段 D。历史数据仅供对照，A～G 不执行带压测试。
 
 **执行顺序**　开发完成并通过本地功能验证 → 项目负责人推送候选版本 → 独立测试人员集中压测 → 开发按报告修补 → 测试人员复测 → 项目负责人验收。
 
@@ -67,9 +67,9 @@
 
 | 任务 | 实施内容 | 本地完成条件及交付物 |
 |---|---|---|
-| [ ] C01 | 保留开放态快速准入、T1 唯一键及原有预算。对明确重放、冲突和提交不明做有界核验。同键合并，普通限流、售罄和其他准入拒绝不追加通用主库查询 | 保留旧测试，另测开放态 REDIS_MQ。全新键 BUSY、SOLD_OUT 新增幂等核验 SQL 为零。查到持久记录后同摘要回原号、异摘要报冲突。队列满早于 Lua、跨活动或重建后缺映射时，验证原键查单和客户端未知结果处理 |
-| [ ] C02 | 联改 CampaignQueueTasks、result.lua 与 reserve.lua 的释放及重入规则。已受理后拒绝或释放的当前代映射保留，无主 ABORTED 占位解除原映射。核对 guard、双 Redis、围栏和重建，更新规格 | F06、F07 通过。验证重复释放只回补一次、旧投影不删新绑定、原键重试、新键重购和新旧脚本兼容切换。重建仍仅恢复有效预占和已售，历史已受理结果可查。登记新增内存观测项 |
-| [ ] C03 | 在 [CreditsView](../lingcanvas-web/src/views/CreditsView.vue#L518) 核对未知结果时的原键重试、待查记录清理及调价换键 | 模拟丢响应、预查 404、重试遇售罄或调价、原购买稍后可查。未核实前保留原键与查单入口，普通首次明确拒绝不受影响 |
+| [x] C01 | 保留开放态快速准入、T1 唯一键及原有预算。对明确重放、冲突和提交不明做有界核验。同键合并（`PurchaseReplay.verifyAfterRollback` 补齐 `verifyInFlight` 合并与缓存命中），普通限流、售罄和其他准入拒绝不追加通用主库查询 | 保留旧测试，另测开放态 REDIS_MQ（`EntryReplayAndRedisRecoveryTest`）。全新键 BUSY、SOLD_OUT、queueFull 新增幂等核验 SQL 为零。查到持久记录后同摘要回原号、异摘要报冲突，未提交临时占位保 503 不误判最终 409。分开计数重放核验、主动查单与事务内冲突 |
+| [x] C02 | 联改 `CampaignQueueTasks`、`campaign-queue-result.lua`、`campaign-queue-reserve.lua` 与 `campaign-queue-rebuild.lua` 的释放、重入及健康检查规则。已受理持久释放标记 `persistent=true` 并保留当前代 `requests[user:request]`，无主 `ABORTED` 占位条件删除自身映射。核对 guard、双 Redis、围栏和重建，更新 [V8 规格](../docs/ai-v8-campaign-spec.md) | F06、F07 通过。验证重复释放只回补一次、旧投影不删新绑定、原键重试（含缓存过期与售罄后）、新键重购、无主不允许冒充已受理和旧格式兼容。重建仍仅恢复 `RESERVED`/`SOLD`，历史已受理结果可查。登记 `ai.campaign.redis.{holds,requests,users,released.mappings,pending}.max` 内存观测项 |
+| [x] C03 | 在 [CreditsView](../lingcanvas-web/src/views/CreditsView.vue#L518) 修正未知结果（`verifyBeforeRetry=true`）后的原键重试、待查记录清理及调价换键逻辑 | 新增 [uncertainPurchaseRetry.spec.ts](../lingcanvas-web/src/__tests__/uncertainPurchaseRetry.spec.ts)（3/3）及全量前端 17/17（118/118）测试与 `vue-tsc` 通过。验证丢响应 → 预查 404 → 重试遇售罄或调价均保留待查记录、原键与核对入口并有界退避，原购买稍后可查；首次明确拒绝保持原行为 |
 
 ### D　分开首次绑单与终态复查
 
@@ -270,6 +270,30 @@ Stage B 提交（按迁移 / 核心实现 / 测试记录三笔提交）/ 见上�
 独立 Docker MySQL 8.0（含 39 号迁移双跑）+ Redis 7.4.10 运行 LocalEventsBatchClaimTest、OutboxRelayTest、TradeMessagesTest、CampaignConfirmationFaultIsolationTest(F01/F03/F04/F05)、FaultInjectionHarnessTest(F02)、CampaignReservationsTest、PurchaseTimelineObservabilityTest、CampaignQueueTest，及 Replay-Outbox.ps1 语法与 release JAR 审查 / F01(30单第1/17/30过期零回滚、快照/SQL1062二分隔离、32单4坏条预算耗尽与重试隔离)、F02(三点真OS强杀重启)、F03(双实例逆序重叠+不可见窗口续期失败)、F04(断库/死锁/提交丢ACK/语法错不触发拆分风暴)、F05(坏JSON/伪造eventId/重建中混合围栏/未知计数-2/已消费仍排队/隔离→跳过补投→到期优先→在途跳过→人工重放→RESOLVED) 全通过 / LocalEventsBatchClaimTest 3/3、OutboxRelayTest 19/19、TradeMessagesTest 11/11、CampaignConfirmationFaultIsolationTest 11/11、FaultInjectionHarnessTest 4/4、CampaignReservationsTest 19/19、PurchaseTimelineObservabilityTest 1/1、CampaignQueueTest 43/43 全部 0 失败 0 错误；PS 语法 0 错误；release JAR 含 0 注入类 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ LocalEventsBatchClaimTest.java、CampaignConfirmationFaultIsolationTest.java、FaultInjectionHarnessTest.java、39-campaign-confirm-quarantine.sql
 遗留问题 / 下一责任人 / 复核人
 无（G01 的 F01-F05 统一签收待阶段 G 最终回归）/ 开发（阶段 C）/ 项目负责人
+```
+
+### 阶段 C（C01～C03）
+
+**新增观测项登记（无新增配置开关，无表结构变更）**
+
+| 指标名 | 类型与标签 | 用途 |
+|---|---|---|
+| `ai.campaign.replay.coalesced` | Counter (`phase=verify`) | 统计 `verifyAfterRollback` 并发同键合并次数 |
+| `ai.campaign.replay.verifications` | Counter (`trigger`, `outcome`) | 区分 `lua_replay`/`lua_conflict`/`tx_duplicate`/`tx_refusal`/`tx_unknown` 核验结果 |
+| `ai.campaign.lookup.requests` | Counter (`source=cache\|primary`) | 将用户主动查单与重放核验、事务冲突分开计数 |
+| `ai.campaign.redis.{holds,requests,users,released.mappings,pending}.max` | Gauge（无 `campaignId` 标签） | 在巡检中监控单活动 Redis 占位、请求映射与持久释放保留映射峰值占用 |
+
+**Lua 兼容与回退要求**：`campaign-queue-result.lua`、`campaign-queue-reserve.lua`、`campaign-queue-rebuild.lua` 须同步发布与同步回退，禁止只回退单份 Lua 脚本；新脚本识别旧格式（`persistent == nil`），回退至不识别 `persistent=true` 的旧版本前须先切回兼容脚本或按 V8 规格第 5.3 节安全换代重建。
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+C01-C03 / P1-01、P1-02、P1-10 / 开发 / 通过 / 阶段 B
+提交号 / 配置差异 / 迁移与回退步骤
+Stage C 提交（按 C01+C02 后端与 Lua / C03 前端 / 测试与记录三笔提交）/ 无新环境变量、无表结构迁移 / 后端需三份 Lua 同步回退（必要时安全重建）；前端可独立回退；不删除任何持久业务或去重数据
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+独立 Docker MySQL 8.0 + Redis 7.4.10 运行 EntryReplayAndRedisRecoveryTest(3/3)、CampaignQueueTest(43/43)、CampaignReservationsTest(19/19)、PurchaseReplayTest(1/1)；lingcanvas-web 运行 npm test (Vitest) 与 npx vue-tsc --noEmit / 验证开放态 REDIS_MQ 全新键 BUSY/SOLD_OUT/queueFull 零新增核验 SQL、verifyAfterRollback 同键合并、未提交临时占位保 503、持久释放留映射且缓存过期售罄后仍可重放/冲突、无主 ABORTED 清映射可同键重申、迟到投影不删新绑定、旧格式兼容、Redis 丢数据暂停→重建仅恢 RESERVED/SOLD→旧代封禁→历史释放可查、以及 CreditsView 丢响应→预查404→售罄/调价保留原键与核对入口并稍后恢复 / 后端 66/66（1 个 10k 压测跳过）全部通过；前端 17/17 文件（118/118 用例）通过且 vue-tsc 0 错 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ EntryReplayAndRedisRecoveryTest.java、uncertainPurchaseRetry.spec.ts、docs/ai-v8-campaign-spec.md
+遗留问题 / 下一责任人 / 复核人
+无（G01 的 F06、F07 统一签收待阶段 G 最终回归）/ 开发（阶段 D）/ 项目负责人
 ```
 
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
