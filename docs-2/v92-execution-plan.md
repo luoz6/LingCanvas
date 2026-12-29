@@ -347,4 +347,23 @@ Stage E 提交（按 E01 只读对账与迟到款证据 / E02 Outbox 指标与�
 无（G01 的 F09、F10 统一签收待阶段 G 最终回归；Order 发送隔离与热点锁优化待 H 阶段实测数据决定）/ 开发（阶段 F）/ 项目负责人
 ```
 
+### F 阶段前评审修补（9 项 P0/P1/P2 修补）
+
+**保持不变的边界（未做架构级改造）**：正常事务批上限 `32`、重投事务批上限 `4`、批量绑单上限 `64`、`16` 排队计数桶、Redis Lua 快速准入、Redis Pipeline 批量投影、严格落盘配置、`30s` 确认截止时间（`confirm_by`）、以及现有支付/库存事务边界均原样保留。
+
+**新增幂等迁移与配置项**
+- 新增 [41-campaign-confirm-replay-lifecycle.sql](../sql/ai/41-campaign-confirm-replay-lifecycle.sql)（为 `campaign_confirmation_exception` 幂等补齐 `replay_attempts`、`replay_temp_failures`、`last_replay_error`、`last_operator`、`last_operated_at`、`disposition` 并扩展状态约束允许 `EXPIRED`，已在隔离 MySQL 8.0 连续双跑通过）。
+- 新增独立调度周期参数（均为可调初始默认值）：`ai.campaign.queue.metrics-ms=5000`（Redis 监控采样）、`ai.campaign.recovery.overdue-ms=2000`（最老逾期 `LIMIT 1` 查询）、`ai.campaign.recovery.stock-ms=20000`（分类存量聚合）、`ai.campaign.recovery.null-repair-ms=10000`（异常空 `next_check_at` 修复）。
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+Pre-F 1-9 / 评审修补 P0(#1-#4)、P1(#5-#8)、P2(#9) / 开发 / 通过 / 阶段 B-E
+提交号 / 配置差异 / 迁移与回退步骤
+按 P0 容错与对账(#1-#4) / P1 窗口续期、重放闭环、恢复统计与合并查询(#5-#8) / P2 回滚指标拆分(#9) 及文档测试分段提交 / 见上文 4 个独立采样/维护周期初始值，未改任何核心批量/桶数/事务边界 / 41 号迁移幂等可重入，回退应用时保留新增列与异常处置记录，不删任何业务与去重事实
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+独立 Docker MySQL 8.0（含 41 号迁移连续双跑）+ Redis 7.4.10 运行 TradeMessagesTest(11/11)、CampaignConfirmationFaultIsolationTest(17/17)、CampaignQueueTest(44/44)、CampaignReservationsTest(19/19，跳过 1 个 10k 压测)、ReservationRecoveryStageDTest(6/6)、ReconciliationStageETest(3/3)、ReconciliationTest(5/5)，及 mvn package 释放包检查 / 1) 30 单第 1/17/30 条真实 SQL 1062 二分隔离均 <=12 次尝试提交 29 单隔离 1 单，真共享故障 3 个互不重叠子批在 5 次尝试停拆零误隔离；2) Redis 监控 Pipeline 采样独立 5s 调度，采样异常不暂停活动、保留上次指标与时间戳并记录 error；3) 对账显式判空消除 PENDING_PAYMENT/CLOSED 自动拆箱 NPE，单行异常登记 MANUAL 后继续推进游标；4) 批量内存核对 purchaseNo/reservationId/orderNo/userId/amountFen/credits/库存流水，捕获 A↔B 互换错绑且不增逐笔 RPC；5) DeliveryHandle 独立续期截止时间，左半续期不误标右半；6) REPLAY_PENDING 完整流转 RESOLVED / ISOLATED(确定性失败与有界 3 次临时失败) / EXPIRED(维护与消费内联到期)；7) 恢复 1s 扫描零全表聚合，最老逾期 LIMIT 1 经 EXPLAIN 确认走 ix_reservation_recovery_kind 无 filesort，DB 预算繁忙立即跳过；8) 异常表查询移入 CONFIRM 并发预算并与 consumed_event 合并为单条 UNION ALL（EXPLAIN 确认 PRIMARY + uk_confirm_exc_identity）；9) 拆分 tx.rollback / tx.outcome.unknown / tx.admission.rejected / rollback.first.impact(29) / rollback.total.impact / quarantine.success / 执行 104 条用例全部通过（0 失败 0 错误）；release JAR 零注入类 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ CampaignConfirmationFaultIsolationTest.java、CampaignQueueTest.java、ReservationRecoveryStageDTest.java、ReconciliationStageETest.java、41-campaign-confirm-replay-lifecycle.sql
+遗留问题 / 下一责任人 / 复核人
+无（待进入阶段 F 完善压测与统计脚本）/ 开发（阶段 F）/ 项目负责人
+```
+
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
