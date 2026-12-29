@@ -138,6 +138,8 @@ secrets:
     file: ${LC_WEB_CHANNEL_KEY_FILE:?Set the channel private key path}
 
 volumes:
+  campaign-redis-data:
+    name: ${LC_RELEASE_VOLUME_PREFIX}_campaign-redis-data
   canal-cursor:
     name: ${LC_RELEASE_VOLUME_PREFIX}_canal-cursor
   mysql-data:

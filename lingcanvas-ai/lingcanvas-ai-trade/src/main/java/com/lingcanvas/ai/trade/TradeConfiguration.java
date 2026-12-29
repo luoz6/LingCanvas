@@ -16,13 +16,16 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Map;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.jackson.Jackson2ObjectMapperBuilderCustomizer;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.env.Environment;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
@@ -66,6 +69,22 @@ public class TradeConfiguration {
         var registration = new FilterRegistrationBean<>(filter);
         registration.addUrlPatterns("/api/*", "/internal/*");
         return registration;
+    }
+
+    @Bean
+    ApplicationRunner effectiveRuntimeConfigLogger(Environment env) {
+        return args -> LoggerFactory.getLogger(TradeConfiguration.class).info(
+                "Effective AI runtime config service={} env={} hikariMaxPool={} outboxSenders={} outboxDbOps={} outboxBatch={} outboxScanMs={} mqEndpoints={} mockPayment={} reconciliationEnabled={}",
+                env.getProperty("spring.application.name", "unknown"),
+                env.getProperty("AI_ENV", "local"),
+                env.getProperty("spring.datasource.hikari.maximum-pool-size", "default"),
+                env.getProperty("ai.outbox.senders", "1"),
+                env.getProperty("ai.outbox.db-operations", "1"),
+                env.getProperty("ai.outbox.purchase-batch", "1"),
+                env.getProperty("ai.outbox.scan-ms", "2000"),
+                env.getProperty("ai.rocketmq.endpoints", "unset"),
+                env.getProperty("AI_MOCK_PAYMENT", "n/a"),
+                env.getProperty("AI_RECONCILIATION_ENABLED", "n/a"));
     }
 
     @Bean

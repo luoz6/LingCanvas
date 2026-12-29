@@ -18,9 +18,13 @@ import org.apache.rocketmq.client.apis.consumer.PushConsumer;
 import org.apache.rocketmq.client.apis.consumer.SimpleConsumer;
 import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.producer.Producer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** One producer per process. The subscriber owns and closes the returned consumer. */
 public final class RocketTransport implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(RocketTransport.class);
+    private static final int SDK_DEFAULT_PUSH_THREADS = 20;
     private final ClientServiceProvider provider = ClientServiceProvider.loadService();
     private final ClientConfiguration config;
     private final Producer producer;
@@ -92,19 +96,29 @@ public final class RocketTransport implements AutoCloseable {
         return message.build();
     }
 
-    public PushConsumer subscribe(String group, Map<String, FilterExpression> topics,
-                                  MessageListener listener) throws ClientException {
+    public int configuredConsumerThreads(String group) {
         int threads = consumerThreads.applyAsInt(group);
         if (threads < 0) throw new IllegalArgumentException("Invalid RocketMQ consumption thread count for " + group);
+        return threads;
+    }
+
+    public PushConsumer subscribe(String group, Map<String, FilterExpression> topics,
+                                  MessageListener listener) throws ClientException {
+        int threads = configuredConsumerThreads(group);
         var builder = provider.newPushConsumerBuilder().setClientConfiguration(config)
                 .setConsumerGroup(group).setSubscriptionExpressions(topics)
                 .setMessageListener(listener);
         if (threads > 0) builder.setConsumptionThreadCount(threads);
+        LOG.info("Starting RocketMQ PushConsumer group={} topics={} configuredThreads={} effectiveThreads={}",
+                group, topics.keySet(), threads,
+                threads > 0 ? Integer.toString(threads) : SDK_DEFAULT_PUSH_THREADS + " (sdk-default)");
         return builder.build();
     }
 
     public SimpleConsumer simpleSubscribe(String group, Map<String, FilterExpression> topics,
                                           Duration awaitDuration) throws ClientException {
+        LOG.info("Starting RocketMQ SimpleConsumer group={} topics={} awaitSeconds={}",
+                group, topics.keySet(), awaitDuration.toSeconds());
         return provider.newSimpleConsumerBuilder().setClientConfiguration(config)
                 .setConsumerGroup(group).setSubscriptionExpressions(topics)
                 .setAwaitDuration(awaitDuration).build();

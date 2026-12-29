@@ -186,6 +186,18 @@ class CampaignConfirmation {
         this.hook = hook == null ? ConfirmationHook.NOOP : hook;
     }
 
+    static int resolveWorkerCount(int configuredThreads, int perActivity) {
+        if (configuredThreads < 0 || configuredThreads > 16) {
+            throw new IllegalArgumentException("Invalid Campaign confirmation worker thread count: " + configuredThreads);
+        }
+        int workers = configuredThreads > 0 ? configuredThreads : Math.max(2, perActivity);
+        if (configuredThreads > 0 && configuredThreads < perActivity) {
+            LOG.warn("AI_MQ_THREADS_CAMPAIGN_CONFIRM={} is lower than AI_CAMPAIGN_CONFIRM_PER_ACTIVITY={}; effective workers capped at {}",
+                    configuredThreads, perActivity, workers);
+        }
+        return workers;
+    }
+
     @Bean(destroyMethod="close")
     AutoCloseable campaignConfirmationConsumer() throws ClientException {
         SimpleConsumer consumer = messages.transport().simpleSubscribe(
@@ -204,10 +216,11 @@ class CampaignConfirmation {
                 consumer.close();
             }
         };
-        int workers = Math.max(2, config.perActivity());
-        LOG.info("Starting CampaignConfirmation SimpleConsumer workers={} pullSize={} maxBatch={} retryBatch={} maxTxAttempts={} maxSplitDepth={} invisibleSec={}",
-                workers, config.pullSize(), config.maxBatchSize(), config.retryBatchSize(),
-                config.maxTxAttempts(), config.maxSplitDepth(), config.invisibleSeconds());
+        int configuredThreads = messages.transport().configuredConsumerThreads(GROUP);
+        int workers = resolveWorkerCount(configuredThreads, config.perActivity());
+        LOG.info("Starting CampaignConfirmation SimpleConsumer configuredThreads={} effectiveWorkers={} perActivity={} pullSize={} maxBatch={} retryBatch={} maxTxAttempts={} maxSplitDepth={} invisibleSec={}",
+                configuredThreads, workers, config.perActivity(), config.pullSize(), config.maxBatchSize(),
+                config.retryBatchSize(), config.maxTxAttempts(), config.maxSplitDepth(), config.invisibleSeconds());
         return startRunner(channel, workers);
     }
 
