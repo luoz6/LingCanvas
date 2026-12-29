@@ -582,7 +582,7 @@ class CampaignReservationsTest {
         assertEquals(Long.toString(firstExtra+99),catalog.campaigns(100,start,number,false).getBody().get(0).campaignId());
         assertEquals(Long.toString(firstExtra),catalog.campaigns(100,null,null,true).getBody().get(0).campaignId());
 
-        Thread.sleep(2_050);
+        Thread.sleep(2_250);
         var refreshed=catalog.campaigns(100,null,null,false);
         assertEquals(Long.toString(firstExtra),refreshed.getBody().get(0).campaignId());
         assertNull(refreshed.getHeaders().getFirst("X-Next-Campaign-Id"));

@@ -314,8 +314,9 @@ class EntryReplayAndRedisRecoveryTest {
         assertEquals(CampaignQueueRedis.Result.OWNER_MISMATCH,
                 redis.apply(routeA, new CampaignQueueRedis.Projection(res1, "RELEASED", null, null)));
 
-        // Record Redis memory footprint gauges via findOrphans().
+        // Record Redis memory footprint gauges via decoupled sampleRedisFootprints() (findOrphans() is business-only).
         maintenance.findOrphans();
+        maintenance.sampleRedisFootprints();
         assertTrue(meters.get("ai.campaign.redis.released.mappings.max").gauge().value() >= 1.0);
         assertTrue(meters.get("ai.campaign.redis.requests.max").gauge().value() >= 2.0);
 
