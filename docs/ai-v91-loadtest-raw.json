@@ -1,0 +1,891 @@
+{
+  "meta": {
+    "project": "LingCanvas",
+    "mode": "REDIS_MQ",
+    "duration_s": 30,
+    "lookup_qps": 200,
+    "environment": "Windows Docker Desktop (Linux containers), single-host MySQL 8 (innodb_flush_log_at_trx_commit=1), Redis, RocketMQ 5",
+    "note": "包含优化后三轮压测（100 / 150 / 200 QPS）完整原始输出，另附优化前 100 QPS 基线便于前后对比。"
+  },
+  "post_optimization_rounds": [
+    {
+      "label": "优化后第1轮 - 100 QPS",
+      "timestamp_utc": "2026-12-23T03:02:50Z",
+      "command": "python -B scripts/ai/Test-CampaignLoad.py --mode REDIS_MQ --arrival-rate 100 --duration 30 --workers 64 --lookup-qps 200",
+      "campaign_id": "881199185943522789",
+      "http_phase": {
+        "phase": "http",
+        "mode": "REDIS_MQ",
+        "campaign": "881199185943522789",
+        "responses": {
+          "accepted": 2933,
+          "campaign_busy": 22
+        },
+        "sent_requests": 2955,
+        "client_saturated": 45
+      },
+      "summary": {
+        "mode": "REDIS_MQ",
+        "campaign": "881199185943522789",
+        "requests": 3000,
+        "workers": 64,
+        "offered_qps": 100,
+        "offer_duration_s": 30,
+        "sent_requests": 2955,
+        "client_saturated": 45,
+        "accepted": 2933,
+        "gateway_busy": 0,
+        "campaign_busy": 22,
+        "sold_out": 0,
+        "offered_acceptance_ratio": 0.9777,
+        "remaining": 67,
+        "reserved": 2933,
+        "sold": 0,
+        "released": 0,
+        "elapsed_s": 30.05,
+        "responses": {
+          "accepted": 2933,
+          "campaign_busy": 22
+        },
+        "durable_purchases": 2933,
+        "durable_without_202": 0,
+        "queue_rejections": {},
+        "order_states": {
+          "PENDING_PAYMENT": 2933
+        },
+        "mysql_global_row_lock_wait_ms": 54936,
+        "campaign_pool_acquire_mean_ms": 0.004,
+        "campaign_timers": {
+          "pool_acquire": {
+            "count": 9042,
+            "mean_ms": 0.004
+          },
+          "confirm_delivery_age": {
+            "count": 2933,
+            "mean_ms": 59.645
+          },
+          "confirm_activity_wait": {
+            "count": 441,
+            "mean_ms": 0.005
+          },
+          "confirm_transaction": {
+            "count": 441,
+            "mean_ms": 107.602
+          },
+          "confirm_commit": {
+            "count": 441,
+            "mean_ms": 27.045
+          },
+          "confirm_db_permit": {
+            "count": 441,
+            "mean_ms": 0.004
+          },
+          "confirm_stock_transaction": {
+            "count": 441,
+            "mean_ms": 44.832
+          },
+          "relay_claim_db": {
+            "count": 2009,
+            "mean_ms": 13.248
+          },
+          "relay_finish_db": {
+            "count": 953,
+            "mean_ms": 31.758
+          },
+          "relay_claim_permit": {
+            "count": 2009,
+            "mean_ms": 16.824
+          },
+          "relay_finish_permit": {
+            "count": 953,
+            "mean_ms": 12.959
+          },
+          "relay_confirm_publish": {
+            "count": 2933,
+            "mean_ms": 13.506
+          },
+          "relay_create_publish": {
+            "count": 2933,
+            "mean_ms": 13.476
+          }
+        },
+        "trade_event_stages": {
+          "ai-campaign-confirm": {
+            "states": {
+              "SENT": 2933
+            },
+            "errors": {},
+            "retried": 0,
+            "reclaimed": 0,
+            "latency_ms": {
+              "initial_send_recorded": {
+                "samples": 2933,
+                "p50": 138,
+                "p95": 272,
+                "p99": 499
+              },
+              "consume_recorded": {
+                "samples": 2933,
+                "p50": 148,
+                "p95": 331,
+                "p99": 597
+              },
+              "consume_to_business_insert": {
+                "samples": 2933,
+                "p50": 38,
+                "p95": 140,
+                "p99": 196
+              }
+            }
+          },
+          "ai-order-create": {
+            "states": {
+              "SENT": 2933
+            },
+            "errors": {},
+            "retried": 0,
+            "reclaimed": 0,
+            "latency_ms": {
+              "initial_send_recorded": {
+                "samples": 2933,
+                "p50": 157,
+                "p95": 283,
+                "p99": 325
+              },
+              "consume_recorded": {
+                "samples": 2933,
+                "p50": 138,
+                "p95": 308,
+                "p99": 467
+              },
+              "consume_to_business_insert": {
+                "samples": 2933,
+                "p50": 0,
+                "p95": 2,
+                "p99": 10
+              }
+            }
+          }
+        },
+        "live_status_polls": {},
+        "broker_outage": {},
+        "live_terminal_request_at_s": {},
+        "outbox_backlog_peak": 37,
+        "outbox_oldest_ms_peak": 344,
+        "outbox_samples": 22,
+        "confirm_outbox_backlog_peak": 68,
+        "confirm_outbox_oldest_ms_peak": 516,
+        "orders_confirmed": 2933,
+        "order_drain_s": 0.32,
+        "orders_per_second_with_drain": 96.6,
+        "acceptance_p99_ms": 719.9,
+        "rejection_p99_ms": {
+          "gateway_busy": null,
+          "campaign_busy": 1500.3,
+          "sold_out": null
+        },
+        "admission_ms": {
+          "accepted": {
+            "p50": 48.3,
+            "p95": 121.6,
+            "p99": 719.9
+          },
+          "campaign_busy": {
+            "p50": 1182.6,
+            "p95": 1449.0,
+            "p99": 1500.3
+          }
+        },
+        "reservation_ms": {
+          "p50": 188,
+          "p95": 471,
+          "p99": 730
+        },
+        "order_create_ms": {
+          "p50": 338,
+          "p95": 823,
+          "p99": 1265
+        }
+      },
+      "gateway_lookup": {
+        "gateway_202_lookups": 2933,
+        "payable_at_lookup": 2933
+      },
+      "after_terminal_probes": {
+        "phase": "after_terminal_probes",
+        "mode": "REDIS_MQ",
+        "campaign": "881199185943522789",
+        "paid_and_granted": 1,
+        "payment_to_sale_and_grant_s": 15.95,
+        "cancelled": 1,
+        "live_terminal_ms": {},
+        "remaining": 68,
+        "reserved": 2931,
+        "sold": 1,
+        "released": 1
+      }
+    },
+    {
+      "label": "优化后第2轮 - 150 QPS",
+      "timestamp_utc": "2026-12-23T06:14:43Z",
+      "command": "python -B scripts/ai/Test-CampaignLoad.py --mode REDIS_MQ --arrival-rate 150 --duration 30 --workers 96 --lookup-qps 200",
+      "campaign_id": "843863118583482817",
+      "http_phase": {
+        "phase": "http",
+        "mode": "REDIS_MQ",
+        "campaign": "843863118583482817",
+        "responses": {
+          "accepted": 4484,
+          "campaign_busy": 16
+        },
+        "sent_requests": 4500
+      },
+      "summary": {
+        "mode": "REDIS_MQ",
+        "campaign": "843863118583482817",
+        "requests": 4500,
+        "workers": 96,
+        "offered_qps": 150,
+        "offer_duration_s": 30,
+        "sent_requests": 4500,
+        "accepted": 4484,
+        "gateway_busy": 0,
+        "campaign_busy": 16,
+        "sold_out": 0,
+        "offered_acceptance_ratio": 0.9964,
+        "remaining": 16,
+        "reserved": 4484,
+        "sold": 0,
+        "released": 0,
+        "elapsed_s": 30.29,
+        "responses": {
+          "accepted": 4484,
+          "campaign_busy": 16
+        },
+        "durable_purchases": 4484,
+        "durable_without_202": 0,
+        "queue_rejections": {},
+        "order_states": {
+          "PENDING_PAYMENT": 4484
+        },
+        "mysql_global_row_lock_wait_ms": 204202,
+        "campaign_pool_acquire_mean_ms": 0.002,
+        "campaign_timers": {
+          "pool_acquire": {
+            "count": 9524,
+            "mean_ms": 0.002
+          },
+          "confirm_delivery_age": {
+            "count": 4484,
+            "mean_ms": 109.506
+          },
+          "confirm_activity_wait": {
+            "count": 185,
+            "mean_ms": 0.002
+          },
+          "confirm_transaction": {
+            "count": 185,
+            "mean_ms": 303.447
+          },
+          "confirm_commit": {
+            "count": 185,
+            "mean_ms": 27.205
+          },
+          "confirm_db_permit": {
+            "count": 185,
+            "mean_ms": 0.004
+          },
+          "confirm_stock_transaction": {
+            "count": 185,
+            "mean_ms": 147.918
+          },
+          "relay_claim_db": {
+            "count": 1948,
+            "mean_ms": 14.88
+          },
+          "relay_finish_db": {
+            "count": 866,
+            "mean_ms": 34.787
+          },
+          "relay_claim_permit": {
+            "count": 1948,
+            "mean_ms": 18.007
+          },
+          "relay_finish_permit": {
+            "count": 866,
+            "mean_ms": 14.975
+          },
+          "relay_confirm_publish": {
+            "count": 4484,
+            "mean_ms": 12.11
+          },
+          "relay_create_publish": {
+            "count": 4484,
+            "mean_ms": 12.825
+          }
+        },
+        "trade_event_stages": {
+          "ai-campaign-confirm": {
+            "states": {
+              "SENT": 4484
+            },
+            "errors": {},
+            "retried": 0,
+            "reclaimed": 0,
+            "latency_ms": {
+              "initial_send_recorded": {
+                "samples": 4484,
+                "p50": 153,
+                "p95": 295,
+                "p99": 390
+              },
+              "consume_recorded": {
+                "samples": 4484,
+                "p50": 226,
+                "p95": 424,
+                "p99": 533
+              },
+              "consume_to_business_insert": {
+                "samples": 4484,
+                "p50": 140,
+                "p95": 236,
+                "p99": 267
+              }
+            }
+          },
+          "ai-order-create": {
+            "states": {
+              "SENT": 4484
+            },
+            "errors": {},
+            "retried": 0,
+            "reclaimed": 0,
+            "latency_ms": {
+              "initial_send_recorded": {
+                "samples": 4484,
+                "p50": 224,
+                "p95": 331,
+                "p99": 408
+              },
+              "consume_recorded": {
+                "samples": 4484,
+                "p50": 225,
+                "p95": 329,
+                "p99": 387
+              },
+              "consume_to_business_insert": {
+                "samples": 4484,
+                "p50": 0,
+                "p95": 1,
+                "p99": 2
+              }
+            }
+          }
+        },
+        "live_status_polls": {},
+        "broker_outage": {},
+        "live_terminal_request_at_s": {},
+        "outbox_backlog_peak": 35,
+        "outbox_oldest_ms_peak": 394,
+        "outbox_samples": 23,
+        "confirm_outbox_backlog_peak": 36,
+        "confirm_outbox_oldest_ms_peak": 457,
+        "orders_confirmed": 4484,
+        "order_drain_s": 0.41,
+        "orders_per_second_with_drain": 146.08,
+        "acceptance_p99_ms": 425.1,
+        "rejection_p99_ms": {
+          "gateway_busy": null,
+          "campaign_busy": 404.1,
+          "sold_out": null
+        },
+        "admission_ms": {
+          "accepted": {
+            "p50": 108.2,
+            "p95": 283.0,
+            "p99": 425.1
+          },
+          "campaign_busy": {
+            "p50": 350.6,
+            "p95": 404.1,
+            "p99": 404.1
+          }
+        },
+        "reservation_ms": {
+          "p50": 373,
+          "p95": 599,
+          "p99": 717
+        },
+        "order_create_ms": {
+          "p50": 645,
+          "p95": 895,
+          "p99": 1031
+        }
+      },
+      "gateway_lookup": {
+        "gateway_202_lookups": 4484,
+        "payable_at_lookup": 4484
+      },
+      "after_terminal_probes": {
+        "phase": "after_terminal_probes",
+        "mode": "REDIS_MQ",
+        "campaign": "843863118583482817",
+        "paid_and_granted": 1,
+        "payment_to_sale_and_grant_s": 34.22,
+        "cancelled": 1,
+        "live_terminal_ms": {},
+        "remaining": 17,
+        "reserved": 4482,
+        "sold": 1,
+        "released": 1
+      }
+    },
+    {
+      "label": "优化后第3轮 - 200 QPS",
+      "timestamp_utc": "2026-12-23T06:17:18Z",
+      "command": "python -B scripts/ai/Test-CampaignLoad.py --mode REDIS_MQ --arrival-rate 200 --duration 30 --workers 128 --lookup-qps 200",
+      "campaign_id": "862987525930909592",
+      "http_phase": {
+        "phase": "http",
+        "mode": "REDIS_MQ",
+        "campaign": "862987525930909592",
+        "responses": {
+          "accepted": 4779,
+          "campaign_busy": 1220
+        },
+        "sent_requests": 5999,
+        "client_missed_tick": 1
+      },
+      "summary": {
+        "mode": "REDIS_MQ",
+        "campaign": "862987525930909592",
+        "requests": 6000,
+        "workers": 128,
+        "offered_qps": 200,
+        "offer_duration_s": 30,
+        "sent_requests": 5999,
+        "client_missed_tick": 1,
+        "accepted": 4779,
+        "gateway_busy": 0,
+        "campaign_busy": 1220,
+        "sold_out": 0,
+        "offered_acceptance_ratio": 0.7965,
+        "remaining": 1221,
+        "reserved": 4779,
+        "sold": 0,
+        "released": 0,
+        "elapsed_s": 30.48,
+        "responses": {
+          "accepted": 4779,
+          "campaign_busy": 1220
+        },
+        "durable_purchases": 4779,
+        "durable_without_202": 0,
+        "queue_rejections": {},
+        "order_states": {
+          "PENDING_PAYMENT": 4779
+        },
+        "mysql_global_row_lock_wait_ms": 224540,
+        "campaign_pool_acquire_mean_ms": 0.002,
+        "campaign_timers": {
+          "pool_acquire": {
+            "count": 12784,
+            "mean_ms": 0.002
+          },
+          "confirm_delivery_age": {
+            "count": 4779,
+            "mean_ms": 156.629
+          },
+          "confirm_activity_wait": {
+            "count": 173,
+            "mean_ms": 0.002
+          },
+          "confirm_transaction": {
+            "count": 173,
+            "mean_ms": 331.759
+          },
+          "confirm_commit": {
+            "count": 173,
+            "mean_ms": 28.102
+          },
+          "confirm_db_permit": {
+            "count": 173,
+            "mean_ms": 0.003
+          },
+          "confirm_stock_transaction": {
+            "count": 173,
+            "mean_ms": 163.022
+          },
+          "relay_claim_db": {
+            "count": 1925,
+            "mean_ms": 15.409
+          },
+          "relay_finish_db": {
+            "count": 887,
+            "mean_ms": 34.308
+          },
+          "relay_claim_permit": {
+            "count": 1925,
+            "mean_ms": 18.488
+          },
+          "relay_finish_permit": {
+            "count": 887,
+            "mean_ms": 15.28
+          },
+          "relay_confirm_publish": {
+            "count": 4779,
+            "mean_ms": 11.576
+          },
+          "relay_create_publish": {
+            "count": 4779,
+            "mean_ms": 12.261
+          }
+        },
+        "trade_event_stages": {
+          "ai-campaign-confirm": {
+            "states": {
+              "SENT": 4779
+            },
+            "errors": {},
+            "retried": 0,
+            "reclaimed": 0,
+            "latency_ms": {
+              "initial_send_recorded": {
+                "samples": 4779,
+                "p50": 150,
+                "p95": 293,
+                "p99": 363
+              },
+              "consume_recorded": {
+                "samples": 4779,
+                "p50": 267,
+                "p95": 544,
+                "p99": 854
+              },
+              "consume_to_business_insert": {
+                "samples": 4779,
+                "p50": 162,
+                "p95": 234,
+                "p99": 294
+              }
+            }
+          },
+          "ai-order-create": {
+            "states": {
+              "SENT": 4779
+            },
+            "errors": {},
+            "retried": 0,
+            "reclaimed": 0,
+            "latency_ms": {
+              "initial_send_recorded": {
+                "samples": 4779,
+                "p50": 236,
+                "p95": 333,
+                "p99": 370
+              },
+              "consume_recorded": {
+                "samples": 4779,
+                "p50": 242,
+                "p95": 322,
+                "p99": 373
+              },
+              "consume_to_business_insert": {
+                "samples": 4779,
+                "p50": 0,
+                "p95": 1,
+                "p99": 2
+              }
+            }
+          }
+        },
+        "live_status_polls": {},
+        "broker_outage": {},
+        "live_terminal_request_at_s": {},
+        "outbox_backlog_peak": 58,
+        "outbox_oldest_ms_peak": 311,
+        "outbox_samples": 23,
+        "confirm_outbox_backlog_peak": 37,
+        "confirm_outbox_oldest_ms_peak": 450,
+        "orders_confirmed": 4779,
+        "order_drain_s": 0.35,
+        "orders_per_second_with_drain": 154.98,
+        "acceptance_p99_ms": 494.7,
+        "rejection_p99_ms": {
+          "gateway_busy": null,
+          "campaign_busy": 1112.1,
+          "sold_out": null
+        },
+        "admission_ms": {
+          "accepted": {
+            "p50": 240.7,
+            "p95": 417.4,
+            "p99": 494.7
+          },
+          "campaign_busy": {
+            "p50": 773.6,
+            "p95": 1018.0,
+            "p99": 1112.1
+          }
+        },
+        "reservation_ms": {
+          "p50": 427,
+          "p95": 720,
+          "p99": 1013
+        },
+        "order_create_ms": {
+          "p50": 707,
+          "p95": 1006,
+          "p99": 1332
+        }
+      },
+      "gateway_lookup": {
+        "gateway_202_lookups": 4779,
+        "payable_at_lookup": 4779
+      },
+      "after_terminal_probes": {
+        "phase": "after_terminal_probes",
+        "mode": "REDIS_MQ",
+        "campaign": "862987525930909592",
+        "paid_and_granted": 1,
+        "payment_to_sale_and_grant_s": 31.03,
+        "cancelled": 1,
+        "live_terminal_ms": {},
+        "remaining": 1222,
+        "reserved": 4777,
+        "sold": 1,
+        "released": 1
+      }
+    }
+  ],
+  "baseline_before_optimization": {
+    "label": "优化前基线 - 100 QPS",
+    "timestamp_utc": "2026-12-23T02:52:25Z",
+    "command": "python -B scripts/ai/Test-CampaignLoad.py --mode REDIS_MQ --arrival-rate 100 --duration 30 --workers 64 --lookup-qps 200",
+    "campaign_id": "815988074038955168",
+    "http_phase": {
+      "phase": "http",
+      "mode": "REDIS_MQ",
+      "campaign": "815988074038955168",
+      "responses": {
+        "campaign_busy": 1974,
+        "accepted": 269,
+        "admission_unavailable": 439
+      },
+      "sent_requests": 2682,
+      "client_saturated": 318
+    },
+    "summary": {
+      "mode": "REDIS_MQ",
+      "campaign": "815988074038955168",
+      "requests": 3000,
+      "workers": 64,
+      "offered_qps": 100,
+      "offer_duration_s": 30,
+      "sent_requests": 2682,
+      "client_saturated": 318,
+      "accepted": 269,
+      "gateway_busy": 0,
+      "campaign_busy": 1974,
+      "sold_out": 0,
+      "offered_acceptance_ratio": 0.0897,
+      "remaining": 2731,
+      "reserved": 269,
+      "sold": 0,
+      "released": 0,
+      "elapsed_s": 30.07,
+      "responses": {
+        "campaign_busy": 1974,
+        "accepted": 269,
+        "admission_unavailable": 439
+      },
+      "durable_purchases": 269,
+      "durable_without_202": 0,
+      "queue_rejections": {},
+      "order_states": {
+        "PENDING_PAYMENT": 269
+      },
+      "mysql_global_row_lock_wait_ms": 41,
+      "campaign_pool_acquire_mean_ms": 0.002,
+      "campaign_timers": {
+        "pool_acquire": {
+          "count": 6094,
+          "mean_ms": 0.002
+        },
+        "confirm_delivery_age": {
+          "count": 485,
+          "mean_ms": 6528.019
+        },
+        "confirm_activity_wait": {
+          "count": 485,
+          "mean_ms": 121.757
+        },
+        "confirm_transaction": {
+          "count": 356,
+          "mean_ms": 20.985
+        },
+        "confirm_commit": {
+          "count": 269,
+          "mean_ms": 17.407
+        },
+        "confirm_busy": {
+          "count": 75
+        },
+        "confirm_redeliveries": {
+          "count": 129
+        },
+        "confirm_db_permit": {
+          "count": 410,
+          "mean_ms": 54.116
+        },
+        "confirm_stock_transaction": {
+          "count": 269,
+          "mean_ms": 3.86
+        },
+        "relay_claim_db": {
+          "count": 1378,
+          "mean_ms": 8.632
+        },
+        "relay_finish_db": {
+          "count": 495,
+          "mean_ms": 19.666
+        },
+        "relay_claim_permit": {
+          "count": 1378,
+          "mean_ms": 0.008
+        },
+        "relay_finish_permit": {
+          "count": 495,
+          "mean_ms": 0.006
+        },
+        "relay_confirm_publish": {
+          "count": 356,
+          "mean_ms": 10.387
+        },
+        "relay_create_publish": {
+          "count": 269,
+          "mean_ms": 7.799
+        }
+      },
+      "trade_event_stages": {
+        "ai-campaign-confirm": {
+          "states": {
+            "SENT": 269
+          },
+          "errors": {},
+          "retried": 67,
+          "reclaimed": 67,
+          "latency_ms": {
+            "initial_send_recorded": {
+              "samples": 202,
+              "p50": 68,
+              "p95": 200,
+              "p99": 750
+            },
+            "consume_recorded": {
+              "samples": 269,
+              "p50": 6979,
+              "p95": 16938,
+              "p99": 22385
+            },
+            "consume_to_business_insert": {
+              "samples": 269,
+              "p50": 5,
+              "p95": 8,
+              "p99": 13
+            }
+          }
+        },
+        "ai-order-create": {
+          "states": {
+            "SENT": 269
+          },
+          "errors": {},
+          "retried": 0,
+          "reclaimed": 0,
+          "latency_ms": {
+            "initial_send_recorded": {
+              "samples": 269,
+              "p50": 58,
+              "p95": 100,
+              "p99": 122
+            },
+            "consume_recorded": {
+              "samples": 269,
+              "p50": 62,
+              "p95": 110,
+              "p99": 1123
+            },
+            "consume_to_business_insert": {
+              "samples": 269,
+              "p50": 1,
+              "p95": 2,
+              "p99": 54
+            }
+          }
+        }
+      },
+      "live_status_polls": {},
+      "broker_outage": {},
+      "live_terminal_request_at_s": {},
+      "outbox_backlog_peak": 1,
+      "outbox_oldest_ms_peak": 84,
+      "outbox_samples": 25,
+      "confirm_outbox_backlog_peak": 13,
+      "confirm_outbox_oldest_ms_peak": 14389,
+      "orders_confirmed": 269,
+      "order_drain_s": 4.51,
+      "orders_per_second_with_drain": 7.78,
+      "acceptance_p99_ms": 3357.7,
+      "rejection_p99_ms": {
+        "gateway_busy": null,
+        "campaign_busy": 3684.4,
+        "sold_out": null
+      },
+      "admission_ms": {
+        "campaign_busy": {
+          "p50": 110.0,
+          "p95": 582.1,
+          "p99": 3684.4
+        },
+        "accepted": {
+          "p50": 217.9,
+          "p95": 374.9,
+          "p99": 3357.7
+        },
+        "admission_unavailable": {
+          "p50": 55.7,
+          "p95": 107.3,
+          "p99": 187.0
+        }
+      },
+      "reservation_ms": {
+        "p50": 6985,
+        "p95": 16947,
+        "p99": 22392
+      },
+      "order_create_ms": {
+        "p50": 7042,
+        "p95": 17006,
+        "p99": 22443
+      }
+    },
+    "gateway_lookup": {
+      "gateway_202_lookups": 269,
+      "payable_at_lookup": 269
+    },
+    "after_terminal_probes": {
+      "phase": "after_terminal_probes",
+      "mode": "REDIS_MQ",
+      "campaign": "815988074038955168",
+      "paid_and_granted": 1,
+      "payment_to_sale_and_grant_s": 2.67,
+      "cancelled": 1,
+      "live_terminal_ms": {},
+      "remaining": 2732,
+      "reserved": 267,
+      "sold": 1,
+      "released": 1
+    }
+  }
+}
