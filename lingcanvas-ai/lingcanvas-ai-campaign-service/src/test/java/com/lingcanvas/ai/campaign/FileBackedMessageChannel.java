@@ -34,7 +34,12 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules();
     private static final ConcurrentHashMap<Path, Object> JVM_LOCKS = new ConcurrentHashMap<>();
 
-    record SeedMessage(String eventId, String topic, String bizId, String payload, long bornTimestamp) {}
+    record SeedMessage(String eventId, String topic, String bizId, String payload, long bornTimestamp,
+                       int initialDeliveryAttempt, Map<String, String> properties) {
+        SeedMessage(String eventId, String topic, String bizId, String payload, long bornTimestamp) {
+            this(eventId, topic, bizId, payload, bornTimestamp, 0, Map.of());
+        }
+    }
 
     record StoredMessage(
             String eventId,
@@ -46,7 +51,8 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
             long invisibleUntilMs,
             boolean acked,
             long ackedByPid,
-            String ackedAtUtc
+            String ackedAtUtc,
+            Map<String, String> properties
     ) {}
 
     record DeliveryAudit(String kind, long pid, String eventId, int attempt, String timestampUtc) {}
@@ -76,6 +82,7 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
     private final Path auditFile;
     private final long invisibleMs;
     private final long ownerPid;
+    private volatile boolean failRenewal;
     private volatile boolean closed;
 
     FileBackedMessageChannel(Path dir, long invisibleMs) throws IOException {
@@ -88,16 +95,33 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
         this.ownerPid = ProcessHandle.current().pid();
     }
 
+    void setFailRenewal(boolean failRenewal) { this.failRenewal = failRenewal; }
+
     static void seed(Path dir, List<SeedMessage> items) throws IOException {
         Files.createDirectories(dir);
         var stored = new ArrayList<StoredMessage>(items.size());
         for (var item : items) {
             stored.add(new StoredMessage(
                     item.eventId(), item.topic(), item.bizId(), item.payload(),
-                    item.bornTimestamp(), 0, 0L, false, 0L, null));
+                    item.bornTimestamp(), item.initialDeliveryAttempt(), 0L, false, 0L, null,
+                    item.properties() == null ? Map.of() : Map.copyOf(item.properties())));
         }
         Path state = dir.resolve("queue-state.json");
         writeAtomically(state, JSON.writerWithDefaultPrettyPrinter().writeValueAsBytes(stored));
+    }
+
+    void appendSeeds(List<SeedMessage> extra) throws IOException {
+        withLock(() -> {
+            var items = readState();
+            for (var item : extra) {
+                items.add(new StoredMessage(
+                        item.eventId(), item.topic(), item.bizId(), item.payload(),
+                        item.bornTimestamp(), item.initialDeliveryAttempt(), 0L, false, 0L, null,
+                        item.properties() == null ? Map.of() : Map.copyOf(item.properties())));
+            }
+            writeState(items);
+            return null;
+        });
     }
 
     @Override
@@ -117,7 +141,8 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
                         long until = now + invisibleMs;
                         var updated = new StoredMessage(
                                 item.eventId(), item.topic(), item.bizId(), item.payload(),
-                                item.bornTimestamp(), attempt, until, false, 0L, null);
+                                item.bornTimestamp(), attempt, until, false, 0L, null,
+                                item.properties() == null ? Map.of() : item.properties());
                         items.set(i, updated);
                         leased.add(new FileMessageView(updated));
                         audits.add(new DeliveryAudit("DELIVER", ownerPid, item.eventId(), attempt, Instant.now().toString()));
@@ -152,7 +177,8 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
                         items.set(i, new StoredMessage(
                                 item.eventId(), item.topic(), item.bizId(), item.payload(),
                                 item.bornTimestamp(), item.deliveryAttempt(), item.invisibleUntilMs(),
-                                true, ownerPid, Instant.now().toString()));
+                                true, ownerPid, Instant.now().toString(),
+                                item.properties() == null ? Map.of() : item.properties()));
                         mutated = true;
                         break;
                     }
@@ -161,6 +187,35 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
                     writeState(items);
                     appendAudit(List.of(new DeliveryAudit("ACK", ownerPid, eventId, view.getDeliveryAttempt(), Instant.now().toString())));
                 }
+                return null;
+            });
+            return CompletableFuture.completedFuture(null);
+        } catch (IOException io) {
+            return CompletableFuture.failedFuture(io);
+        }
+    }
+
+    @Override
+    public CompletableFuture<Void> changeInvisibleDurationAsync(MessageView view, Duration invisibleDuration) {
+        if (failRenewal) {
+            return CompletableFuture.failedFuture(new IOException("Simulated invisible window renewal failure"));
+        }
+        String eventId = view.getMessageId().toString();
+        try {
+            withLock(() -> {
+                var items = readState();
+                long until = System.currentTimeMillis() + invisibleDuration.toMillis();
+                for (int i = 0; i < items.size(); i++) {
+                    var item = items.get(i);
+                    if (item.eventId().equals(eventId) && !item.acked()) {
+                        items.set(i, new StoredMessage(
+                                item.eventId(), item.topic(), item.bizId(), item.payload(),
+                                item.bornTimestamp(), item.deliveryAttempt(), until, false, 0L, null,
+                                item.properties() == null ? Map.of() : item.properties()));
+                        break;
+                    }
+                }
+                writeState(items);
                 return null;
             });
             return CompletableFuture.completedFuture(null);
@@ -254,7 +309,7 @@ final class FileBackedMessageChannel implements CampaignConfirmation.MessageChan
         @Override public MessageId getMessageId() { return id; }
         @Override public String getTopic() { return stored.topic(); }
         @Override public ByteBuffer getBody() { return ByteBuffer.wrap(stored.payload().getBytes(StandardCharsets.UTF_8)); }
-        @Override public Map<String, String> getProperties() { return Map.of(); }
+        @Override public Map<String, String> getProperties() { return stored.properties() == null ? Map.of() : stored.properties(); }
         @Override public Optional<String> getTag() { return Optional.empty(); }
         @Override public Collection<String> getKeys() { return List.of(stored.bizId()); }
         @Override public Optional<String> getMessageGroup() { return Optional.empty(); }

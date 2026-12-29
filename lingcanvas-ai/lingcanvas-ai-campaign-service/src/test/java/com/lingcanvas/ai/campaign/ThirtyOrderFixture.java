@@ -73,15 +73,24 @@ final class ThirtyOrderFixture implements AutoCloseable {
     private final StringRedisTemplate redisTemplate;
     private final CampaignRuntime runtime;
     private final CampaignRuntime.Route route;
-    private final List<AcceptedOrder> orders = new ArrayList<>(ORDER_COUNT);
+    private final List<AcceptedOrder> orders = new ArrayList<>();
+    private final PurchaseController purchases;
+    private final PurchaseController.Purchase quote;
+    private final CampaignQueueRedis redis;
+    private final CampaignQueueTasks tasks;
+    private final CampaignDbBudget budget;
+    private final CampaignPressure pressure;
+    private final ObjectMapper json;
+    private final com.lingcanvas.ai.outbox.LocalEvents events;
+    private final CampaignReservations reservations;
 
-    private ThirtyOrderFixture(int mysqlPort, String mysqlPassword, int redisPort, int stock) {
+    private ThirtyOrderFixture(int mysqlPort, String mysqlPassword, int redisPort, int stock, int initialOrders) {
         var pool = new HikariConfig();
         pool.setJdbcUrl("jdbc:mysql://127.0.0.1:" + mysqlPort
                 + "/ai_campaign_db?connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&allowPublicKeyRetrieval=true&useSSL=false");
         pool.setUsername("task_test");
         pool.setPassword(mysqlPassword);
-        pool.setMaximumPoolSize(8);
+        pool.setMaximumPoolSize(16);
         this.source = new HikariDataSource(pool);
         this.db = new JdbcTemplate(source);
         this.tx = new TransactionTemplate(new DataSourceTransactionManager(source));
@@ -89,18 +98,19 @@ final class ThirtyOrderFixture implements AutoCloseable {
         this.redisConnection.afterPropertiesSet();
         this.redisTemplate = new StringRedisTemplate(redisConnection);
 
-        var json = new ObjectMapper().findAndRegisterModules();
-        var budget = new CampaignDbBudget(meters, 16, 2, 2, 500);
-        var pressure = new CampaignPressure(db, budget, meters, tx, 2_000, 1);
+        this.json = new ObjectMapper().findAndRegisterModules();
+        this.budget = new CampaignDbBudget(meters, 16, 2, 2, 500);
+        this.pressure = new CampaignPressure(db, budget, meters, tx, 2_000, 1);
         this.runtime = new CampaignRuntime(db, meters, 500, 30, pressure);
-        var redis = new CampaignQueueRedis(redisTemplate, meters, redisEnv, 100_000, 2_000, 2_000);
-        var tasks = new CampaignQueueTasks(db, tx, budget, redis, runtime, meters,
+        this.redis = new CampaignQueueRedis(redisTemplate, meters, redisEnv, 100_000, 2_000, 2_000);
+        this.tasks = new CampaignQueueTasks(db, tx, budget, redis, runtime, meters,
                 mock(org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler.class), 2, 32, 8);
         var queue = new CampaignQueue(db, redis, tasks, "local", true);
         var warmup = new CampaignQueueWarmup(db, tx, budget, runtime, queue, redis, "test-ops");
-        var events = CampaignOutboxFixture.create(db, json, tx);
-        var purchases = new PurchaseController(db, tx, events, json, mock(CampaignOrders.class),
-                new CampaignReservations(db), mock(CampaignAdmission.class),
+        this.events = CampaignOutboxFixture.create(db, json, tx);
+        this.reservations = new CampaignReservations(db);
+        this.purchases = new PurchaseController(db, tx, events, json, mock(CampaignOrders.class),
+                reservations, mock(CampaignAdmission.class),
                 new PurchaseReplay(db, meters, budget, 500, 300, 1), meters, budget, runtime, queue);
 
         db.update("INSERT INTO credit_package(package_id,price_fen,credits,status) VALUES (?,100,20,'ACTIVE')", product);
@@ -112,27 +122,64 @@ final class ThirtyOrderFixture implements AutoCloseable {
         this.route = runtime.read(campaign);
         assertTrue(route.open(), "ThirtyOrderFixture campaign did not open in REDIS_MQ mode");
 
-        var quote = new PurchaseController.Purchase("SECKILL", Long.toString(product), Long.toString(campaign), 1L, 45L);
-        for (int i = 1; i <= ORDER_COUNT; i++) {
-            long uid = id(newId());
-            String reqId = "f30-ord-" + i;
-            var accepted = purchases.submit(uid, reqId, quote);
-            String resId = db.queryForObject("SELECT reservation_id FROM campaign_intent WHERE purchase_no=?",
-                    String.class, id(accepted.purchaseNo()));
-            orders.add(new AcceptedOrder(i, uid, reqId, accepted.purchaseNo(), resId));
+        this.quote = new PurchaseController.Purchase("SECKILL", Long.toString(product), Long.toString(campaign), 1L, 45L);
+        for (int i = 1; i <= initialOrders; i++) {
+            submitAdditional("f30-ord-" + i);
         }
     }
 
     static ThirtyOrderFixture create(int mysqlPort, String mysqlPassword, int redisPort) {
-        return new ThirtyOrderFixture(mysqlPort, mysqlPassword, redisPort, ORDER_COUNT);
+        return new ThirtyOrderFixture(mysqlPort, mysqlPassword, redisPort, ORDER_COUNT, ORDER_COUNT);
+    }
+
+    static ThirtyOrderFixture create(int mysqlPort, String mysqlPassword, int redisPort, int stock, int initialOrders) {
+        return new ThirtyOrderFixture(mysqlPort, mysqlPassword, redisPort, stock, initialOrders);
+    }
+
+    AcceptedOrder submitAdditional(String requestId) {
+        long uid = id(newId());
+        var accepted = purchases.submit(uid, requestId, quote);
+        String resId = db.queryForObject("SELECT reservation_id FROM campaign_intent WHERE purchase_no=?",
+                String.class, id(accepted.purchaseNo()));
+        var order = new AcceptedOrder(orders.size() + 1, uid, requestId, accepted.purchaseNo(), resId);
+        orders.add(order);
+        return order;
     }
 
     long campaignId() { return campaign; }
+    long productId() { return product; }
     long epoch() { return route.epoch(); }
     String redisEnv() { return redisEnv; }
     JdbcTemplate db() { return db; }
     TransactionTemplate tx() { return tx; }
+    ObjectMapper json() { return json; }
+    CampaignRuntime runtime() { return runtime; }
+    CampaignQueueRedis redis() { return redis; }
+    CampaignQueueTasks tasks() { return tasks; }
+    CampaignDbBudget budget() { return budget; }
+    CampaignReservations reservations() { return reservations; }
+    com.lingcanvas.ai.outbox.LocalEvents events() { return events; }
+    SimpleMeterRegistry meters() { return meters; }
     List<AcceptedOrder> orders() { return List.copyOf(orders); }
+
+    FileBackedMessageChannel.SeedMessage loadConfirmEvent(AcceptedOrder order) {
+        return loadConfirmEvent(order, 0, java.util.Map.of());
+    }
+
+    FileBackedMessageChannel.SeedMessage loadConfirmEvent(AcceptedOrder order, int initialAttempt, java.util.Map<String, String> props) {
+        var row = db.queryForMap("""
+                SELECT event_id, topic, biz_id, payload
+                  FROM outbox_event WHERE topic=? AND biz_id=?
+                """, CAMPAIGN_CONFIRM, order.purchaseNo());
+        return new FileBackedMessageChannel.SeedMessage(
+                (String) row.get("event_id"),
+                (String) row.get("topic"),
+                (String) row.get("biz_id"),
+                (String) row.get("payload"),
+                System.currentTimeMillis() - 10,
+                initialAttempt,
+                props);
+    }
 
     List<FileBackedMessageChannel.SeedMessage> loadConfirmEvents() {
         long born = System.currentTimeMillis() - 10;
@@ -227,6 +274,7 @@ final class ThirtyOrderFixture implements AutoCloseable {
     @Override
     public void close() {
         try {
+            db.update("DELETE FROM campaign_confirmation_exception WHERE campaign_id=? OR consumer_group=?", campaign, CampaignConfirmation.GROUP);
             db.update("""
                     DELETE c FROM consumed_event c
                       JOIN outbox_event e ON e.event_id=c.event_id

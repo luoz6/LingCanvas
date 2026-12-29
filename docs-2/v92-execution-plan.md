@@ -1,6 +1,6 @@
 # V9.2 秒杀链路整改执行计划
 
-**当前状态**　阶段 A（A01～A04）开发与本地功能验证已通过，待进入阶段 B。历史数据仅供对照，A～G 不执行带压测试。
+**当前状态**　阶段 A、B（A01～A04、B01～B05）开发与本地功能验证已通过，待进入阶段 C。历史数据仅供对照，A～G 不执行带压测试。
 
 **执行顺序**　开发完成并通过本地功能验证 → 项目负责人推送候选版本 → 独立测试人员集中压测 → 开发按报告修补 → 测试人员复测 → 项目负责人验收。
 
@@ -53,11 +53,11 @@
 
 | 任务 | 实施内容 | 本地完成条件及交付物 |
 |---|---|---|
-| [ ] B01 | 拉取上限和正常事务上限均为 32。先区分首次与重试，再按活动、代次分组。拉取侧按接收顺序，可参考消息出生时间，锁内以数据库 confirm_by 裁决 | 保持 runtime → intent 锁顺序，先核对身份和终态，再对排队项应用围栏。重建中终态可幂等完成，受围栏保护的排队项不误记已消费。单笔与批量业务结果一致 |
-| [ ] B02 | 去重、库存、配额、预占、流水、凭证、投影、Outbox 和名额归还留在同一事务。按事件号维护 JDBC 结果映射 | 真实 MySQL 和项目驱动验证全新、全重复、混合、逆序重叠。对返回长度异常、未知计数或无法证明重复的零行结果回滚核实。已消费却仍排队必须告警。验证前不全局开启批量改写 |
-| [ ] B03 | 按方案第 4.2 节区分业务拒绝、约束冲突、锁冲突和结果未知。只有确认回滚、数据库健康且能归因到单条数据时才拆失败组 | 32 条最多拆 5 层，每个原始组初试预算 12 次事务尝试，包含子批、降级和锁重试。锁冲突最多 3 次总尝试，释放许可后退避。验证提交异常不盲拆、约束异常不一律拆、共享故障不放大 |
-| [ ] B04 | Broker 投递次数大于 1 或标明补投、重放的项独立分组，上限初设 4，可降至 1。保留原事件号，协调新旧投递。追踪 15 秒不可见窗口与受理后 30 秒确认截止时间 | 预算不足停止开新事务，只 ACK 已提交或可靠隔离项。已提交后 ACK 失败不重做，未解决项留待重投或到期裁决。验证补投次数为 1、部分 ACK、续期失败和新单持续进入时的公平性 |
-| [ ] B05 | 按方案第 4.4 节新增消费异常表、兼容迁移和状态审计。消费组与可信事件键或消息摘要键联合唯一。联动 replayConfirmation、消费端和 [Replay-Outbox](../scripts/ai/Replay-Outbox.ps1) | 可靠隔离后才可按异常完成 ACK。隔离事件停止自动补投，人工重放期间防重复安排，到期裁决不受阻。未验证的事件号不能封禁正常事件。验证隔离落库失败、在途副本和处理后重放，交付 F01～F05 证据 |
+| [x] B01 | 拉取上限和正常事务上限均为 32。先区分首次与重试，再按活动、代次分组。拉取侧按接收顺序，可参考消息出生时间，锁内以数据库 confirm_by 裁决 | 保持 runtime → intent 锁顺序，先核对身份和终态，再对排队项应用围栏。重建中终态可幂等完成，受围栏保护的排队项不误记已消费。单笔与批量业务结果一致 |
+| [x] B02 | 去重、库存、配额、预占、流水、凭证、投影、Outbox 和名额归还留在同一事务。按事件号维护 JDBC 结果映射 | 真实 MySQL 和项目驱动验证全新、全重复、混合、逆序重叠（`LocalEventsBatchClaimTest`）。对返回长度异常、未知计数或无法证明重复的零行结果回滚核实。已消费却仍排队告警并隔离。保持现有 JDBC 驱动配置 |
+| [x] B03 | 按方案第 4.2 节区分业务拒绝、约束冲突、锁冲突和结果未知。只有确认回滚、数据库健康且能归因到单条数据时才拆失败组 | 32 条最多拆 5 层，每个原始组共享 12 次事务尝试预算（含子批、降级和锁重试）。锁冲突最多 3 次总尝试，释放许可后 15～60ms 随机退避。验证提交异常不盲拆、约束异常不一律拆、共享故障不放大（`ConfirmationFailureClassifier` + `CampaignConfirmationFaultIsolationTest`） |
+| [x] B04 | Broker 投递次数大于 1 或标明补投、重放（`ai.delivery.source=replay`）的项独立分组，上限初设 4，可降至 1。保留原事件号，协调新旧投递。追踪 15 秒不可见窗口与受理后 30 秒确认截止时间 | 预算不足停止开新事务，只 ACK 已提交或可靠隔离项。已提交后 ACK 失败不重做，未解决项留待重投或到期裁决。验证补投标识、部分 ACK、续期失败和新单持续进入时的公平性 |
+| [x] B05 | 按方案第 4.4 节新增消费异常表（`39-campaign-confirm-quarantine.sql`）、兼容迁移和状态审计。消费组与可信事件键或消息摘要键联合唯一。联动 `replayConfirmation`、消费端和 [Replay-Outbox](../scripts/ai/Replay-Outbox.ps1) | 可靠 `ISOLATED` 落库后才可按异常完成 ACK（`OPEN` 与落库失败均不 ACK）。隔离事件停止自动补投，人工重放 `ISOLATED → REPLAY_PENDING → RESOLVED` 期间防重复安排，到期裁决不受阻。未验证事件号写入 `message:*` 不封禁正常事件。交付 F01～F05 证据 |
 
 **B 阶段验收示例**　30 条中第 17 条过期时，直接裁决该条。若在事务执行中才发现第 17 条数据异常，首个 30 条事务可能整体回滚。此时记录首次受牵连的 29 条，随后只拆失败部分。在依赖健康且期限充足时，另外 29 条各成功一次。已提交子批即使再次收到消息，也不能再次扣库。整库失联时停止拆分，保留恢复证据。
 
@@ -243,6 +243,33 @@ Stage A 提交 / CampaignConfirmation 仅增加包级 ConfirmationHook(默认 NO
 真实 MySQL 8.0 + Redis 运行 FaultInjectionHarnessTest（独立 OS 子 JVM ProcessBuilder + destroyForcibly() 强制终止 + 重启）及 mvn package release JAR 审查 / 30 单 REDIS_MQ 夹具在 BEFORE_COMMIT(回滚 30)、AFTER_COMMIT_BEFORE_ACK(全提交 0 ACK 重投去重)、AFTER_PARTIAL_ACK(10 ACK / 20 未 ACK 重投去重) 三点强制杀进程并重启后账本守恒、投递日志与注入点 JSON 完整；发布包零注入类 / FaultInjectionHarnessTest 4/4 通过；jar tf lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar 零匹配 FaultInjection/IsolatedFault/ThirtyOrder/FileBackedMessage/Chaos / 无 / FaultInjectionHarnessTest.java、IsolatedFaultWorkerMain.java、ThirtyOrderFixture.java、FileBackedMessageChannel.java
 遗留问题 / 下一责任人 / 复核人
 无 / 开发（阶段 B）/ 项目负责人
+```
+
+### 阶段 B（B01～B05）
+
+**新增配置登记**
+
+| 配置项 | 默认值 | 允许范围 | 切换与回退动作 |
+|---|---:|---|---|
+| `AI_CAMPAIGN_CONFIRM_PULL_SIZE` | `32` | `1..32` | 环境变量重启生效；可独立调低而不影响表结构 |
+| `AI_CAMPAIGN_CONFIRM_MAX_BATCH` | `32` | `1..32` | 支持 H02 分档（32/24/16/8/4/1）；设为 `1` 可立即回退至单条事务路径 |
+| `AI_CAMPAIGN_CONFIRM_RETRY_BATCH` | `4` | `1..8` | 重试/补投独立小批上限；设为 `1` 强制重试逐条执行 |
+| `AI_CAMPAIGN_CONFIRM_MAX_TX_ATTEMPTS` | `12` | `3..32` | 原始事务组共享尝试上限（含首试、二分、降级、锁重试） |
+| `AI_CAMPAIGN_CONFIRM_MAX_SPLIT_DEPTH` | `5` | `0..5` | 失败子批最大二分深度；设为 `0` 关闭二分拆分 |
+| `AI_CAMPAIGN_CONFIRM_INVISIBLE_SECONDS` | `15` | `1..60` | 拉取及续期不可见窗口秒数；绝不延长业务 `confirm_by` |
+| `ai.campaign.confirm.quarantine-owner` | `campaign-ops-quarantine` | 字符串 | 留空时异常只登记 `OPEN` 不允许按隔离 ACK，保留 Broker 重试/DLQ |
+
+**兼容迁移与回退**：新增 [39-campaign-confirm-quarantine.sql](../sql/ai/39-campaign-confirm-quarantine.sql) 仅创建独立表 `ai_campaign_db.campaign_confirmation_exception`（`CREATE TABLE IF NOT EXISTS`），已在隔离 MySQL 8.0 连续执行两次验证幂等。回退应用版本时保留该表及已有 `consumed_event`、`outbox_event`、`campaign_intent` 事实记录，禁止删表或删去重数据。
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+B01-B05 / P0-01、P0-02、P0-03、P0-04、P1-03、P1-04、P2-01、P2-02 / 开发 / 通过 / 阶段 A
+提交号 / 配置差异 / 迁移与回退步骤
+Stage B 提交（按迁移 / 核心实现 / 测试记录三笔提交）/ 见上表新增配置默认值，未修改 JDBC 批量改写开关 / 39-campaign-confirm-quarantine.sql 幂等可重入；可将 AI_CAMPAIGN_CONFIRM_MAX_BATCH=1 切回单条或按提交独立回退代码，回退不删任何业务与去重记录
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+独立 Docker MySQL 8.0（含 39 号迁移双跑）+ Redis 7.4.10 运行 LocalEventsBatchClaimTest、OutboxRelayTest、TradeMessagesTest、CampaignConfirmationFaultIsolationTest(F01/F03/F04/F05)、FaultInjectionHarnessTest(F02)、CampaignReservationsTest、PurchaseTimelineObservabilityTest、CampaignQueueTest，及 Replay-Outbox.ps1 语法与 release JAR 审查 / F01(30单第1/17/30过期零回滚、快照/SQL1062二分隔离、32单4坏条预算耗尽与重试隔离)、F02(三点真OS强杀重启)、F03(双实例逆序重叠+不可见窗口续期失败)、F04(断库/死锁/提交丢ACK/语法错不触发拆分风暴)、F05(坏JSON/伪造eventId/重建中混合围栏/未知计数-2/已消费仍排队/隔离→跳过补投→到期优先→在途跳过→人工重放→RESOLVED) 全通过 / LocalEventsBatchClaimTest 3/3、OutboxRelayTest 19/19、TradeMessagesTest 11/11、CampaignConfirmationFaultIsolationTest 11/11、FaultInjectionHarnessTest 4/4、CampaignReservationsTest 19/19、PurchaseTimelineObservabilityTest 1/1、CampaignQueueTest 43/43 全部 0 失败 0 错误；PS 语法 0 错误；release JAR 含 0 注入类 / 仅跳过需 AI_CAMPAIGN_LOAD_TEST=true 的 10k 压测用例（留至 H 阶段）/ LocalEventsBatchClaimTest.java、CampaignConfirmationFaultIsolationTest.java、FaultInjectionHarnessTest.java、39-campaign-confirm-quarantine.sql
+遗留问题 / 下一责任人 / 复核人
+无（G01 的 F01-F05 统一签收待阶段 G 最终回归）/ 开发（阶段 C）/ 项目负责人
 ```
 
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
