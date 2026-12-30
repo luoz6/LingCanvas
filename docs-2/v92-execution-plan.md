@@ -1,6 +1,6 @@
 # V9.2 秒杀链路整改执行计划
 
-**当前状态**　**待外测**（阶段 A～G 全部开发、9 项评审修补与本地全量功能回归已通过并冻结推送，见 [G02-G03 外测交接包](v92-g02-qa-handoff.md)；等待独立测试人员拉取远端版本完成 G03 接收冒烟并执行 H 阶段集中压测，收到外测报告前不宣告整改完成或性能提升）。历史数据仅供对照，A～G 未执行任何带压测试。
+**当前状态**　**待外测（已完成 Pre-H 外测前审查修补）**（阶段 A～G 全部开发、9 项评审修补、本地全量功能回归，以及针对独立审查报告 [v92-preload-review.md](v92-preload-review.md) 的制品/隔离栈/压测与核账工具修补均已通过并冻结推送，见 [G02-G03 外测交接包](v92-g02-qa-handoff.md)；等待独立测试人员拉取远端版本完成 G03 真实 RocketMQ 冒烟并执行 H 阶段集中压测，收到外测报告前不宣告整改完成或性能提升）。历史数据仅供对照，A～G 与 Pre-H 未执行任何带压测试。
 
 **执行顺序**　开发完成并通过本地功能验证 → 项目负责人推送候选版本 → 独立测试人员集中压测 → 开发按报告修补 → 测试人员复测 → 项目负责人验收。
 
@@ -390,6 +390,19 @@ G01-G03 / 全量功能回归、F01-F10 开发侧验收、发布包审查与外�
 独立临时 Docker MySQL 8.0（01..41 双跑）+ Redis 7.4.10 运行全部 7 个后端模块测试、CatalogRedisTest(AI_CATALOG_REDIS_TEST=true)、GrantConcurrencyTest(AI_V0_TEST=true)、7 项 Test-Schema.ps1 SQL 约束、Test-CampaignAdmission.ps1 Lua 准入校验、lingcanvas-web Vitest+vue-tsc、Stage F Python 离线单测，以及 mvn -q package -DskipTests -pl lingcanvas-ai -am 与 7 个 JAR 零故障注入审查 / F01-F10 与全量功能用例全绿、发布 JAR 含 0 故障注入类、无未跟踪交付物 / 后端 361 条已执行用例全部通过（0 失败 0 错误：outbox 23、trade 35 含 CatalogRedisTest 8、campaign 102、order 21、pay 6、creation 174 含 GrantConcurrencyTest 1）；前端 17/17 文件（118/118）且 vue-tsc 0 错；Python 工具 13/13 通过；Schema 7/7 与 Lua 准入通过；7 个发布 JAR 零故障注入类并登记 SHA-256 / 显式跳过 5 条：CampaignReservationsTest#tenThousandUsersCompeteForOneThousandUnits(1 条，属 H 阶段压测) 与 InfrastructureTest(4 条，需完整 RocketMQ 5.2.0 18081 代理栈)；另 PowerShell 7.2 端到端脚本 Test-Trade/Test-DeadLetter/Test-OutboxFailure 转交 G03 QA 冒烟 / docs-2/v92-g02-qa-handoff.md
 遗留问题 / 下一责任人 / 复核人
 状态为“待外测”，收到 H 阶段完整报告前不宣告整改完成或性能提升 / 独立测试人员（执行 G03 接收冒烟与 H01-H06 集中压测） / 项目负责人
+```
+
+### 阶段 G 外测前修补（Pre-H，响应独立审查报告 [v92-preload-review.md](v92-preload-review.md)）
+
+```text
+任务号 / 问题号 / 负责人 / 状态 / 依赖
+Pre-H 1-6 / 独立审查 4 项严重问题 + 3 版本 SQL 对齐 + 冒烟脚本参数化 / 开发 / 工具与制品整改通过（真实 RocketMQ 冒烟待 G03 在 Docker Linux + PS 7.2 环境补跑） / 阶段 G (5668240)
+提交号 / 配置差异 / 迁移与回退步骤
+Pre-H 提交组（1: Verify-ReleaseArtifacts 构建与 10 制品核验 / 2: compose.isolated.yaml + compose.isolated-prod.yaml + isolated.env.example + Prepare-LoadTestStack 先检后删与三版本对齐 + 7 份冒烟/采样脚本参数化 / 3: campaign_load_engine 即刻查单回调与三类核账反例修复 + Test-CampaignLoad 末窗排空与同单支付分位数 + Summarize-LoadPairs 防误判 + 17 项工具单测 / 4: 更新 F13/G02-G03 文档并归档独立审查报告，阶段末一次性推送）/ 无业务 Java 代码与数据库表结构改动（业务源码仍锚定 839f082）；纯构建、隔离部署覆盖与压测核验脚本改动均可独立回退
+验证入口 / 输入与预期 / 实际结果 / 跳过项及原因 / 证据位置
+1) Verify-ReleaseArtifacts.py 先在原工作区检出旧 Order/Pay 含 19/17/1 个陈旧内嵌类及缺失特征，再用显式 7 服务模块命令从零重打包 10 个 JAR 并验证 0 故障类与内嵌库 0 差异；2) 空目录解出 git archive HEAD 离线重打包并与工作区逐模块比对 classes_sha256；3) git archive ea16206 / fdd42f7 / HEAD 核验三版本 SQL 清单；4) docker compose config 离线实测 Profile L 与 Profile P 渲染及错误卷/端口/SQL 版本在 down -v 前拦截；5) python -B -m unittest discover -s scripts/ai/tests -v（17/17，含 60 秒虚拟时钟即时查单与全部 4 组审查反例）+ 6 份 PS 冒烟脚本语法检查 / 10/10 制品构建核验通过且干净归档与工作区 classes_sha256 10/10 零差异；三版本 SQL 清单 0 违规；Profile L/P 渲染通过、违规配置退出码 2 拦截；17/17 离线工具单测与 6 份 PS 语法全通过 / 本机 Docker Desktop Linux 引擎当前未启动且未安装 PowerShell 7.2，因此真实 RocketMQ 完整栈冒烟（Test-Trade / Test-OutboxFailure / Test-DeadLetter / InfrastructureTest[AI_V0_TEST+AI_DLQ_TEST]）透明留作 G03 隔离环境首关验证，未声称已执行 / scripts/ai/Verify-ReleaseArtifacts.py、deploy/ai/compose.isolated.yaml、deploy/ai/compose.isolated-prod.yaml、deploy/ai/isolated.env.example、scripts/ai/Prepare-LoadTestStack.py、scripts/ai/campaign_load_engine.py、scripts/ai/Test-CampaignLoad.py、scripts/ai/Summarize-LoadPairs.py、scripts/ai/tests/test_stage_f_tools.py、docs-2/v92-g02-qa-handoff.md
+遗留问题 / 下一责任人 / 复核人
+状态仍为“待外测”；须在具备 Docker Linux 与 PowerShell 7.2 的独立测试机上先通过 G03 完整冒烟（含真实 RocketMQ 与 DLQ），再进入 H01-H06 / 独立测试人员（执行 G03 接收冒烟与 H01-H06 集中压测） / 项目负责人
 ```
 
 **最终签收记录**　基准版本 ____　最终版本 ____　配置 ____　外测报告 ____　修补及复测记录 ____　遗留风险 ____　签收人及日期 ____　结论 ____。
