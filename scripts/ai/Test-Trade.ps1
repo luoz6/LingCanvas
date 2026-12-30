@@ -1,10 +1,21 @@
-#requires -Version 7.2
-# Local Compose only. Retain test orders, ledger and Outbox rows for inspection.
+﻿#requires -Version 7.2
+# Local or isolated Compose smoke test. Retain test orders, ledger and Outbox rows for inspection.
+param(
+    [string[]] $ComposeFile = @((Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml')),
+    [string] $EnvFile = '',
+    [string] $Project = '',
+    [int] $GatewayPort = 16085,
+    [int] $CreationPort = 16104
+)
 $ErrorActionPreference = 'Stop'
-$base = 'http://127.0.0.1:16085/api'
-$stack = Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml'
+$composeArgs = @()
+foreach ($cf in $ComposeFile) { $composeArgs += @('-f', $cf) }
+if ($EnvFile) { $composeArgs += @('--env-file', $EnvFile) }
+if ($Project) { $composeArgs += @('--project-name', $Project) }
+$gatewayOrigin = "http://127.0.0.1:$GatewayPort"
+$base = "$gatewayOrigin/api"
 function Invoke-TradeSql([string] $sql) {
-    $result = $sql | docker compose -f $stack exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN'
+    $result = $sql | docker compose @composeArgs exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN'
     if ($LASTEXITCODE) { throw 'Trade fixture SQL failed' }
     return $result
 }
@@ -42,7 +53,7 @@ function Test-PurchaseFlow {
     if (!$apps[0].modelIds -or $packages.Count -lt 2 -or $packages[0].packageId -isnot [string]) { throw 'Catalog incomplete' }
     $null = Invoke-Trade credits @{'X-AI-User'=$buyerId} GET 401
     $null = Invoke-Trade credits @{code=$buyer.code; token='invalid'} GET 401
-    $null = Invoke-RestMethod 'http://127.0.0.1:16104/api/credits' -Headers @{'X-AI-User'=$buyerId} -SkipHttpErrorCheck -StatusCodeVariable direct
+    $null = Invoke-RestMethod "http://127.0.0.1:$CreationPort/api/credits" -Headers @{'X-AI-User'=$buyerId} -SkipHttpErrorCheck -StatusCodeVariable direct
     if ($direct -ne 403) { throw 'Backend accepted a request without the internal key' }
     if ((Invoke-Trade credits $buyer).available -ne 0) { throw 'Expected a new account' }
     Write-Output 'PASS: public catalog, authenticated account and initial zero balance'
@@ -405,8 +416,8 @@ function Test-AssetSharing([string] $asset) {
         Write-Output 'PASS: sharing starts private, and publication requires moderation'
         return
     }
-    $internal = 'http://127.0.0.1:16104/internal/asset-reviews'
-    $secretFile = Join-Path $PSScriptRoot '../../deploy/ai/.env'
+    $internal = "http://127.0.0.1:$CreationPort/internal/asset-reviews"
+    $secretFile = if ($EnvFile) { $EnvFile } else { Join-Path $PSScriptRoot '../../deploy/ai/.env' }
     $internalKey = (Select-String -LiteralPath $secretFile -Pattern '^AI_INTERNAL_KEY=').Line.Split('=',2)[1]
     $reviewHeaders = @{'X-AI-Internal'=$internalKey; 'X-Asset-Review-Key'=$env:AI_ASSET_REVIEW_KEY}
     $pending = Invoke-Trade "$path/submit" $buyer POST 200 @{version=$initial.version}
@@ -416,7 +427,7 @@ function Test-AssetSharing([string] $asset) {
         ConvertTo-Json -Compress
     $request = @{Uri="$internal/$asset/decision"; Method='Post'; ContentType='application/json'
         Body=$decision; SkipHttpErrorCheck=$true; TimeoutSec=15}
-    $null = Invoke-RestMethod 'http://127.0.0.1:16085/internal/asset-reviews' -Headers $buyer -SkipHttpErrorCheck -StatusCodeVariable routed -TimeoutSec 15
+    $null = Invoke-RestMethod "$gatewayOrigin/internal/asset-reviews" -Headers $buyer -SkipHttpErrorCheck -StatusCodeVariable routed -TimeoutSec 15
     if ($routed -ne 404) { throw 'The gateway routed internal asset moderation' }
     $null = Invoke-RestMethod @request -Headers @{'X-Asset-Review-Key'=$env:AI_ASSET_REVIEW_KEY} -StatusCodeVariable direct
     if ($direct -ne 403) { throw 'Moderation accepted a request without the internal key' }
@@ -435,7 +446,7 @@ function Test-AssetSharing([string] $asset) {
     $published = Invoke-Trade "$path/publish" $buyer POST 200 @{version=$approved.version}
     try {
         if ($published.sharePath -cnotmatch '^/api/shared-assets/[a-f0-9-]{36}$') { throw 'Missing public share path' }
-        $url = "http://127.0.0.1:16085$($published.sharePath)"
+        $url = "$gatewayOrigin$($published.sharePath)"
         $public = Invoke-WebRequest $url -TimeoutSec 15
         if ([Convert]::ToHexString($public.Content,0,8) -ne '89504E470D0A1A0A' -or
             $public.Headers['Cache-Control'] -notcontains 'no-store') { throw 'Expected an uncached public PNG' }
@@ -526,7 +537,7 @@ FROM ai_campaign_db.purchase_request p JOIN ai_order_db.orders o USING(purchase_
 WHERE o.order_no=$firstOrder;
 "@
     try {
-        docker compose -f $stack stop campaign-redis | Out-Null
+        docker compose @composeArgs stop campaign-redis | Out-Null
         if ($LASTEXITCODE) { throw 'Could not stop the admission Redis fixture' }
         $paused = Invoke-Trade purchases ($other + @{'Idempotency-Key'="campaign-$campaign-pause"}) POST 503 $quote
         if ($paused.code -ne 'CAMPAIGN_ADMISSION_UNAVAILABLE') { throw 'Admission did not fail closed' }
@@ -538,7 +549,7 @@ WHERE o.order_no=$firstOrder;
         $null = Wait-Order $firstKey 'CLOSED'
         Wait-TradeCount "SELECT available FROM ai_campaign_db.campaign WHERE campaign_id=$campaign" 1 'Released stock during Redis outage'
     } finally {
-        docker compose -f $stack up -d --wait --no-deps campaign-redis | Out-Null
+        docker compose @composeArgs up -d --wait --no-deps campaign-redis | Out-Null
         if ($LASTEXITCODE) { throw 'Could not restore the admission Redis fixture' }
     }
 
@@ -588,7 +599,8 @@ FROM ai_campaign_db.outbox_event WHERE topic='ai-order-terminate' AND biz_id='$m
     Wait-TradeCount "SELECT COUNT(*) FROM ai_campaign_db.outbox_event WHERE event_id='$late' AND state='FAILED' AND last_error='DEADLINE_EXPIRED' AND attempts=0" 1 'Expired create blocked before send'
     try {
         $null = & "$PSScriptRoot/Replay-Outbox.ps1" -Topic 'ai-order-create' -EventId $late -BizId "$missingPurchase" `
-            -Apply -Version 0 -Operator 'integration-test' -Reason 'Verify expired create stays closed'
+            -Apply -Version 0 -Operator 'integration-test' -Reason 'Verify expired create stays closed' `
+            -ComposeFile $ComposeFile -EnvFile $EnvFile -Project $Project
         throw 'Replay accepted an expired create'
     } catch {
         if ($_.Exception.Message -notlike 'Replay refused.*') { throw }
@@ -607,9 +619,9 @@ FROM ai_campaign_db.outbox_event WHERE event_id='$late';
     }
     Write-Output "PASS: campaign admission, Redis outage, price, cancellation, repurchase, old close replay, grant, and late create. First order creation: ${createMs}ms"
 }
-& "$PSScriptRoot/Test-Login.ps1" -WithSession {
+& "$PSScriptRoot/Test-Login.ps1" -Gateway $gatewayOrigin -ComposeFile $ComposeFile -EnvFile $EnvFile -Project $Project -WithSession {
     param($buyer, $buyerId)
-    & "$PSScriptRoot/Test-Login.ps1" -WithSession {
+    & "$PSScriptRoot/Test-Login.ps1" -Gateway $gatewayOrigin -ComposeFile $ComposeFile -EnvFile $EnvFile -Project $Project -WithSession {
         param($other, $otherId)
         Test-PurchaseFlow
         Test-CampaignFlow

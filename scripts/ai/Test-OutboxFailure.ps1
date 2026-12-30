@@ -1,9 +1,17 @@
 #requires -Version 7.2
 # Uses only a new probe event. The running campaign relay should publish it once.
+param(
+    [string[]] $ComposeFile = @((Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml')),
+    [string] $EnvFile = '',
+    [string] $Project = ''
+)
 $ErrorActionPreference = 'Stop'
-$stack = Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml'
+$composeArgs = @()
+foreach ($cf in $ComposeFile) { $composeArgs += @('-f', $cf) }
+if ($EnvFile) { $composeArgs += @('--env-file', $EnvFile) }
+if ($Project) { $composeArgs += @('--project-name', $Project) }
 function Invoke-ProbeSql([string] $Sql) {
-    $result = $Sql | docker compose -f $stack exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN ai_campaign_db'
+    $result = $Sql | docker compose @composeArgs exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN ai_campaign_db'
     if ($LASTEXITCODE) { throw 'Outbox probe query failed' }
     return $result
 }
@@ -15,7 +23,7 @@ VALUES ('$id','ai-v1b-probe','$biz',JSON_OBJECT('eventId','$id','traceId','$id',
         'bizId','$biz','occurredAt',UTC_TIMESTAMP(3),'payload',JSON_OBJECT('orderNo','$biz')),
         'FAILED',10,10,'simulated failure');
 "@
-$params = @{ Topic='ai-v1b-probe'; EventId=$id; BizId=$biz }
+$params = @{ Topic='ai-v1b-probe'; EventId=$id; BizId=$biz; ComposeFile=$ComposeFile; EnvFile=$EnvFile; Project=$Project }
 $preview = & "$PSScriptRoot/Replay-Outbox.ps1" @params
 if ($preview.state -ne 'FAILED' -or $preview.version -ne 10) { throw 'Unexpected failed event' }
 $params.Operator = 'integration-test'

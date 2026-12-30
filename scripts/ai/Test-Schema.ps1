@@ -1,9 +1,17 @@
 #requires -Version 7.2
+param(
+    [string[]] $ComposeFile = @((Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml')),
+    [string] $EnvFile = '',
+    [string] $Project = ''
+)
 $ErrorActionPreference = 'Stop'
-$compose = Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml'
+$composeArgs = @()
+foreach ($cf in $ComposeFile) { $composeArgs += @('-f', $cf) }
+if ($EnvFile) { $composeArgs += @('--env-file', $EnvFile) }
+if ($Project) { $composeArgs += @('--project-name', $Project) }
 function Test-LocalStatement([string] $name, [string] $sql, [int] $errorCode = 0) {
     # Explicit rollback on success. mysql disconnects and rolls back on statement failure.
-    $output = "START TRANSACTION; $sql; ROLLBACK;" | docker compose -f $compose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -B' 2>&1
+    $output = "START TRANSACTION; $sql; ROLLBACK;" | docker compose @composeArgs exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -B' 2>&1
     if (($errorCode -eq 0 -and $LASTEXITCODE) -or
         ($errorCode -ne 0 -and (!$LASTEXITCODE -or "$output" -notmatch "ERROR $errorCode "))) {
         throw "Unexpected result for $name : $output"

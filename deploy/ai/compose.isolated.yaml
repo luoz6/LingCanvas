@@ -1,0 +1,88 @@
+# V9.2 Pre-H Isolated Load-Test / QA Stack Overlay (Profile L)
+# Usage:
+#   docker compose -f deploy/ai/compose.yaml -f deploy/ai/compose.isolated.yaml `
+#     --env-file /path/to/isolated.env --profile auth --profile ai --project-name v92-qa-01 config
+#
+# Guarantees:
+# 1. Requires explicit LC_VOLUME_PREFIX (never silently falls back to lingcanvas-ai-v0_).
+# 2. Overrides every host-published port to non-default isolated ports (zero collision with 13316/16389/18081/16085/16101..16104/18025/19000/19001).
+# 3. Parameterizes LC_WORKTREE_DIR so Benchmark A (ea16206), Control B-only (fdd42f7), and Candidate B mount their own JARs and sql/ai migrations cleanly.
+
+services:
+  mysql:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_MYSQL_PORT:-23316}:3306"
+    volumes: !override
+      - mysql-data:/var/lib/mysql
+      - ${LC_WORKTREE_DIR:-../..}/sql/ai:/docker-entrypoint-initdb.d:ro
+
+  redis:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_REDIS_PORT:-26389}:6379"
+
+  proxy:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_PROXY_PORT:-28081}:8081"
+
+  object-store:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_MINIO_PORT:-29000}:9000"
+      - "127.0.0.1:${LC_TEST_MINIO_CONSOLE_PORT:-29001}:9001"
+
+  mailpit:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_MAILPIT_PORT:-28025}:8025"
+
+  base-data:
+    volumes: !override
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-server/lingcanvas-base-data-service/target/lingcanvas-base-data-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+
+  user:
+    volumes: !override
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-server/lingcanvas-user-service/target/lingcanvas-user-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+
+  gateway:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_GATEWAY_PORT:-26085}:6085"
+    volumes: !override
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-server/lingcanvas-gateway-service/target/lingcanvas-gateway-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+
+  campaign:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_CAMPAIGN_PORT:-26101}:16101"
+    volumes: !override
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-ai/lingcanvas-ai-campaign-service/target/lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+
+  order:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_ORDER_PORT:-26102}:16102"
+    volumes: !override
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-ai/lingcanvas-ai-order-service/target/lingcanvas-ai-order-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+
+  pay:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_PAY_PORT:-26103}:16103"
+    volumes: !override
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-ai/lingcanvas-ai-pay-service/target/lingcanvas-ai-pay-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+
+  creation:
+    ports: !override
+      - "127.0.0.1:${LC_TEST_CREATION_PORT:-26104}:16104"
+    volumes: !override
+      - wan-receipts:/wan-receipts
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-web/public:/studio-assets:ro
+      - ${LC_WORKTREE_DIR:-../..}/lingcanvas-ai/lingcanvas-ai-creation-service/target/lingcanvas-ai-creation-service-0.0.1-SNAPSHOT.jar:/app.jar:ro
+
+volumes:
+  campaign-redis-data:
+    name: ${LC_VOLUME_PREFIX:?Set an isolated LC_VOLUME_PREFIX (never lingcanvas-ai-v0)}_campaign-redis-data
+  canal-cursor:
+    name: ${LC_VOLUME_PREFIX:?Set an isolated LC_VOLUME_PREFIX}_canal-cursor
+  mysql-data:
+    name: ${LC_VOLUME_PREFIX:?Set an isolated LC_VOLUME_PREFIX}_mysql-data
+  broker-data:
+    name: ${LC_VOLUME_PREFIX:?Set an isolated LC_VOLUME_PREFIX}_broker-data
+  object-data:
+    name: ${LC_VOLUME_PREFIX:?Set an isolated LC_VOLUME_PREFIX}_object-data
+  wan-receipts:
+    name: ${LC_VOLUME_PREFIX:?Set an isolated LC_VOLUME_PREFIX}_wan-receipts

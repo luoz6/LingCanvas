@@ -112,7 +112,12 @@ class MysqlRunner:
                 "--default-character-set=utf8mb4",
             ]
         elif self.args.compose_file:
-            cmd = ["docker", "compose", "-f", self.args.compose_file]
+            cmd = ["docker", "compose"]
+            files = self.args.compose_file if isinstance(self.args.compose_file, list) else [self.args.compose_file]
+            for cf in files:
+                cmd += ["-f", cf]
+            if getattr(self.args, "env_file", None):
+                cmd += ["--env-file", self.args.env_file]
             if self.args.project:
                 cmd += ["-p", self.args.project]
             cmd += [
@@ -367,7 +372,8 @@ def main() -> int:
     parser.add_argument("--user", default="root")
     parser.add_argument("--password", default=None)
     parser.add_argument("--docker-container", default=None, help="Run mysql inside an existing Docker container")
-    parser.add_argument("--compose-file", default=None, help="Run mysql via docker compose exec")
+    parser.add_argument("--compose-file", action="append", default=None, help="Run mysql via docker compose exec (repeatable)")
+    parser.add_argument("--env-file", default=None, help="Optional Docker Compose --env-file path")
     parser.add_argument("--project", default=None, help="Docker compose project name")
     parser.add_argument("--mysql-service", default="mysql")
     parser.add_argument("--duration-seconds", type=float, default=5.0)

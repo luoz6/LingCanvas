@@ -1,0 +1,23 @@
+# V9.2 Pre-H Isolated Release-Profile Overlay (Profile P: compose.yaml + compose.production.yaml + compose.isolated-prod.yaml)
+# Usage:
+#   docker compose -f deploy/ai/compose.yaml -f deploy/ai/compose.production.yaml -f deploy/ai/compose.isolated-prod.yaml `
+#     --env-file /path/to/isolated-prod.env --profile auth --profile ai --project-name v92-h06-p1 config
+#
+# Preserves all production resource/pool/Outbox/read_only/internal-network limits from compose.production.yaml while:
+# 1. Resetting mailpit's host port so zero default ports leak.
+# 2. Binding web HTTP/HTTPS to isolated non-default ports (default 28080/28443).
+# 3. Mounting the target worktree's sql/ai directory for clean variant-aligned initialization.
+
+services:
+  mysql:
+    volumes: !override
+      - mysql-data:/var/lib/mysql
+      - ${LC_WORKTREE_DIR:-../..}/sql/ai:/docker-entrypoint-initdb.d:ro
+
+  mailpit:
+    ports: !reset []
+
+  web:
+    ports: !override
+      - "127.0.0.1:${LC_HTTP_PORT:-28080}:80"
+      - "127.0.0.1:${LC_HTTPS_PORT:-28443}:443"

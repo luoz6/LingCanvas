@@ -1,10 +1,19 @@
 #requires -Version 7.2
-param([scriptblock] $WithSession, [string] $Gateway = 'http://127.0.0.1:16085')
+param(
+    [scriptblock] $WithSession,
+    [string] $Gateway = 'http://127.0.0.1:16085',
+    [string[]] $ComposeFile = @((Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml')),
+    [string] $EnvFile = '',
+    [string] $Project = ''
+)
 # A disposable local account and channel exercise the actual signed Gateway -> User -> Base Data flow.
 $ErrorActionPreference = 'Stop'
-$compose = Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml'
+$composeArgs = @()
+foreach ($cf in $ComposeFile) { $composeArgs += @('-f', $cf) }
+if ($EnvFile) { $composeArgs += @('--env-file', $EnvFile) }
+if ($Project) { $composeArgs += @('--project-name', $Project) }
 function Invoke-LocalAuthSql([string] $sql) {
-    $sql | docker compose -f $compose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot ai_local_auth'
+    $sql | docker compose @composeArgs exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot ai_local_auth'
     if ($LASTEXITCODE) { throw 'Local login fixture failed' }
 }
 function New-LoginRequest([string] $field, [string] $json, [Security.Cryptography.RSA] $key) {
@@ -77,10 +86,10 @@ DELETE FROM d_user WHERE id=$id AND mobile='$mobile';
 DELETE FROM d_channel_data WHERE id=$id AND code='$code';
 "@
     foreach ($pattern in @("*-channel_data_$code", "*-user_login_${code}_$id")) {
-        $keys = docker compose -f $compose exec -T redis redis-cli --scan --pattern $pattern
+        $keys = docker compose @composeArgs exec -T redis redis-cli --scan --pattern $pattern
         foreach ($entry in $keys) {
             if ($entry -like $pattern) {
-                $null = docker compose -f $compose exec -T redis redis-cli DEL $entry
+                $null = docker compose @composeArgs exec -T redis redis-cli DEL $entry
             }
         }
     }

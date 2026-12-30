@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
-"""V9.2 Stage F12: Isolated Load-Test Stack Reset, Section 3.1 Pre-Flight Contamination Checker,
-and Capacity / Load-Manifest Budgeter.
+"""V9.2 Stage F12 + Pre-H Hardened Isolated Load-Test Stack Reset, Section 3.1 Pre-Flight
+Contamination Checker, Variant-Aligned SQL Seeder, and Capacity / Load-Manifest Budgeter.
+
+Safety guarantees:
+- NEVER runs `docker compose down -v` until `docker compose config --format json` has been rendered and
+  verified for isolated project name, isolated volumes (every mounted volume), non-default ports,
+  dual-Redis separation, gateway presence, variant SQL directory alignment, and DB account secrets.
+- Supports repeatable `--compose-file` (Profile L & Profile P overlays) and `--profiles` (default `auth,ai`).
+- Supports `--variant benchmark-a | control-b-only | candidate-b` with exact per-variant SQL migrations
+  (`01..38`, `01..39`, `01..41` + `local-offers.sql`) and schema verification.
+- NEVER treats missing/unverified Broker, MySQL, or Redis evidence as 0/clean.
 
 Usage:
   python -B scripts/ai/Prepare-LoadTestStack.py budget --qps 150 --duration 1800 --stock 270000 --pay-ratio 0.6 --cancel-ratio 0.2 --natural-expiry-ratio 0.2
-  python -B scripts/ai/Prepare-LoadTestStack.py preflight --project v92-h01-a1 --compose-file deploy/ai/compose.yaml --env-file /tmp/h01.env
-  python -B scripts/ai/Prepare-LoadTestStack.py reset --project v92-h01-a1 --compose-file deploy/ai/compose.yaml --env-file /tmp/h01.env --dry-run
+  python -B scripts/ai/Prepare-LoadTestStack.py preflight --project v92-h01-a1 --variant benchmark-a --compose-file deploy/ai/compose.yaml --compose-file deploy/ai/compose.isolated.yaml --env-file /path/to/isolated.env
+  python -B scripts/ai/Prepare-LoadTestStack.py reset --project v92-h01-b1 --variant candidate-b --compose-file deploy/ai/compose.yaml --compose-file deploy/ai/compose.isolated.yaml --env-file /path/to/isolated.env --dry-run
 """
 
 from __future__ import annotations
@@ -15,6 +24,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -26,6 +36,7 @@ FORBIDDEN_PROJECTS: Set[str] = {
     "",
     "lingcanvas-ai-v0",
     "lingcanvas-production",
+    "lingcanvas-ai-release",
     "lingcanvas",
     "ai",
     "default",
@@ -38,19 +49,27 @@ FORBIDDEN_VOLUME_PREFIXES: Tuple[str, ...] = (
     "lingcanvas-production_",
 )
 
-REQUIRED_ISOLATED_VOLUMES: Set[str] = {
+# Core volumes always mounted by --profile auth --profile ai; canal-cursor is checked whenever canal is enabled.
+CORE_ISOLATED_VOLUMES: Set[str] = {
     "mysql-data",
     "broker-data",
     "campaign-redis-data",
     "object-data",
     "wan-receipts",
-    "canal-cursor",
 }
 
+# Full volume set including optional cdc profile (kept for callers/tests inspecting full compose volume map).
+REQUIRED_ISOLATED_VOLUMES: Set[str] = CORE_ISOLATED_VOLUMES | {"canal-cursor"}
+
 DEFAULT_LOCAL_PORTS: Set[int] = {
+    80,     # production web http
+    443,    # production web https
     13316,  # mysql
     16389,  # generic redis
     18081,  # rocketmq proxy
+    18025,  # mailpit
+    19000,  # minio api
+    19001,  # minio console
     16085,  # gateway
     16101,  # campaign
     16102,  # order
@@ -58,7 +77,26 @@ DEFAULT_LOCAL_PORTS: Set[int] = {
     16104,  # creation
 }
 
-AI_SCHEMAS: Sequence[str] = ("ai_campaign_db", "ai_order_db", "ai_pay_db", "ai_creation_db")
+CORE_INFRA_SERVICES: Sequence[str] = (
+    "mysql",
+    "redis",
+    "campaign-redis",
+    "namesrv",
+    "broker",
+    "proxy",
+    "object-store",
+    "mailpit",
+)
+
+CORE_AI_SERVICES: Sequence[str] = ("campaign", "order", "pay", "creation")
+
+DB_SERVICE_ACCOUNTS: Sequence[Tuple[str, str, str]] = (
+    ("auth", "ai_local_auth", "AI_AUTH_PASSWORD"),
+    ("campaign", "ai_campaign_db", "AI_CAMPAIGN_PASSWORD"),
+    ("order", "ai_order_db", "AI_ORDER_PASSWORD"),
+    ("pay", "ai_pay_db", "AI_PAY_PASSWORD"),
+    ("creation", "ai_creation_db", "AI_CREATION_PASSWORD"),
+)
 
 ROCKETMQ_TOPICS: Sequence[Tuple[str, str]] = (
     ("ai-v0-probe", "NORMAL"),
@@ -78,7 +116,23 @@ ROCKETMQ_TOPICS: Sequence[Tuple[str, str]] = (
     ("ai-catalog-cdc", "NORMAL"),
 )
 
-SEED_SQL_ORDER: Sequence[str] = (
+ROCKETMQ_CONSUMER_GROUPS: Sequence[str] = (
+    "campaign-confirm",
+    "campaign-sold",
+    "campaign-release",
+    "order-create",
+    "order-terminate",
+    "order-expire",
+    "order-payment",
+    "order-close",
+    "order-fulfillment",
+    "pay-close",
+    "creation-grant",
+    "task-dispatch",
+    "ai-v1b-check",
+)
+
+_SEED_SQL_01_TO_38: Tuple[str, ...] = (
     "01-campaign.sql",
     "02-order.sql",
     "03-pay.sql",
@@ -117,23 +171,127 @@ SEED_SQL_ORDER: Sequence[str] = (
     "36-campaign-default-redis-mq.sql",
     "37-email-auth.sql",
     "38-banana-and-seeds.sql",
-    "39-campaign-confirm-quarantine.sql",
-    "40-reservation-recovery-kind-index.sql",
-    "41-campaign-confirm-replay-lifecycle.sql",
-    "local-offers.sql",
+)
+
+VARIANT_SQL_ORDER: Dict[str, Tuple[str, ...]] = {
+    "benchmark-a": _SEED_SQL_01_TO_38 + ("local-offers.sql",),
+    "control-b-only": _SEED_SQL_01_TO_38 + (
+        "39-campaign-confirm-quarantine.sql",
+        "local-offers.sql",
+    ),
+    "candidate-b": _SEED_SQL_01_TO_38 + (
+        "39-campaign-confirm-quarantine.sql",
+        "40-reservation-recovery-kind-index.sql",
+        "41-campaign-confirm-replay-lifecycle.sql",
+        "local-offers.sql",
+    ),
+}
+
+VARIANT_FORBIDDEN_SQL: Dict[str, Tuple[str, ...]] = {
+    "benchmark-a": (
+        "39-campaign-confirm-quarantine.sql",
+        "40-reservation-recovery-kind-index.sql",
+        "41-campaign-confirm-replay-lifecycle.sql",
+    ),
+    "control-b-only": (
+        "40-reservation-recovery-kind-index.sql",
+        "41-campaign-confirm-replay-lifecycle.sql",
+    ),
+    "candidate-b": (),
+}
+
+# Default alias pointing to Candidate B full order
+SEED_SQL_ORDER: Sequence[str] = VARIANT_SQL_ORDER["candidate-b"]
+
+BASE_DB_COUNT_KEYS: Tuple[str, ...] = (
+    "orders",
+    "payments",
+    "campaign_reservations",
+    "campaign_intents",
+    "purchase_requests",
+    "projection_tasks",
+    "credit_ledger_orders",
+    "reconcile_cases",
+    "outbox_due",
+    "outbox_future_scheduled",
 )
 
 
-def compute_seed_manifest_sha256(sql_dir: Path = ROOT / "sql/ai", files: Sequence[str] = SEED_SQL_ORDER) -> str:
+def required_db_count_keys(variant: str) -> Tuple[str, ...]:
+    if variant not in VARIANT_SQL_ORDER:
+        raise ValueError(f"Unsupported variant '{variant}'")
+    if variant == "benchmark-a":
+        return BASE_DB_COUNT_KEYS
+    return BASE_DB_COUNT_KEYS[:6] + ("confirm_exceptions",) + BASE_DB_COUNT_KEYS[6:]
+
+
+def validate_sql_dir_for_variant(
+    sql_dir: Path,
+    variant: str,
+    *,
+    strict_no_higher_migrations: bool = False,
+) -> List[str]:
+    if variant not in VARIANT_SQL_ORDER:
+        return [f"UNSUPPORTED_VARIANT:{variant}"]
+    violations: List[str] = []
+    if not sql_dir.is_dir():
+        return [f"SQL_DIR_MISSING:{sql_dir}"]
+    for name in VARIANT_SQL_ORDER[variant]:
+        if not (sql_dir / name).is_file():
+            violations.append(f"MISSING_VARIANT_SQL:{variant}:{name}")
+    if strict_no_higher_migrations:
+        for name in VARIANT_FORBIDDEN_SQL[variant]:
+            if (sql_dir / name).is_file():
+                violations.append(
+                    f"FORBIDDEN_HIGHER_VARIANT_SQL:{variant}:{name} present in mounted {sql_dir}"
+                )
+    return violations
+
+
+def compute_seed_manifest_sha256(
+    sql_dir: Path = ROOT / "sql/ai",
+    files: Optional[Sequence[str]] = None,
+    *,
+    variant: str = "candidate-b",
+) -> str:
+    target_files = VARIANT_SQL_ORDER[variant] if files is None else files
+    missing = [name for name in target_files if not (sql_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Cannot compute seed manifest for variant '{variant}' in {sql_dir}: missing {missing[:5]}"
+        )
     h = hashlib.sha256()
-    for name in files:
+    for name in target_files:
         p = sql_dir / name
-        if p.is_file():
-            h.update(name.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
-            h.update(b"\0")
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+        h.update(b"\0")
     return h.hexdigest()
+
+
+def parse_env_file(env_file: Optional[Path]) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    if env_file is None or not env_file.is_file():
+        return values
+    for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        values[k] = v
+    return values
+
+
+def validate_db_account_secrets(env_map: Dict[str, str]) -> List[str]:
+    violations: List[str] = []
+    for svc, _db, key in DB_SERVICE_ACCOUNTS:
+        pw = env_map.get(key, "")
+        if not pw or "REPLACE" in pw.upper() or "__" in pw or len(pw) < 12:
+            violations.append(f"MISSING_OR_PLACEHOLDER_DB_PASSWORD:{key} (required for ai_{svc})")
+    return violations
 
 
 def validate_project_name(project: Optional[str]) -> List[str]:
@@ -142,26 +300,78 @@ def validate_project_name(project: Optional[str]) -> List[str]:
         violations.append("PROJECT_NAME_MISSING: isolated test runs require an explicit --project name")
         return violations
     norm = project.strip().lower()
-    if norm in FORBIDDEN_PROJECTS or norm.startswith("lingcanvas-production"):
+    if norm in FORBIDDEN_PROJECTS or norm.startswith("lingcanvas-production") or norm.startswith("lingcanvas-ai-v0"):
         violations.append(f"FORBIDDEN_PROJECT_NAME: refusing to operate on shared/production project '{project}'")
     return violations
+
+
+def _extract_mounted_named_volumes(services: Dict[str, Any]) -> Set[str]:
+    mounted: Set[str] = set()
+    for svc in services.values():
+        if not isinstance(svc, dict):
+            continue
+        for vol in (svc.get("volumes") or []):
+            if isinstance(vol, dict):
+                if vol.get("type") == "volume" and vol.get("source"):
+                    mounted.add(str(vol["source"]))
+            elif isinstance(vol, str) and ":" in vol:
+                src = vol.split(":", 1)[0]
+                if src and not src.startswith((".", "/", "\\")) and not re.match(r"^[A-Za-z]:[\\/]", src):
+                    mounted.add(src)
+    return mounted
+
+
+def _extract_mysql_initdb_host_dir(services: Dict[str, Any]) -> Optional[Path]:
+    mysql_svc = services.get("mysql") or {}
+    for vol in (mysql_svc.get("volumes") or []):
+        if isinstance(vol, dict):
+            if vol.get("target") == "/docker-entrypoint-initdb.d" and vol.get("source"):
+                return Path(str(vol["source"]))
+        elif isinstance(vol, str) and ":/docker-entrypoint-initdb.d" in vol:
+            src = vol.split(":/docker-entrypoint-initdb.d", 1)[0]
+            if src:
+                return Path(src)
+    return None
 
 
 def validate_compose_isolation(
     compose_cfg: Dict[str, Any],
     *,
     project: str,
+    variant: str = "candidate-b",
     forbid_default_ports: bool = True,
+    require_gateway: bool = True,
+    check_mounted_sql_dir: bool = False,
 ) -> List[str]:
-    """Validate rendered `docker compose config --format json` for mount, volume, port, and dual-Redis isolation."""
+    """Validate rendered `docker compose config --format json` for mount, volume, port, service, and dual-Redis isolation."""
     violations = validate_project_name(project)
+    services = compose_cfg.get("services") or {}
     volumes = compose_cfg.get("volumes") or {}
-    for vol_key in sorted(REQUIRED_ISOLATED_VOLUMES):
+
+    # Check required services are enabled (e.g. --profile auth --profile ai includes gateway + 4 AI services)
+    if require_gateway and "gateway" not in services and "web" not in services:
+        violations.append("MISSING_GATEWAY_SERVICE: neither 'gateway' nor 'web' enabled (include --profiles auth,ai)")
+    for svc_name in CORE_AI_SERVICES:
+        if svc_name not in services:
+            violations.append(f"MISSING_AI_SERVICE:{svc_name}")
+
+    # Check ALL named volumes mounted by enabled services + core isolated volumes
+    mounted_named = _extract_mounted_named_volumes(services)
+    volumes_to_check = set(CORE_ISOLATED_VOLUMES) | mounted_named
+    if "canal" in services:
+        volumes_to_check.add("canal-cursor")
+
+    for vol_key in sorted(volumes_to_check):
         vol_def = volumes.get(vol_key)
         if not isinstance(vol_def, dict):
             violations.append(f"MISSING_VOLUME_DEFINITION:{vol_key}")
             continue
-        effective_name = str(vol_def.get("name") or f"{project}_{vol_key}")
+        effective_name = str(vol_def.get("name") or "")
+        if not effective_name:
+            violations.append(
+                f"IMPLICIT_VOLUME_NAME:{vol_key} has no explicit isolated volume name"
+            )
+            continue
         for forbidden_prefix in FORBIDDEN_VOLUME_PREFIXES:
             if effective_name.startswith(forbidden_prefix):
                 violations.append(
@@ -172,7 +382,6 @@ def validate_compose_isolation(
                 f"VOLUME_PREFIX_MISMATCH:{vol_key} resolves to '{effective_name}' which does not include project '{project}'"
             )
 
-    services = compose_cfg.get("services") or {}
     # Dual Redis physical separation check
     campaign_svc = services.get("campaign") or {}
     campaign_env = campaign_svc.get("environment") or {}
@@ -184,6 +393,14 @@ def validate_compose_isolation(
         if campaign_env.get("AI_CATALOG_REDIS_HOST") not in (None, "redis"):
             violations.append(
                 f"CATALOG_REDIS_MISMATCH: campaign AI_CATALOG_REDIS_HOST={campaign_env.get('AI_CATALOG_REDIS_HOST')!r}"
+            )
+
+    # Optional mounted /docker-entrypoint-initdb.d alignment check against target variant
+    if check_mounted_sql_dir:
+        initdb_dir = _extract_mysql_initdb_host_dir(services)
+        if initdb_dir is not None:
+            violations.extend(
+                validate_sql_dir_for_variant(initdb_dir, variant, strict_no_higher_migrations=True)
             )
 
     if forbid_default_ports:
@@ -206,67 +423,105 @@ def validate_compose_isolation(
     return violations
 
 
-def evaluate_preflight_contamination(snapshot: Dict[str, Any]) -> Dict[str, Any]:
-    """Evaluate all Section 3.1 pre-flight contamination checks against a collected stack snapshot."""
+def evaluate_preflight_contamination(
+    snapshot: Dict[str, Any],
+    *,
+    variant: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluate all Section 3.1 pre-flight contamination checks. NEVER treats missing/unknown fields as 0/clean."""
+    effective_variant = variant or snapshot.get("variant") or "candidate-b"
     violations: List[str] = []
 
     for v in snapshot.get("compose_violations") or []:
         violations.append(v)
+    for v in snapshot.get("schema_violations") or []:
+        violations.append(v)
 
-    competing = snapshot.get("competing_projects") or []
-    if competing:
+    competing = snapshot.get("competing_projects")
+    if competing is None:
+        violations.append("COMPETING_STACKS_UNVERIFIED")
+    elif competing:
         violations.append(f"COMPETING_STACKS_RUNNING:{','.join(sorted(map(str, competing)))}")
 
-    durability = snapshot.get("mysql_durability") or {}
-    if durability.get("innodb_flush_log_at_trx_commit") != 1:
+    durability = snapshot.get("mysql_durability")
+    if not isinstance(durability, dict) or durability.get("innodb_flush_log_at_trx_commit") is None:
+        violations.append("STRICT_DURABILITY_UNVERIFIED:innodb_flush_log_at_trx_commit_missing")
+    elif durability.get("innodb_flush_log_at_trx_commit") != 1:
         violations.append(
             f"STRICT_DURABILITY_VIOLATED:innodb_flush_log_at_trx_commit={durability.get('innodb_flush_log_at_trx_commit')}"
         )
 
     db_counts = snapshot.get("db_counts") or {}
-    for key in (
-        "orders",
-        "payments",
-        "campaign_reservations",
-        "campaign_intents",
-        "purchase_requests",
-        "projection_tasks",
-        "confirm_exceptions",
-        "credit_ledger_orders",
-        "reconcile_cases",
-        "outbox_due",
-        "outbox_future_scheduled",
-    ):
+    for key in required_db_count_keys(effective_variant):
         val = db_counts.get(key)
         if val is None:
             violations.append(f"DB_METRIC_MISSING:{key}")
         elif int(val) > 0:
             violations.append(f"DB_RESIDUAL_DATA:{key}={val}")
 
-    broker = snapshot.get("broker_residual") or {}
-    if broker.get("unconsumed_lag", 0) > 0:
-        violations.append(f"BROKER_RESIDUAL_LAG:unconsumed_lag={broker.get('unconsumed_lag')}")
-    if broker.get("stale_topic_offsets", 0) > 0:
-        violations.append(f"BROKER_STALE_OFFSETS:stale_topic_offsets={broker.get('stale_topic_offsets')}")
-    if broker.get("delayed_messages_pending", 0) > 0:
-        violations.append(f"BROKER_DELAYED_RESIDUAL:delayed_messages_pending={broker.get('delayed_messages_pending')}")
-    if broker.get("flush_disk_type") and broker.get("flush_disk_type") != "SYNC_FLUSH":
-        violations.append(f"BROKER_DURABILITY_VIOLATED:flushDiskType={broker.get('flush_disk_type')}")
+    broker = snapshot.get("broker_residual")
+    if not isinstance(broker, dict):
+        violations.append("BROKER_EVIDENCE_MISSING")
+    else:
+        lag = broker.get("unconsumed_lag")
+        if lag is None:
+            violations.append("BROKER_LAG_UNVERIFIED:unconsumed_lag_missing")
+        elif int(lag) > 0:
+            violations.append(f"BROKER_RESIDUAL_LAG:unconsumed_lag={lag}")
 
-    c_redis = snapshot.get("campaign_redis") or {}
-    if int(c_redis.get("flash_keys_count", 0)) > 0:
-        violations.append(f"CAMPAIGN_REDIS_RESIDUAL:flash_keys_count={c_redis.get('flash_keys_count')}")
-    if c_redis.get("maxmemory_policy") not in (None, "noeviction"):
-        violations.append(f"CAMPAIGN_REDIS_POLICY_INVALID:{c_redis.get('maxmemory_policy')}")
-    if c_redis.get("appendonly") not in (None, "yes"):
-        violations.append(f"CAMPAIGN_REDIS_AOF_DISABLED:{c_redis.get('appendonly')}")
+        offsets = broker.get("stale_topic_offsets")
+        if offsets is None:
+            violations.append("BROKER_OFFSETS_UNVERIFIED:stale_topic_offsets_missing")
+        elif int(offsets) > 0:
+            violations.append(f"BROKER_STALE_OFFSETS:stale_topic_offsets={offsets}")
 
-    g_redis = snapshot.get("generic_redis") or {}
-    if int(g_redis.get("load_session_keys_count", 0)) > 0:
-        violations.append(f"GENERIC_REDIS_RESIDUAL:load_session_keys_count={g_redis.get('load_session_keys_count')}")
+        delayed = broker.get("delayed_messages_pending")
+        if delayed is None:
+            violations.append("BROKER_DELAYED_UNVERIFIED:delayed_messages_pending_missing")
+        elif int(delayed) > 0:
+            violations.append(f"BROKER_DELAYED_RESIDUAL:delayed_messages_pending={delayed}")
+
+        flush_type = broker.get("flush_disk_type")
+        if not flush_type:
+            violations.append("BROKER_DURABILITY_UNVERIFIED:flushDiskType_missing")
+        elif flush_type != "SYNC_FLUSH":
+            violations.append(f"BROKER_DURABILITY_VIOLATED:flushDiskType={flush_type}")
+
+    c_redis = snapshot.get("campaign_redis")
+    if not isinstance(c_redis, dict):
+        violations.append("CAMPAIGN_REDIS_EVIDENCE_MISSING")
+    else:
+        flash_cnt = c_redis.get("flash_keys_count")
+        if flash_cnt is None:
+            violations.append("CAMPAIGN_REDIS_KEYS_UNVERIFIED")
+        elif int(flash_cnt) > 0:
+            violations.append(f"CAMPAIGN_REDIS_RESIDUAL:flash_keys_count={flash_cnt}")
+
+        policy = c_redis.get("maxmemory_policy")
+        if not policy:
+            violations.append("CAMPAIGN_REDIS_POLICY_UNVERIFIED")
+        elif policy != "noeviction":
+            violations.append(f"CAMPAIGN_REDIS_POLICY_INVALID:{policy}")
+
+        aof = c_redis.get("appendonly")
+        if not aof:
+            violations.append("CAMPAIGN_REDIS_AOF_UNVERIFIED")
+        elif aof != "yes":
+            violations.append(f"CAMPAIGN_REDIS_AOF_DISABLED:{aof}")
+
+    g_redis = snapshot.get("generic_redis")
+    if not isinstance(g_redis, dict):
+        violations.append("GENERIC_REDIS_EVIDENCE_MISSING")
+    else:
+        sess_cnt = g_redis.get("load_session_keys_count")
+        if sess_cnt is None:
+            violations.append("GENERIC_REDIS_KEYS_UNVERIFIED")
+        elif int(sess_cnt) > 0:
+            violations.append(f"GENERIC_REDIS_RESIDUAL:load_session_keys_count={sess_cnt}")
 
     return {
         "clean": len(violations) == 0,
+        "variant": effective_variant,
         "violation_count": len(violations),
         "violations": violations,
         "checked_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -307,7 +562,6 @@ def evaluate_capacity_budget(
     effective_orders_upper = min(stock, planned_requests)
     holds_per_campaign = (effective_orders_upper + campaign_rotation_count - 1) // max(1, campaign_rotation_count)
 
-    # Default 10,000 holds protection boundary check
     if holds_per_campaign > max_holds and not capacity_protection_probe:
         violations.append(
             f"EXCEEDS_MAX_HOLDS_PER_CAMPAIGN:per_campaign={holds_per_campaign}>max_holds={max_holds} "
@@ -315,8 +569,6 @@ def evaluate_capacity_budget(
             "or set --campaign-rotation-count and report rotated soak separately from single-campaign soak)"
         )
 
-    # Redis memory model: ~450 bytes/hold across holds+requests+users+pending hashes;
-    # rebuild holds source + target epoch simultaneously (~2x peak) plus 16 MiB Redis overhead.
     bytes_per_hold = 450
     steady_redis_mb = round(16.0 + (effective_orders_upper * bytes_per_hold) / (1024 * 1024), 2)
     rebuild_peak_redis_mb = round(16.0 + (effective_orders_upper * bytes_per_hold * 2) / (1024 * 1024), 2)
@@ -327,7 +579,6 @@ def evaluate_capacity_budget(
             f"(maxmemory={campaign_redis_maxmemory_mb}MiB)"
         )
 
-    # Peak concurrent RESERVED rows over 15m payment window (unpaid share + transient paid/cancelled window)
     unpaid_fraction = max(0.05, natural_expiry_ratio + 0.10 * (pay_ratio + cancel_ratio))
     peak_reserved_steady = int(min(effective_orders_upper, qps * min(duration_s, payment_window_s) * unpaid_fraction))
     peak_reserved_all_unpaid = int(min(effective_orders_upper, qps * min(duration_s, payment_window_s)))
@@ -339,7 +590,6 @@ def evaluate_capacity_budget(
             f"RECOVERY_SCAN_CAPACITY_EXCEEDED:demand_qps={recovery_total_demand_qps}>max_qps={recovery_max_rows_per_s}"
         )
 
-    # Expected payment sample check (Section 9.4: mixed/soak target >= 1,000 payment samples)
     expected_paid_orders = int(effective_orders_upper * pay_ratio)
     if pay_ratio > 0.0 and expected_paid_orders < 1000:
         warnings.append(
@@ -392,8 +642,37 @@ def evaluate_capacity_budget(
     }
 
 
-def _compose_cmd(compose_file: Path, env_file: Optional[Path], project: str) -> List[str]:
-    cmd = ["docker", "compose", "-f", str(compose_file.resolve()), "--profile", "ai", "--project-name", project]
+def _normalize_compose_files(compose_files: Optional[Sequence[Path]]) -> List[Path]:
+    if not compose_files:
+        return [ROOT / "deploy/ai/compose.yaml", ROOT / "deploy/ai/compose.isolated.yaml"]
+    return [Path(p).resolve() for p in compose_files]
+
+
+def _normalize_profiles(profiles: Optional[Sequence[str]]) -> List[str]:
+    if not profiles:
+        return ["auth", "ai"]
+    out: List[str] = []
+    for item in profiles:
+        for part in str(item).split(","):
+            p = part.strip()
+            if p and p not in out:
+                out.append(p)
+    return out or ["auth", "ai"]
+
+
+def _compose_cmd(
+    compose_files: Sequence[Path],
+    env_file: Optional[Path],
+    project: str,
+    *,
+    profiles: Sequence[str] = ("auth", "ai"),
+) -> List[str]:
+    cmd = ["docker", "compose"]
+    for cf in _normalize_compose_files(compose_files):
+        cmd.extend(["-f", str(cf)])
+    for prof in _normalize_profiles(profiles):
+        cmd.extend(["--profile", prof])
+    cmd.extend(["--project-name", project])
     if env_file is not None:
         cmd.extend(["--env-file", str(env_file.resolve())])
     return cmd
@@ -403,33 +682,213 @@ def _run_capture(cmd: Sequence[str], *, input_bytes: Optional[bytes] = None) -> 
     return subprocess.check_output(list(cmd), input=input_bytes, cwd=ROOT).decode("utf-8", errors="replace").strip()
 
 
-def collect_live_preflight_snapshot(
+def render_and_validate_compose(
     *,
-    compose_file: Path,
+    compose_files: Sequence[Path],
     env_file: Optional[Path],
     project: str,
+    variant: str = "candidate-b",
+    profiles: Sequence[str] = ("auth", "ai"),
+    forbid_default_ports: bool = True,
+    check_mounted_sql_dir: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Render `docker compose config --format json` and validate complete isolation BEFORE any destructive action."""
+    base = _compose_cmd(compose_files, env_file, project, profiles=profiles)
+    try:
+        raw = _run_capture([*base, "config", "--format", "json"])
+        cfg = json.loads(raw)
+    except Exception as exc:
+        return None, [f"COMPOSE_CONFIG_RENDER_FAILED:{exc}"]
+
+    violations = validate_compose_isolation(
+        cfg,
+        project=project,
+        variant=variant,
+        forbid_default_ports=forbid_default_ports,
+        require_gateway=True,
+        check_mounted_sql_dir=check_mounted_sql_dir,
+    )
+    return cfg, violations
+
+
+def validate_reset_preconditions(
+    *,
+    compose_files: Sequence[Path],
+    env_file: Optional[Path],
+    project: str,
+    variant: str,
+    sql_dir: Path,
+    profiles: Sequence[str] = ("auth", "ai"),
+    forbid_default_ports: bool = True,
+    rendered_cfg: Optional[Dict[str, Any]] = None,
+    require_env_secrets: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """Mandatory safety gate executed BEFORE any `docker compose down -v` or container teardown."""
+    violations: List[str] = []
+    violations.extend(validate_project_name(project))
+    violations.extend(validate_sql_dir_for_variant(sql_dir, variant, strict_no_higher_migrations=False))
+
+    if require_env_secrets:
+        if env_file is None or not env_file.is_file():
+            violations.append("ENV_FILE_MISSING: isolated reset requires --env-file containing DB account passwords")
+        else:
+            violations.extend(validate_db_account_secrets(parse_env_file(env_file)))
+
+    cfg = rendered_cfg
+    if cfg is None:
+        cfg, compose_violations = render_and_validate_compose(
+            compose_files=compose_files,
+            env_file=env_file,
+            project=project,
+            variant=variant,
+            profiles=profiles,
+            forbid_default_ports=forbid_default_ports,
+            check_mounted_sql_dir=True,
+        )
+        violations.extend(compose_violations)
+    else:
+        violations.extend(
+            validate_compose_isolation(
+                cfg,
+                project=project,
+                variant=variant,
+                forbid_default_ports=forbid_default_ports,
+                require_gateway=True,
+                check_mounted_sql_dir=False,
+            )
+        )
+
+    return cfg, violations
+
+
+def _inspect_broker_live(base: Sequence[str]) -> Dict[str, Any]:
+    """Read real Broker flushDiskType, topic offsets, delayed topic offsets, and consumer lag. Never fabricates 0."""
+    flush_disk_type: Optional[str] = None
+    try:
+        conf_out = _run_capture([*base, "exec", "-T", "broker", "sh", "-c", "cat /etc/rocketmq/ai.conf"])
+        for line in conf_out.splitlines():
+            line = line.strip()
+            if line.startswith("flushDiskType="):
+                flush_disk_type = line.split("=", 1)[1].strip()
+                break
+    except Exception:
+        flush_disk_type = None
+
+    stale_offsets: Optional[int] = 0
+    delayed_pending: Optional[int] = 0
+    try:
+        for topic, msg_type in ROCKETMQ_TOPICS:
+            status_out = _run_capture(
+                [*base, "exec", "-T", "broker", "sh", "mqadmin", "topicStatus", "-n", "namesrv:9876", "-t", topic]
+            )
+            topic_msgs = 0
+            for line in status_out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+                    diff = int(parts[3]) - int(parts[2])
+                    if diff > 0:
+                        topic_msgs += diff
+            stale_offsets += topic_msgs
+            if msg_type == "DELAY":
+                delayed_pending += topic_msgs
+    except Exception:
+        stale_offsets = None
+        delayed_pending = None
+
+    unconsumed_lag: Optional[int] = 0
+    try:
+        groups_checked = 0
+        for group in ROCKETMQ_CONSUMER_GROUPS:
+            proc = subprocess.run(
+                [*base, "exec", "-T", "broker", "sh", "mqadmin", "consumerProgress", "-n", "namesrv:9876", "-g", group],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            # Group not yet registered on a clean freshly-reset broker is expected (0 lag);
+            # any other unexpected error marks lag unverified.
+            combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            if proc.returncode != 0:
+                if "not online" in combined_out.lower() or "no consume" in combined_out.lower() or "offset not exist" in combined_out.lower():
+                    continue
+                unconsumed_lag = None
+                break
+            groups_checked += 1
+            for line in (proc.stdout or "").splitlines():
+                m = re.search(r"Diff Total:\s*(-?\d+)", line)
+                if m:
+                    unconsumed_lag += max(0, int(m.group(1)))
+    except Exception:
+        unconsumed_lag = None
+
+    return {
+        "flush_disk_type": flush_disk_type,
+        "unconsumed_lag": unconsumed_lag,
+        "stale_topic_offsets": stale_offsets,
+        "delayed_messages_pending": delayed_pending,
+    }
+
+
+def collect_live_preflight_snapshot(
+    *,
+    compose_files: Sequence[Path],
+    env_file: Optional[Path],
+    project: str,
+    variant: str = "candidate-b",
+    sql_dir: Optional[Path] = None,
+    profiles: Sequence[str] = ("auth", "ai"),
     forbid_default_ports: bool = True,
 ) -> Dict[str, Any]:
     """Collect real runtime snapshot from a running isolated Compose stack (read-only)."""
-    base = _compose_cmd(compose_file, env_file, project)
-    cfg = json.loads(_run_capture([*base, "config", "--format", "json"]))
-    compose_violations = validate_compose_isolation(cfg, project=project, forbid_default_ports=forbid_default_ports)
-
-    # Detect competing compose projects running mysql/campaign/broker on same host
-    ps_raw = _run_capture(
-        ["docker", "ps", "--format", "{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}"]
+    norm_files = _normalize_compose_files(compose_files)
+    base = _compose_cmd(norm_files, env_file, project, profiles=profiles)
+    cfg, compose_violations = render_and_validate_compose(
+        compose_files=norm_files,
+        env_file=env_file,
+        project=project,
+        variant=variant,
+        profiles=profiles,
+        forbid_default_ports=forbid_default_ports,
+        check_mounted_sql_dir=True,
     )
-    competing: Set[str] = set()
-    for line in ps_raw.splitlines():
-        if "\t" not in line:
-            continue
-        proj, svc = line.split("\t", 1)
-        if proj and proj != project and svc in ("mysql", "campaign", "broker", "order"):
-            competing.add(proj)
 
-    # Query MySQL durability and residual counts across all 4 schemas
-    sql_script = """
-        SELECT @@global.innodb_flush_log_at_trx_commit, @@global.sync_binlog;
+    effective_sql_dir = sql_dir
+    if effective_sql_dir is None and isinstance(cfg, dict):
+        effective_sql_dir = _extract_mysql_initdb_host_dir(cfg.get("services") or {})
+    if effective_sql_dir is None:
+        effective_sql_dir = ROOT / "sql/ai"
+
+    # Detect competing compose projects running mysql/campaign/broker/order on same host
+    competing: Optional[List[str]]
+    try:
+        ps_raw = _run_capture(
+            ["docker", "ps", "--format", "{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.service\"}}"]
+        )
+        found: Set[str] = set()
+        for line in ps_raw.splitlines():
+            if "\t" not in line:
+                continue
+            proj, svc = line.split("\t", 1)
+            if proj and proj != project and svc in ("mysql", "campaign", "broker", "order"):
+                found.add(proj)
+        competing = sorted(found)
+    except Exception:
+        competing = None
+
+    # Query MySQL durability, variant schema alignment, and residual counts across all 4 schemas
+    schema_violations: List[str] = []
+    include_confirm_exc = variant != "benchmark-a"
+    confirm_exc_expr = (
+        "(SELECT COUNT(*) FROM ai_campaign_db.campaign_confirmation_exception),"
+        if include_confirm_exc
+        else ""
+    )
+    sql_script = f"""
+        SELECT @@global.innodb_flush_log_at_trx_commit, @@global.sync_binlog, @@global.time_zone;
+        SELECT
+            (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='ai_campaign_db' AND table_name='campaign_confirmation_exception'),
+            (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='ai_campaign_db' AND table_name='campaign_reservation' AND column_name='recovery_kind'),
+            (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='ai_campaign_db' AND table_name='campaign_confirmation_exception' AND column_name='replay_attempts');
         SELECT
             (SELECT COUNT(*) FROM ai_order_db.orders),
             (SELECT COUNT(*) FROM ai_pay_db.payment),
@@ -437,7 +896,7 @@ def collect_live_preflight_snapshot(
             (SELECT COUNT(*) FROM ai_campaign_db.campaign_intent),
             (SELECT COUNT(*) FROM ai_campaign_db.purchase_request),
             (SELECT COUNT(*) FROM ai_campaign_db.campaign_projection_task),
-            (SELECT COUNT(*) FROM ai_campaign_db.campaign_confirmation_exception),
+            {confirm_exc_expr}
             (SELECT COUNT(*) FROM ai_creation_db.credit_ledger WHERE biz_type='ORDER'),
             (SELECT COUNT(*) FROM ai_creation_db.reconcile_case),
             (SELECT COUNT(*) FROM ai_campaign_db.outbox_event WHERE state IN ('PENDING','SENDING') AND next_send_at<=UTC_TIMESTAMP(3))
@@ -453,86 +912,144 @@ def collect_live_preflight_snapshot(
         [*base, "exec", "-T", "mysql", "sh", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN"],
         input_bytes=sql_script.encode("utf-8"),
     ).splitlines()
-    dur_cols = mysql_out[0].split("\t") if len(mysql_out) >= 1 else ["0", "0"]
-    cnt_cols = [int(x) for x in mysql_out[1].split("\t")] if len(mysql_out) >= 2 else []
-    db_keys = (
-        "orders",
-        "payments",
-        "campaign_reservations",
-        "campaign_intents",
-        "purchase_requests",
-        "projection_tasks",
-        "confirm_exceptions",
-        "credit_ledger_orders",
-        "reconcile_cases",
-        "outbox_due",
-        "outbox_future_scheduled",
-    )
+    dur_cols = mysql_out[0].split("\t") if len(mysql_out) >= 1 else []
+    schema_cols = [int(x) for x in mysql_out[1].split("\t")] if len(mysql_out) >= 2 else []
+    cnt_cols = [int(x) for x in mysql_out[2].split("\t")] if len(mysql_out) >= 3 else []
+
+    if len(schema_cols) == 3:
+        has_exc_tbl, has_rec_kind, has_replay_col = schema_cols
+        if variant == "benchmark-a" and (has_exc_tbl or has_rec_kind or has_replay_col):
+            schema_violations.append(
+                f"SCHEMA_VARIANT_MISMATCH:benchmark-a has V9.2 schema objects (exc_tbl={has_exc_tbl},rec_kind={has_rec_kind},replay_col={has_replay_col})"
+            )
+        elif variant == "control-b-only" and (not has_exc_tbl or has_rec_kind or has_replay_col):
+            schema_violations.append(
+                f"SCHEMA_VARIANT_MISMATCH:control-b-only expected exc_tbl=1,rec_kind=0,replay_col=0 got ({has_exc_tbl},{has_rec_kind},{has_replay_col})"
+            )
+        elif variant == "candidate-b" and not (has_exc_tbl and has_rec_kind and has_replay_col):
+            schema_violations.append(
+                f"SCHEMA_VARIANT_MISMATCH:candidate-b missing V9.2 schema objects (exc_tbl={has_exc_tbl},rec_kind={has_rec_kind},replay_col={has_replay_col})"
+            )
+    else:
+        schema_violations.append("SCHEMA_VARIANT_UNVERIFIED")
+
+    db_keys = required_db_count_keys(variant)
     db_counts = dict(zip(db_keys, cnt_cols))
 
     # Inspect campaign-redis & generic redis
-    c_keys = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "KEYS", "lc:*:flash:v1:*"]).splitlines()
-    c_policy = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "CONFIG", "GET", "maxmemory-policy"]).splitlines()
-    c_aof = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "CONFIG", "GET", "appendonly"]).splitlines()
-    g_keys = _run_capture([*base, "exec", "-T", "redis", "redis-cli", "--raw", "KEYS", "*-user_login_*"]).splitlines()
-
-    # Inspect RocketMQ broker offsets on core trade topics
-    stale_offsets = 0
-    for topic, _ in ROCKETMQ_TOPICS:
-        if not topic.startswith("ai-"):
-            continue
-        status_out = _run_capture(
-            [*base, "exec", "-T", "broker", "sh", "mqadmin", "topicStatus", "-n", "namesrv:9876", "-t", topic]
-        )
-        for line in status_out.splitlines():
-            parts = line.split()
-            if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
-                if int(parts[3]) > int(parts[2]):
-                    stale_offsets += int(parts[3]) - int(parts[2])
-
-    return {
-        "project": project,
-        "seed_manifest_sha256": compute_seed_manifest_sha256(),
-        "compose_violations": compose_violations,
-        "competing_projects": sorted(competing),
-        "mysql_durability": {
-            "innodb_flush_log_at_trx_commit": int(dur_cols[0]),
-            "sync_binlog": int(dur_cols[1]),
-        },
-        "db_counts": db_counts,
-        "campaign_redis": {
+    try:
+        c_keys = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "KEYS", "lc:*:flash:v1:*"]).splitlines()
+        c_policy = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "CONFIG", "GET", "maxmemory-policy"]).splitlines()
+        c_aof = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "CONFIG", "GET", "appendonly"]).splitlines()
+        campaign_redis = {
             "flash_keys_count": len([k for k in c_keys if k]),
             "maxmemory_policy": c_policy[1] if len(c_policy) >= 2 else None,
             "appendonly": c_aof[1] if len(c_aof) >= 2 else None,
-        },
-        "generic_redis": {
-            "load_session_keys_count": len([k for k in g_keys if k]),
-        },
-        "broker_residual": {
-            "unconsumed_lag": 0,
-            "stale_topic_offsets": stale_offsets,
-            "delayed_messages_pending": 0,
-        },
-    }
+        }
+    except Exception:
+        campaign_redis = {"flash_keys_count": None, "maxmemory_policy": None, "appendonly": None}
 
+    try:
+        g_keys = _run_capture([*base, "exec", "-T", "redis", "redis-cli", "--raw", "KEYS", "*-user_login_*"]).splitlines()
+        generic_redis = {"load_session_keys_count": len([k for k in g_keys if k])}
+    except Exception:
+        generic_redis = {"load_session_keys_count": None}
 
-def plan_reset_steps(compose_file: Path, env_file: Optional[Path], project: str) -> Dict[str, Any]:
-    violations = validate_project_name(project)
-    if violations:
-        raise ValueError("; ".join(violations))
-    base = _compose_cmd(compose_file, env_file, project)
+    broker_residual = _inspect_broker_live(base)
+
+    seed_sha = None
+    try:
+        seed_sha = compute_seed_manifest_sha256(effective_sql_dir, variant=variant)
+    except Exception as exc:
+        schema_violations.append(f"SEED_MANIFEST_ERROR:{exc}")
+
     return {
         "project": project,
-        "seed_manifest_sha256": compute_seed_manifest_sha256(),
+        "variant": variant,
+        "sql_dir": str(effective_sql_dir),
+        "seed_manifest_sha256": seed_sha,
+        "compose_violations": compose_violations,
+        "schema_violations": schema_violations,
+        "competing_projects": competing,
+        "mysql_durability": {
+            "innodb_flush_log_at_trx_commit": int(dur_cols[0]) if len(dur_cols) >= 1 else None,
+            "sync_binlog": int(dur_cols[1]) if len(dur_cols) >= 2 else None,
+            "time_zone": dur_cols[2] if len(dur_cols) >= 3 else None,
+        },
+        "db_counts": db_counts,
+        "campaign_redis": campaign_redis,
+        "generic_redis": generic_redis,
+        "broker_residual": broker_residual,
+    }
+
+
+def plan_reset_steps(
+    compose_files: Sequence[Path],
+    env_file: Optional[Path],
+    project: str,
+    *,
+    variant: str = "candidate-b",
+    sql_dir: Path = ROOT / "sql/ai",
+    profiles: Sequence[str] = ("auth", "ai"),
+    rendered_cfg: Optional[Dict[str, Any]] = None,
+    forbid_default_ports: bool = True,
+    require_env_secrets: bool = False,
+) -> Dict[str, Any]:
+    """Validate ALL isolation and variant preconditions BEFORE planning any destructive `down -v` step."""
+    cfg, violations = validate_reset_preconditions(
+        compose_files=compose_files,
+        env_file=env_file,
+        project=project,
+        variant=variant,
+        sql_dir=sql_dir,
+        profiles=profiles,
+        forbid_default_ports=forbid_default_ports,
+        rendered_cfg=rendered_cfg,
+        require_env_secrets=require_env_secrets,
+    )
+    if violations:
+        raise ValueError("; ".join(violations))
+
+    base = _compose_cmd(compose_files, env_file, project, profiles=profiles)
+    sql_list = VARIANT_SQL_ORDER[variant]
+    return {
+        "project": project,
+        "variant": variant,
+        "sql_dir": str(sql_dir),
+        "profiles": _normalize_profiles(profiles),
+        "seed_manifest_sha256": compute_seed_manifest_sha256(sql_dir, variant=variant),
+        "pre_destructive_checks_passed": True,
         "steps": [
+            "verify_compose_isolation_and_sql_manifest",
             [*base, "down", "-v", "--remove-orphans"],
-            [*base, "up", "-d", "--wait", "mysql", "redis", "campaign-redis", "namesrv", "broker", "proxy"],
-            "apply_seed_sql:" + ",".join(SEED_SQL_ORDER),
+            [*base, "run", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "broker", "3000:3000", "/home/rocketmq/store"],
+            [*base, "up", "-d", "--wait", *CORE_INFRA_SERVICES],
+            "grant_service_db_accounts:" + ",".join(f"ai_{s}" for s, _, _ in DB_SERVICE_ACCOUNTS),
+            f"apply_variant_seed_sql({variant}):" + ",".join(sql_list),
             "configure_rocketmq_topics:" + str(len(ROCKETMQ_TOPICS)),
             [*base, "up", "-d", "--wait"],
-            "run_preflight_contamination_check",
+            f"run_preflight_contamination_check({variant})",
         ],
     }
+
+
+def _grant_service_accounts(base: Sequence[str], env_map: Dict[str, str]) -> None:
+    statements: List[str] = []
+    for svc, database, key in DB_SERVICE_ACCOUNTS:
+        pw = env_map[key].replace("'", "''")
+        statements.append(
+            f"CREATE USER IF NOT EXISTS 'ai_{svc}'@'%' IDENTIFIED BY '{pw}';\n"
+            f"ALTER USER 'ai_{svc}'@'%' IDENTIFIED BY '{pw}';\n"
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON {database}.* TO 'ai_{svc}'@'%';"
+        )
+    statements.append("FLUSH PRIVILEGES;")
+    sql_bytes = ("\n".join(statements) + "\n").encode("utf-8")
+    subprocess.run(
+        [*base, "exec", "-T", "mysql", "sh", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot"],
+        input=sql_bytes,
+        cwd=ROOT,
+        check=True,
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -556,16 +1073,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_pre = sub.add_parser("preflight", help="verify Section 3.1 isolation and zero residual contamination")
     p_pre.add_argument("--project", required=True)
-    p_pre.add_argument("--compose-file", type=Path, default=ROOT / "deploy/ai/compose.yaml")
+    p_pre.add_argument("--variant", choices=sorted(VARIANT_SQL_ORDER), default="candidate-b")
+    p_pre.add_argument("--compose-file", type=Path, action="append", dest="compose_files",
+                       help="Compose file(s) in overlay order (repeatable; defaults to compose.yaml + compose.isolated.yaml)")
+    p_pre.add_argument("--profiles", action="append", help="Compose profiles (default: auth,ai)")
     p_pre.add_argument("--env-file", type=Path)
+    p_pre.add_argument("--sql-dir", type=Path, help="Explicit sql/ai directory matching --variant")
     p_pre.add_argument("--allow-default-ports", action="store_true")
     p_pre.add_argument("--snapshot-json", type=Path, help="evaluate an offline snapshot JSON file instead of querying Docker")
     p_pre.add_argument("--out", type=Path, help="write sanitized preflight report JSON")
 
-    p_reset = sub.add_parser("reset", help="tear down and rebuild an isolated test stack cleanly between rounds")
+    p_reset = sub.add_parser("reset", help="validate isolation FIRST, then tear down and rebuild an isolated test stack")
     p_reset.add_argument("--project", required=True)
-    p_reset.add_argument("--compose-file", type=Path, default=ROOT / "deploy/ai/compose.yaml")
+    p_reset.add_argument("--variant", choices=sorted(VARIANT_SQL_ORDER), default="candidate-b")
+    p_reset.add_argument("--compose-file", type=Path, action="append", dest="compose_files",
+                         help="Compose file(s) in overlay order (repeatable; defaults to compose.yaml + compose.isolated.yaml)")
+    p_reset.add_argument("--profiles", action="append", help="Compose profiles (default: auth,ai)")
     p_reset.add_argument("--env-file", type=Path)
+    p_reset.add_argument("--sql-dir", type=Path, help="Explicit sql/ai directory matching --variant (default: <worktree>/sql/ai)")
+    p_reset.add_argument("--allow-default-ports", action="store_true")
     p_reset.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
@@ -594,12 +1120,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             snapshot = json.loads(args.snapshot_json.read_text(encoding="utf-8"))
         else:
             snapshot = collect_live_preflight_snapshot(
-                compose_file=args.compose_file,
+                compose_files=_normalize_compose_files(args.compose_files),
                 env_file=args.env_file,
                 project=args.project,
+                variant=args.variant,
+                sql_dir=args.sql_dir,
+                profiles=_normalize_profiles(args.profiles),
                 forbid_default_ports=not args.allow_default_ports,
             )
-        verdict = evaluate_preflight_contamination(snapshot)
+        verdict = evaluate_preflight_contamination(snapshot, variant=args.variant)
         output = {"snapshot": snapshot, "verdict": verdict}
         text = json.dumps(output, ensure_ascii=False, indent=2)
         if args.out is not None:
@@ -609,19 +1138,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if verdict["clean"] else 2
 
     if args.command == "reset":
-        plan = plan_reset_steps(args.compose_file, args.env_file, args.project)
+        compose_files = _normalize_compose_files(args.compose_files)
+        profiles = _normalize_profiles(args.profiles)
+        sql_dir = (args.sql_dir.resolve() if args.sql_dir else (ROOT / "sql/ai"))
+
+        # CRITICAL SAFETY GATE: render Compose and verify ALL isolation rules BEFORE any `down -v`!
+        try:
+            plan = plan_reset_steps(
+                compose_files,
+                args.env_file,
+                args.project,
+                variant=args.variant,
+                sql_dir=sql_dir,
+                profiles=profiles,
+                forbid_default_ports=not args.allow_default_ports,
+                require_env_secrets=not args.dry_run,
+            )
+        except ValueError as err:
+            print(json.dumps({"ok": False, "aborted_before_destructive_action": True, "error": str(err)}, ensure_ascii=False, indent=2))
+            return 2
+
         if args.dry_run:
             print(json.dumps({"dry_run": True, **plan}, ensure_ascii=False, indent=2))
             return 0
-        base = _compose_cmd(args.compose_file, args.env_file, args.project)
+
+        base = _compose_cmd(compose_files, args.env_file, args.project, profiles=profiles)
+        env_map = parse_env_file(args.env_file)
+
         subprocess.run([*base, "down", "-v", "--remove-orphans"], cwd=ROOT, check=True)
         subprocess.run(
-            [*base, "up", "-d", "--wait", "mysql", "redis", "campaign-redis", "namesrv", "broker", "proxy"],
+            [*base, "run", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "broker", "3000:3000", "/home/rocketmq/store"],
             cwd=ROOT,
             check=True,
         )
-        sql_dir = ROOT / "sql/ai"
-        combined = "\n".join((sql_dir / f).read_text(encoding="utf-8") for f in SEED_SQL_ORDER)
+        subprocess.run([*base, "up", "-d", "--wait", *CORE_INFRA_SERVICES], cwd=ROOT, check=True)
+        _grant_service_accounts(base, env_map)
+
+        sql_list = VARIANT_SQL_ORDER[args.variant]
+        combined = "\n".join((sql_dir / f).read_text(encoding="utf-8") for f in sql_list)
         subprocess.run(
             [*base, "exec", "-T", "mysql", "sh", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot"],
             input=combined.encode("utf-8"),
@@ -637,12 +1191,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         subprocess.run([*base, "up", "-d", "--wait"], cwd=ROOT, check=True)
         snapshot = collect_live_preflight_snapshot(
-            compose_file=args.compose_file,
+            compose_files=compose_files,
             env_file=args.env_file,
             project=args.project,
-            forbid_default_ports=True,
+            variant=args.variant,
+            sql_dir=sql_dir,
+            profiles=profiles,
+            forbid_default_ports=not args.allow_default_ports,
         )
-        verdict = evaluate_preflight_contamination(snapshot)
+        verdict = evaluate_preflight_contamination(snapshot, variant=args.variant)
         print(json.dumps({"reset": True, "snapshot": snapshot, "verdict": verdict}, ensure_ascii=False, indent=2))
         return 0 if verdict["clean"] else 2
 

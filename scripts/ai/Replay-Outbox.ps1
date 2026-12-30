@@ -11,10 +11,16 @@ param(
     [string] $Reason,
     [switch] $Apply,
     [switch] $FromQuarantine,
-    [ValidateSet('creation-grant','campaign-sold')][string] $ConsumerGroup
+    [ValidateSet('creation-grant','campaign-sold')][string] $ConsumerGroup,
+    [string[]] $ComposeFile = @((Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml')),
+    [string] $EnvFile = '',
+    [string] $Project = ''
 )
 $ErrorActionPreference = 'Stop'
-$stack = Join-Path $PSScriptRoot '../../deploy/ai/compose.yaml'
+$composeArgs = @()
+foreach ($cf in $ComposeFile) { $composeArgs += @('-f', $cf) }
+if ($EnvFile) { $composeArgs += @('--env-file', $EnvFile) }
+if ($Project) { $composeArgs += @('--project-name', $Project) }
 # Producer, consumer, group, business key.
 $routes = @{
     'ai-campaign-confirm' = 'campaign','campaign','campaign-confirm','purchaseNo'
@@ -38,7 +44,7 @@ if ($ConsumerGroup) {
 }
 $database = "ai_${sender}_db"
 function Invoke-ReplaySql([string] $Sql) {
-    $result = $Sql | docker compose -f $stack exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN --default-character-set=utf8mb4'
+    $result = $Sql | docker compose @composeArgs exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN --default-character-set=utf8mb4'
     if ($LASTEXITCODE) { throw 'Outbox query or transaction failed' }
     return $result
 }
@@ -58,7 +64,7 @@ $bodyCheck = '1'
 if ($deadLetter) {
     if (!$group -or $QueueId -lt 0 -or $Offset -lt 0) { throw 'A DLQ requires a mapped consumer group, queue and offset' }
     $dlq = "%DLQ%$group"
-    $lines = docker compose -f $stack exec -T broker sh mqadmin queryMsgByOffset -n namesrv:9876 -b ai-v0 -t $dlq -i $QueueId -o $Offset -f UTF-8
+    $lines = docker compose @composeArgs exec -T broker sh mqadmin queryMsgByOffset -n namesrv:9876 -b ai-v0 -t $dlq -i $QueueId -o $Offset -f UTF-8
     if ($LASTEXITCODE -or !($lines -match "^Topic:\s+$dlq\s*$") -or
         !($lines -match "^Queue ID:\s+$QueueId\s*$") -or !($lines -match "^Queue Offset:\s+$Offset\s*$")) {
         throw 'No matching dead letter on the local broker'
