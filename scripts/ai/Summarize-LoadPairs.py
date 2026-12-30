@@ -112,18 +112,25 @@ def extract_round_metrics(raw_round: Dict[str, Any]) -> Dict[str, Any]:
     client_to_payable_p99 = _safe_p99(live_polls.get("client_to_payable_ms"))
 
     admission_503 = summary.get("admission_unavailable")
-    if admission_503 is None:
+    if admission_503 is None and isinstance(responses, dict) and responses:
         admission_503 = responses.get("admission_unavailable", 0)
     unknown_cnt = responses.get("unknown", 0)
     other_http = sum(int(v) for k, v in responses.items() if str(k).startswith("http_"))
 
+    fulfillment = summary.get("fulfillment") or {}
     terminal_actions = summary.get("terminal_actions") or {}
-    payment_samples = terminal_actions.get("payment_samples")
+    payment_samples = fulfillment.get("paid_and_granted")
+    if payment_samples is None:
+        payment_samples = terminal_actions.get("payment_samples")
     if payment_samples is None and isinstance(raw_round.get("after_terminal_probes"), dict):
         payment_samples = raw_round["after_terminal_probes"].get("paid_and_granted")
+    paid_to_grant_p99 = _safe_p99(fulfillment.get("paid_to_grant_ms"))
 
     queue_rejections = summary.get("queue_rejections") or {}
     queue_rejected_total = sum(int(v) for v in queue_rejections.values())
+
+    raw_ledger_ok = raw_round.get("ledger_ok", summary.get("ledger_ok"))
+    ledger_ok = None if raw_ledger_ok is None else bool(raw_ledger_ok)
 
     return {
         "label": raw_round.get("label") or summary.get("label"),
@@ -139,7 +146,7 @@ def extract_round_metrics(raw_round: Dict[str, Any]) -> Dict[str, Any]:
         "gateway_busy": summary.get("gateway_busy", responses.get("gateway_busy", 0)),
         "campaign_busy": summary.get("campaign_busy", responses.get("campaign_busy", 0)),
         "sold_out": summary.get("sold_out", responses.get("sold_out", 0)),
-        "admission_503": int(admission_503) if admission_503 is not None else 0,
+        "admission_503": (int(admission_503) if admission_503 is not None else None),
         "unknown": int(unknown_cnt),
         "other_errors": int(other_http),
         "throughput_with_drain": None if throughput is None else float(throughput),
@@ -147,11 +154,12 @@ def extract_round_metrics(raw_round: Dict[str, Any]) -> Dict[str, Any]:
         "acceptance_rate_sent_pct": acc_sent_pct,
         "order_create_p99_ms": order_create_p99,
         "client_to_payable_p99_ms": client_to_payable_p99,
+        "paid_to_grant_p99_ms": paid_to_grant_p99,
         "order_drain_s": None if order_drain_s is None else float(order_drain_s),
         "payment_samples": payment_samples,
         "payment_samples_sufficient": (int(payment_samples) >= 1000) if payment_samples is not None else None,
         "contaminated": bool(raw_round.get("contaminated", summary.get("contaminated", False))),
-        "ledger_ok": bool(raw_round.get("ledger_ok", summary.get("ledger_ok", True))),
+        "ledger_ok": ledger_ok,
     }
 
 
@@ -233,13 +241,27 @@ def summarize_ab_pairs(
     for pair in ab_pairs:
         ra = extract_round_metrics(pair["a"])
         rb = extract_round_metrics(pair["b"])
-        tier = str(pair.get("tier_qps") or ra.get("tier_qps") or rb.get("tier_qps") or "unknown")
+        tier_val = pair.get("tier_qps") or ra.get("tier_qps") or rb.get("tier_qps")
+        tier = str(tier_val if tier_val is not None else "unknown")
+        tier_mismatch = (
+            ra.get("tier_qps") is not None
+            and rb.get("tier_qps") is not None
+            and ra.get("tier_qps") != rb.get("tier_qps")
+        ) or (
+            pair.get("tier_qps") is not None
+            and (
+                (ra.get("tier_qps") is not None and ra.get("tier_qps") != pair.get("tier_qps"))
+                or (rb.get("tier_qps") is not None and rb.get("tier_qps") != pair.get("tier_qps"))
+            )
+        )
         by_tier.setdefault(tier, []).append(
             {
                 "pair_id": pair.get("pair_id"),
                 "order": pair.get("order", "AB"),
                 "contaminated": ra["contaminated"] or rb["contaminated"],
-                "ledger_ok": ra["ledger_ok"] and rb["ledger_ok"],
+                "tier_mismatch": tier_mismatch,
+                "ledger_failed": (ra["ledger_ok"] is False) or (rb["ledger_ok"] is False),
+                "ledger_unverified": (ra["ledger_ok"] is None) or (rb["ledger_ok"] is None),
                 "b_admission_503": rb["admission_503"],
                 "throughput_rel_pct": _rel_pct(ra["throughput_with_drain"], rb["throughput_with_drain"]),
                 "acceptance_planned_pp": _pp_diff(ra["acceptance_rate_planned_pct"], rb["acceptance_rate_planned_pct"]),
@@ -253,26 +275,34 @@ def summarize_ab_pairs(
     aa_tiers = (aa_summary or {}).get("tiers") or {}
     tiers_out: Dict[str, Any] = {}
     for tier, rows in sorted(by_tier.items()):
-        valid = [r for r in rows if not r["contaminated"]]
-        contaminated_count = len(rows) - len(valid)
-        ledger_failures = sum(1 for r in valid if not r["ledger_ok"])
-        admission_503_total = sum(int(r["b_admission_503"]) for r in valid)
+        valid = [r for r in rows if not r["contaminated"] and not r["tier_mismatch"]]
+        contaminated_count = sum(1 for r in rows if r["contaminated"])
+        tier_mismatch_count = sum(1 for r in rows if r["tier_mismatch"])
+        ledger_failures = sum(1 for r in valid if r["ledger_failed"])
+        ledger_unverified = sum(1 for r in valid if (not r["ledger_failed"]) and r["ledger_unverified"])
+        admission_503_missing = sum(1 for r in valid if r["b_admission_503"] is None)
+        admission_503_total = sum(int(r["b_admission_503"]) for r in valid if r["b_admission_503"] is not None)
 
         metrics_out: Dict[str, Any] = {}
         worst_pair: Dict[str, Any] = {}
-        aa_tier_metrics = (aa_tiers.get(tier) or {}).get("metrics") or {}
+        aa_tier_obj = aa_tiers.get(tier) or {}
+        aa_tier_valid_pairs = int(aa_tier_obj.get("valid_pairs") or 0)
+        aa_tier_metrics = aa_tier_obj.get("metrics") or {}
 
         any_exceeds_q3_regression = False
         any_mild_regression = False
         any_exceeds_q3_improvement = False
+        any_missing_core_metric = False
+        any_missing_aa_q3 = (aa_tier_valid_pairs < min_formal_pairs)
 
         for ab_key, aa_key, higher_is_better in CORE_METRICS:
             vals = [r[ab_key] for r in valid]
             dist = distribution_summary(vals)
             aa_q3 = (aa_tier_metrics.get(aa_key) or {}).get("q3")
+            if aa_q3 is None:
+                any_missing_aa_q3 = True
             median = dist["median"]
 
-            # Identify worst round for this metric
             numbered = [(r["pair_id"], r[ab_key]) for r in valid if r[ab_key] is not None]
             if numbered:
                 worst = min(numbered, key=lambda x: x[1]) if higher_is_better else max(numbered, key=lambda x: x[1])
@@ -281,6 +311,8 @@ def summarize_ab_pairs(
                 worst_pair[ab_key] = None
 
             metric_status = "NO_DATA"
+            if median is None or dist["n"] < min_formal_pairs:
+                any_missing_core_metric = True
             if median is not None:
                 is_adverse = (median < 0) if higher_is_better else (median > 0)
                 is_favorable = (median > 0) if higher_is_better else (median < 0)
@@ -301,10 +333,16 @@ def summarize_ab_pairs(
 
         if ledger_failures > 0 or admission_503_total > 0:
             verdict = "FAIL_CORRECTNESS_OR_503"
-        elif contaminated_count > 0:
+        elif contaminated_count > 0 or tier_mismatch_count > 0:
             verdict = "INVALID_CONTAMINATED_RERUN_PAIR"
+        elif ledger_unverified > 0 or admission_503_missing > 0:
+            verdict = "INSUFFICIENT_DATA_UNVERIFIED_LEDGER_OR_503"
         elif len(valid) < min_formal_pairs:
             verdict = "QUICK_SCREEN_INSUFFICIENT_PAIRS"
+        elif any_missing_core_metric:
+            verdict = "INSUFFICIENT_DATA_MISSING_CORE_METRICS"
+        elif any_missing_aa_q3:
+            verdict = "INSUFFICIENT_DATA_MISSING_AA_BASELINE"
         elif any_exceeds_q3_regression:
             verdict = "PAUSE_AND_INVESTIGATE"
         elif any_mild_regression:
@@ -318,8 +356,12 @@ def summarize_ab_pairs(
             "total_pairs": len(rows),
             "valid_pairs": len(valid),
             "contaminated_pairs": contaminated_count,
+            "tier_mismatch_pairs": tier_mismatch_count,
             "ledger_failures": ledger_failures,
+            "ledger_unverified_pairs": ledger_unverified,
+            "b_admission_503_missing_pairs": admission_503_missing,
             "b_admission_503_total": admission_503_total,
+            "aa_valid_pairs": aa_tier_valid_pairs,
             "verdict": verdict,
             "metrics": metrics_out,
             "worst_pairs": worst_pair,

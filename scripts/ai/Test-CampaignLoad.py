@@ -1151,7 +1151,7 @@ def run_segmented(args):
                     arrival_rate=args.arrival_rate,
                     workers=args.workers,
                     submit_fn=do_submit,
-                    on_window_start=install_window_sessions,
+                    prepare_window_fn=install_window_sessions,
                     on_accepted=lambda att: poll_scheduler.schedule(att.user_id, att.request_id, att.purchase_no, att.submit_mono_s),
                     writer=writer,
                 )
@@ -1173,6 +1173,8 @@ def run_segmented(args):
                 wait_for("segmented order creation drain", orders_drained, timeout=max(120, args.duration))
                 orders_ready_at = time.perf_counter()
 
+            # Drain all pending live-lookup polls before stopping so last-window orders are observed & assigned!
+            poll_scheduler.drain_pending(timeout_s=max(35.0, float(args.window_seconds)))
             live_poll_summary = poll_scheduler.stop()
             terminal_summary = terminal_scheduler.drain_and_close() if use_terminal else None
 
@@ -1205,7 +1207,20 @@ def run_segmented(args):
                                COALESCE((SELECT CAST(MIN(l.user_id) AS CHAR) FROM ai_creation_db.credit_ledger l WHERE l.biz_type='ORDER' AND l.biz_id=o.order_no AND l.action='GRANT'), ''),
                                COALESCE((SELECT SUM(l.delta_available) FROM ai_creation_db.credit_ledger l WHERE l.biz_type='ORDER' AND l.biz_id=o.order_no AND l.action='GRANT'), -1),
                                TIMESTAMPDIFF(MICROSECOND, COALESCE(i.accepted_at,p.created_at), o.created_at) DIV 1000,
-                               TIMESTAMPDIFF(MICROSECOND, COALESCE(i.accepted_at,p.created_at), r.created_at) DIV 1000
+                               TIMESTAMPDIFF(MICROSECOND, COALESCE(i.accepted_at,p.created_at), r.created_at) DIV 1000,
+                               (SELECT TIMESTAMPDIFF(MICROSECOND, o.paid_at, MIN(l.created_at)) DIV 1000
+                                  FROM ai_creation_db.credit_ledger l
+                                 WHERE l.biz_type='ORDER' AND l.biz_id=o.order_no AND l.action='GRANT' AND o.paid_at IS NOT NULL),
+                               (SELECT TIMESTAMPDIFF(MICROSECOND, o.paid_at, MIN(f.created_at)) DIV 1000
+                                  FROM ai_campaign_db.campaign_stock_flow f
+                                 WHERE f.reservation_id=r.reservation_id AND f.operation='SELL' AND o.paid_at IS NOT NULL),
+                               (SELECT TIMESTAMPDIFF(MICROSECOND, o.paid_at, MIN(oc.processed_at)) DIV 1000
+                                  FROM ai_creation_db.outbox_event ge
+                                  JOIN ai_order_db.consumed_event oc
+                                    ON oc.consumer_group='order-fulfillment' AND oc.event_id=ge.event_id
+                                 WHERE ge.topic='ai-credit-granted' AND ge.biz_id=CAST(o.order_no AS CHAR) AND o.paid_at IS NOT NULL),
+                               COALESCE((SELECT oe.reason FROM ai_order_db.order_exception oe WHERE oe.order_no=o.order_no ORDER BY oe.exception_id DESC LIMIT 1), ''),
+                               COALESCE((SELECT oe.status FROM ai_order_db.order_exception oe WHERE oe.order_no=o.order_no ORDER BY oe.exception_id DESC LIMIT 1), '')
                           FROM ai_campaign_db.purchase_request p
                           LEFT JOIN ai_campaign_db.campaign_intent i USING(purchase_no)
                           LEFT JOIN ai_campaign_db.campaign_reservation r USING(purchase_no)
@@ -1234,6 +1249,11 @@ def run_segmented(args):
                             grant_credits=None if int(cols[24]) < 0 else int(cols[24]),
                             order_create_ms=None if cols[25] == "NULL" else int(cols[25]),
                             reserve_ms=None if cols[26] == "NULL" else int(cols[26]),
+                            paid_to_grant_ms=None if cols[27] == "NULL" else int(cols[27]),
+                            paid_to_sell_ms=None if cols[28] == "NULL" else int(cols[28]),
+                            paid_to_fulfilled_ms=None if cols[29] == "NULL" else int(cols[29]),
+                            order_exception_reason=cols[30] or None,
+                            order_exception_status=cols[31] or None,
                         ))
                     yield rows_out
 
@@ -1245,8 +1265,11 @@ def run_segmented(args):
                 terminal_assignments=terminal_scheduler.assignments if use_terminal else {},
                 chunk_iter=iter_ledger_chunks(),
                 require_natural_expiry_converged=args.require_natural_expiry_converged,
+                require_all_orders_assigned=(use_terminal or args.require_natural_expiry_converged),
                 writer=writer,
             )
+            if use_terminal:
+                terminal_summary = terminal_scheduler.summary(confirmed_orders_total=ledger["orders_confirmed"])
             drain_s = round(max(0.0, orders_ready_at - arrival_result["admitted_mono_s"]), 2)
             total_span_s = max(0.001, orders_ready_at - arrival_result["started_mono_s"])
             accepted_cnt = arrival_result["responses"].get("accepted", 0)
@@ -1277,9 +1300,12 @@ def run_segmented(args):
                 "orders_per_second_with_drain": round(ledger["orders_confirmed"] / total_span_s, 2),
                 "responses": arrival_result["responses"],
                 "admission_ms": arrival_result["admission_ms"],
+                "session_prepare_ms": arrival_result["session_prepare_ms"],
                 "order_create_ms": ledger["order_create_ms"],
                 "reservation_ms": ledger["reservation_ms"],
                 "inventory": ledger["inventory"],
+                "coverage": ledger["coverage"],
+                "fulfillment": ledger["fulfillment"],
                 "order_states": ledger["order_states"],
                 "queue_rejections": ledger["queue_rejections"],
                 "natural_expiry": ledger["natural_expiry"],
@@ -1315,7 +1341,8 @@ if __name__ == "__main__":
     parser.add_argument("--redis-prefix", default="lingcanvas")
     parser.add_argument("--restart", action="store_true")
     parser.add_argument("--mode", choices=("MYSQL", "REDIS_MQ"), default="REDIS_MQ")
-    parser.add_argument("--compose-file", type=Path)
+    parser.add_argument("--compose-file", type=Path, action="append",
+                        help="Docker Compose file(s) in overlay order (repeatable for isolated overlays)")
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--project")
     parser.add_argument("--gateway-port", type=int, default=GATEWAY_PORT)
@@ -1379,7 +1406,9 @@ if __name__ == "__main__":
     if not 0 <= options.sold_out_probes <= 10000:
         parser.error("Require 0 <= sold-out probes <= 10000")
     if options.compose_file:
-        COMPOSE[3] = str(options.compose_file.resolve())
+        COMPOSE[:] = ["docker", "compose"]
+        for cf in options.compose_file:
+            COMPOSE.extend(["-f", str(cf.resolve())])
     if options.env_file:
         COMPOSE.extend(["--env-file", str(options.env_file.resolve())])
     if options.project:

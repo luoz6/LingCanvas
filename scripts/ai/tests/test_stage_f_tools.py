@@ -34,6 +34,7 @@ def _load_module(name: str, filename: str):
 
 prep = _load_module("prepare_load_test_stack", "Prepare-LoadTestStack.py")
 stats = _load_module("summarize_load_pairs", "Summarize-LoadPairs.py")
+artifacts = _load_module("verify_release_artifacts", "Verify-ReleaseArtifacts.py")
 
 
 class FakeClock:
@@ -157,6 +158,73 @@ class TestStageFF11(unittest.TestCase):
         self.assertEqual(summary["client_to_payable_ms"]["samples"], 10)
         self.assertIsNotNone(summary["client_to_payable_ms"]["p99"])
 
+    def test_f11_immediate_on_accepted_during_60s_virtual_window_and_drain_pending(self):
+        """Regression for review finding #3: request #0 in a 60s window MUST trigger on_accepted at t=0s, NOT t=59s."""
+        clock = FakeClock(0.0)
+        windows = f11.plan_windows(arrival_rate=1, duration_s=60, window_seconds=60, base_user_id=2000, campaign_id=55)
+
+        callback_times = {}
+        accepted_event = threading.Event()
+        expected_next = [0]
+
+        def submit_fn(idx: int, uid: int, req_key: str):
+            return "accepted", 1.0, str(70_000 + idx)
+
+        def on_accepted(att):
+            callback_times[att.index] = clock()
+            if att.index == expected_next[0]:
+                accepted_event.set()
+
+        def synced_sleep(dt: float):
+            # Ensure previous worker completed before advancing virtual clock (models instant HTTP completion)
+            accepted_event.wait(timeout=2.0)
+            accepted_event.clear()
+            expected_next[0] += 1
+            clock.advance(dt)
+
+        prep_times = []
+        res = f11.run_segmented_arrivals(
+            windows=windows,
+            arrival_rate=1,
+            workers=1,
+            submit_fn=submit_fn,
+            clock=clock,
+            sleep_fn=synced_sleep,
+            prepare_window_fn=lambda w: prep_times.append((w.window_index, clock())),
+            on_accepted=on_accepted,
+        )
+        self.assertEqual(res["planned"], 60)
+        self.assertEqual(res["sent"], 60)
+        # Window 0 preparation ran before t=0 arrival clock started
+        self.assertEqual(prep_times, [(0, 0.0)])
+        # Request #0 triggered callback at t=0.0s (NOT 59.0s!), request #10 at t=10.0s, request #59 at t=59.0s!
+        self.assertEqual(callback_times[0], 0.0)
+        self.assertEqual(callback_times[10], 10.0)
+        self.assertEqual(callback_times[59], 59.0)
+
+        # Verify LiveLookupScheduler.drain_pending waits for last-window scheduled items before stop()
+        seen = []
+
+        def fetch_fn(uid: int, key: str, pno: str):
+            return 200, "PENDING_PAYMENT", f"ord-{pno}", ""
+
+        sched = f11.LiveLookupScheduler(
+            qps=200,
+            workers=4,
+            fetch_fn=fetch_fn,
+            on_payable=lambda uid, key, pno, ono, t: seen.append(pno),
+            seed=7,
+            poll_window_s=10.0,
+        )
+        sched.start()
+        for i in range(5):
+            sched.schedule(3000 + i, f"k-{i}", str(500 + i))
+        drained = sched.drain_pending(timeout_s=5.0)
+        summary = sched.stop()
+        self.assertTrue(drained)
+        self.assertEqual(len(seen), 5)
+        self.assertEqual(summary["pending_on_stop"], 0)
+
     def test_f11_terminal_action_planner_and_scheduler_reproducible_60_20_20_ratios(self):
         p1 = f11.TerminalActionPlanner(0.6, 0.2, 0.2, seed=999)
         p2 = f11.TerminalActionPlanner(0.6, 0.2, 0.2, seed=999)
@@ -279,6 +347,89 @@ class TestStageFF11(unittest.TestCase):
         self.assertIn("ORDER_RESERVATION_MISMATCH", err_codes)
         self.assertIn("NATURAL_EXPIRY_INVALID_STATE", err_codes)
 
+    def test_f11_ledger_rejects_all_review_counterexamples_and_computes_fulfillment_p99(self):
+        """Regression for review finding #4 (counterexamples 1, 2, 3) + per-order PAID->GRANT P99."""
+        # Counterexample 1: CONFIRMED intent missing reservation and order, stock still 1/1 -> MUST FAIL!
+        ce1 = f11.verify_segmented_ledger(
+            expected_mode="REDIS_MQ",
+            stock_total=1,
+            available_stock=1,
+            accepted_purchases={"1": (101, "load-1-0", 0, 1.0)},
+            terminal_assignments={},
+            chunk_iter=[[
+                f11.LedgerRow("1", "101", "load-1-0", "REDIS_MQ", "CONFIRMED", "-", None, None, None, None,
+                              0, 0, 0, None, None, None, None, None, None, None, None, None, 0, None, None)
+            ]],
+            require_natural_expiry_converged=False,
+        )
+        self.assertFalse(ce1["ok"])
+        ce1_errs = {a["error"] for a in ce1["anomalies_sample"]}
+        self.assertIn("CONFIRMED_MISSING_RESERVATION", ce1_errs)
+        self.assertIn("CONFIRMED_MISSING_ORDER", ce1_errs)
+
+        # Counterexample 2: PENDING_PAYMENT + RESERVED order unassigned with require_natural_expiry_converged=True -> MUST FAIL!
+        ce2 = f11.verify_segmented_ledger(
+            expected_mode="REDIS_MQ",
+            stock_total=1,
+            available_stock=0,
+            accepted_purchases={"1": (101, "load-1-0", 0, 1.0)},
+            terminal_assignments={},
+            chunk_iter=[[
+                f11.LedgerRow("1", "101", "load-1-0", "REDIS_MQ", "CONFIRMED", "-", "r1", "RESERVED", "101", "o1",
+                              1, 0, 0, "o1", "PENDING_PAYMENT", "101", "r1", 45, 20, "NONE", None, None, 0, None, None)
+            ]],
+            require_natural_expiry_converged=True,
+        )
+        self.assertFalse(ce2["ok"])
+        ce2_errs = {a["error"] for a in ce2["anomalies_sample"]}
+        self.assertIn("CONFIRMED_ORDER_UNASSIGNED_TERMINAL_ACTION", ce2_errs)
+        self.assertIn("UNASSIGNED_ORDER_NOT_CONVERGED", ce2_errs)
+        self.assertEqual(ce2["coverage"]["unassigned_orders"], 1)
+
+        # Counterexample 3: Payment PAID on CLOSED order with no grant and no reservation -> MUST FAIL!
+        ce3 = f11.verify_segmented_ledger(
+            expected_mode="REDIS_MQ",
+            stock_total=1,
+            available_stock=1,
+            accepted_purchases={"1": (101, "load-1-0", 0, 1.0)},
+            terminal_assignments={"1": "cancel"},
+            chunk_iter=[[
+                f11.LedgerRow("1", "101", "load-1-0", "REDIS_MQ", "CONFIRMED", "-", None, None, None, None,
+                              0, 0, 0, "o1", "CLOSED", "101", None, 45, 20, "NONE", "PAID", 45, 0, None, None,
+                              order_exception_reason="PAYMENT_AFTER_CLOSE", order_exception_status="OPEN")
+            ]],
+            require_natural_expiry_converged=False,
+        )
+        self.assertFalse(ce3["ok"])
+        ce3_errs = {a["error"] for a in ce3["anomalies_sample"]}
+        self.assertIn("LATE_PAYMENT_AFTER_CLOSE", ce3_errs)
+        self.assertIn("ORDER_MISSING_RESERVATION", ce3_errs)
+        self.assertEqual(ce3["fulfillment"]["late_payment_after_close_count"], 1)
+
+        # Verify per-order PAID->GRANT / PAID->SELL / PAID->FULFILLED quantiles
+        ok_paid = f11.verify_segmented_ledger(
+            expected_mode="REDIS_MQ",
+            stock_total=2,
+            available_stock=0,
+            accepted_purchases={"1": (101, "load-2-0", 0, 1.0), "2": (102, "load-2-1", 0, 1.1)},
+            terminal_assignments={"1": "pay", "2": "pay"},
+            chunk_iter=[[
+                f11.LedgerRow("1", "101", "load-2-0", "REDIS_MQ", "CONFIRMED", "-", "r1", "SOLD", "101", "o1",
+                              1, 1, 0, "o1", "PAID", "101", "r1", 45, 20, "GRANTED", "PAID", 45, 1, "101", 20,
+                              120, 60, paid_to_grant_ms=250, paid_to_sell_ms=180, paid_to_fulfilled_ms=310),
+                f11.LedgerRow("2", "102", "load-2-1", "REDIS_MQ", "CONFIRMED", "-", "r2", "SOLD", "102", "o2",
+                              1, 1, 0, "o2", "PAID", "102", "r2", 45, 20, "GRANTED", "PAID", 45, 1, "102", 20,
+                              140, 70, paid_to_grant_ms=900, paid_to_sell_ms=400, paid_to_fulfilled_ms=1100),
+            ]],
+            require_natural_expiry_converged=True,
+        )
+        self.assertTrue(ok_paid["ok"], ok_paid["anomalies_sample"])
+        self.assertEqual(ok_paid["fulfillment"]["paid_and_granted"], 2)
+        self.assertEqual(ok_paid["fulfillment"]["paid_to_grant_ms"]["p99"], 900)
+        self.assertEqual(ok_paid["fulfillment"]["paid_to_sell_ms"]["p99"], 400)
+        self.assertEqual(ok_paid["fulfillment"]["paid_to_fulfilled_ms"]["p99"], 1100)
+        self.assertTrue(ok_paid["fulfillment"]["paid_to_grant_p99_within_3s"])
+
     def test_f11_capacity_guard_and_cli_validation(self):
         with self.assertRaises(ValueError):
             f11.validate_capacity_guard(stock=180_000, planned_requests=180_000, max_holds_limit=10_000, allow_exceed_max_holds=False)
@@ -303,7 +454,7 @@ class TestStageFF11(unittest.TestCase):
 class TestStageFF12(unittest.TestCase):
     def _clean_compose_cfg(self, project: str = "v92-h01-a1"):
         return {
-            "volumes": {v: {"name": f"{project}_{v}"} for v in prep.REQUIRED_ISOLATED_VOLUMES},
+            "volumes": {v: {"name": f"{project}_{v}"} for v in prep.CORE_ISOLATED_VOLUMES},
             "services": {
                 "campaign": {
                     "ports": [{"published": "26101", "target": 16101}],
@@ -311,6 +462,12 @@ class TestStageFF12(unittest.TestCase):
                         "SPRING_DATA_REDIS_HOST": "campaign-redis",
                         "AI_CATALOG_REDIS_HOST": "redis",
                     },
+                },
+                "order": {"ports": [{"published": "26102", "target": 16102}]},
+                "pay": {"ports": [{"published": "26103", "target": 16103}]},
+                "creation": {
+                    "ports": [{"published": "26104", "target": 16104}],
+                    "volumes": [{"type": "volume", "source": "wan-receipts", "target": "/wan-receipts"}],
                 },
                 "gateway": {"ports": [{"published": "26085", "target": 16085}]},
             },
@@ -423,12 +580,42 @@ class TestStageFF12(unittest.TestCase):
         self.assertEqual(raised["report_category"], "raised_capacity_single_campaign_soak")
         self.assertEqual(raised["manifest"]["expected_paid_orders"], 162_000)
 
-        # Reset --dry-run refuses shared default project, succeeds for isolated project
+        # Reset --dry-run refuses shared default project & unisolated compose BEFORE down -v, succeeds with isolated cfg
         with self.assertRaises(ValueError):
-            prep.plan_reset_steps(ROOT / "deploy/ai/compose.yaml", None, "lingcanvas-ai-v0")
-        plan = prep.plan_reset_steps(ROOT / "deploy/ai/compose.yaml", None, "v92-h01-a1")
+            prep.plan_reset_steps(
+                [ROOT / "deploy/ai/compose.yaml"], None, "lingcanvas-ai-v0",
+                rendered_cfg=self._clean_compose_cfg("lingcanvas-ai-v0"),
+            )
+        plan = prep.plan_reset_steps(
+            [ROOT / "deploy/ai/compose.yaml", ROOT / "deploy/ai/compose.isolated.yaml"],
+            None,
+            "v92-h01-a1",
+            variant="candidate-b",
+            sql_dir=ROOT / "sql/ai",
+            rendered_cfg=self._clean_compose_cfg("v92-h01-a1"),
+        )
+        self.assertTrue(plan["pre_destructive_checks_passed"])
         self.assertEqual(len(plan["seed_manifest_sha256"]), 64)
-        self.assertIn("41-campaign-confirm-replay-lifecycle.sql", plan["steps"][2])
+        self.assertEqual(plan["steps"][0], "verify_compose_isolation_and_sql_manifest")
+        self.assertTrue(any("grant_service_db_accounts" in str(s) for s in plan["steps"]))
+        self.assertTrue(any("41-campaign-confirm-replay-lifecycle.sql" in str(s) for s in plan["steps"]))
+
+        # Verify 3-variant SQL lists and strict unknown-evidence rejection in preflight
+        self.assertNotIn("39-campaign-confirm-quarantine.sql", prep.VARIANT_SQL_ORDER["benchmark-a"])
+        self.assertIn("39-campaign-confirm-quarantine.sql", prep.VARIANT_SQL_ORDER["control-b-only"])
+        self.assertNotIn("40-reservation-recovery-kind-index.sql", prep.VARIANT_SQL_ORDER["control-b-only"])
+        self.assertIn("41-campaign-confirm-replay-lifecycle.sql", prep.VARIANT_SQL_ORDER["candidate-b"])
+        self.assertNotIn("confirm_exceptions", prep.required_db_count_keys("benchmark-a"))
+        self.assertIn("confirm_exceptions", prep.required_db_count_keys("control-b-only"))
+
+        # Missing broker flushDiskType or unverified lag MUST fail preflight (never treated as 0/clean!)
+        unverified = json.loads(json.dumps(self._clean_snapshot()))
+        unverified["broker_residual"]["flush_disk_type"] = None
+        unverified["broker_residual"]["unconsumed_lag"] = None
+        v_unv = prep.evaluate_preflight_contamination(unverified)
+        self.assertFalse(v_unv["clean"])
+        self.assertTrue(any("BROKER_DURABILITY_UNVERIFIED" in x for x in v_unv["violations"]))
+        self.assertTrue(any("BROKER_LAG_UNVERIFIED" in x for x in v_unv["violations"]))
 
     def test_f12_summarize_historical_v91_exact_numbers(self):
         hist = stats.summarize_historical_file(ROOT / "docs/ai-v91-loadtest-raw.json")
@@ -553,6 +740,92 @@ class TestStageFF12(unittest.TestCase):
 
         # Case 5: QUICK_SCREEN_INSUFFICIENT_PAIRS when < 5 pairs
         self.assertEqual(stats.summarize_ab_pairs(ab_improved[:3], aa_summary=aa_sum)["tiers"]["100"]["verdict"], "QUICK_SCREEN_INSUFFICIENT_PAIRS")
+
+        # Case 6 (Review Counterexample #4): 5 empty A/B pairs with NO A/A and NO ledger_ok MUST NEVER pass!
+        empty_pairs = [{"pair_id": f"e-{i}", "order": "AB", "tier_qps": 100, "a": {}, "b": {}} for i in range(5)]
+        empty_res = stats.summarize_ab_pairs(empty_pairs, aa_summary=None)["tiers"]["100"]
+        self.assertNotEqual(empty_res["verdict"], "PASS_NON_REGRESSING")
+        self.assertEqual(empty_res["verdict"], "INSUFFICIENT_DATA_UNVERIFIED_LEDGER_OR_503")
+
+        # Even when ledger_ok=True and admission_unavailable=0 are filled, missing 4 core metrics MUST NOT pass!
+        empty_metrics_pairs = [
+            {"pair_id": f"em-{i}", "order": "AB", "tier_qps": 100,
+             "a": {"ledger_ok": True, "admission_unavailable": 0},
+             "b": {"ledger_ok": True, "admission_unavailable": 0}}
+            for i in range(5)
+        ]
+        em_res = stats.summarize_ab_pairs(empty_metrics_pairs, aa_summary=aa_sum)["tiers"]["100"]
+        self.assertEqual(em_res["verdict"], "INSUFFICIENT_DATA_MISSING_CORE_METRICS")
+
+        # Valid 5 A/B pairs WITHOUT A/A baseline MUST NOT pass formally!
+        no_aa_res = stats.summarize_ab_pairs(ab_improved, aa_summary=None)["tiers"]["100"]
+        self.assertEqual(no_aa_res["verdict"], "INSUFFICIENT_DATA_MISSING_AA_BASELINE")
+
+        # Mismatched tier between A (100 QPS) and B (150 QPS) MUST be rejected!
+        mismatched_tier = [
+            {"pair_id": "mm-0", "order": "AB", "tier_qps": 100,
+             "a": mk_round(100, 96.0, 98.0, 1200, 0.30),
+             "b": mk_round(150, 140.0, 99.0, 1000, 0.30)}
+        ]
+        self.assertEqual(
+            stats.summarize_ab_pairs(mismatched_tier, aa_summary=aa_sum)["tiers"]["100"]["verdict"],
+            "INVALID_CONTAMINATED_RERUN_PAIR",
+        )
+
+
+class TestPreHReleaseArtifacts(unittest.TestCase):
+    def test_maven_command_selects_all_seven_service_modules(self):
+        cmd = artifacts.build_maven_command(clean=True, offline=True, threads="3")
+        self.assertIn("-Pai", cmd)
+        self.assertIn("-am", cmd)
+        pl_idx = cmd.index("-pl")
+        modules = cmd[pl_idx + 1].split(",")
+        for expected in (
+            ":lingcanvas-gateway-service",
+            ":lingcanvas-base-data-service",
+            ":lingcanvas-user-service",
+            ":lingcanvas-ai-campaign-service",
+            ":lingcanvas-ai-order-service",
+            ":lingcanvas-ai-pay-service",
+            ":lingcanvas-ai-creation-service",
+        ):
+            self.assertIn(expected, modules)
+
+    def test_verify_artifacts_rejects_empty_dir_and_stale_embedded_lib_and_fault_leak(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Empty directory fails with 10 MISSING_ARTIFACT violations (never silent success)
+            empty_rep = artifacts.verify_artifacts(root, variant="candidate-b")
+            self.assertFalse(empty_rep["ok"])
+            self.assertEqual(empty_rep["verified_jar_count"], 0)
+            self.assertEqual(len(empty_rep["violations"]), 10)
+
+            # Populate minimal synthetic JARs with a stale embedded trade class in order & a fault leak in campaign
+            for mod_key, kind, rel_path in artifacts.EXPECTED_JARS:
+                p = root / rel_path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(p, "w") as zf:
+                    prefix = "BOOT-INF/classes/" if kind == "service" else ""
+                    zf.writestr(f"{prefix}com/lingcanvas/Dummy.class", b"ok")
+                    if mod_key == "trade":
+                        zf.writestr("com/lingcanvas/ai/trade/Trade$BatchOrderItem.class", b"NEW_V2")
+                        zf.writestr("com/lingcanvas/ai/trade/ReconciliationReservations.class", b"NEW")
+                    if mod_key == "campaign":
+                        zf.writestr("BOOT-INF/classes/com/lingcanvas/ai/campaign/IsolatedFaultWorkerMain.class", b"LEAK")
+                    if mod_key == "order":
+                        # Embed a STALE trade JAR inside BOOT-INF/lib
+                        import io
+                        buf = io.BytesIO()
+                        with zipfile.ZipFile(buf, "w") as nested:
+                            nested.writestr("com/lingcanvas/ai/trade/Trade$BatchOrderItem.class", b"OLD_V1")
+                        zf.writestr("BOOT-INF/lib/lingcanvas-ai-trade-0.0.1-SNAPSHOT.jar", buf.getvalue())
+
+            rep = artifacts.verify_artifacts(root, variant="candidate-b")
+            self.assertFalse(rep["ok"])
+            self.assertTrue(any("FAULT_INJECTION_CLASS_LEAK" in v for v in rep["violations"]))
+            self.assertTrue(any("STALE_EMBEDDED_LIBRARY:order!" in v for v in rep["violations"]))
+            self.assertTrue(any("VARIANT_MISSING_MARKER:candidate-b:pay:ai.pay.stage" in v for v in rep["violations"]))
 
 
 class TestStageFF13Playbook(unittest.TestCase):

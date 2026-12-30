@@ -183,6 +183,7 @@ class PurchaseAttempt:
     elapsed_ms: float
     purchase_no: Optional[str]
     submit_mono_s: float
+    complete_mono_s: float = 0.0
 
 
 def run_segmented_arrivals(
@@ -194,171 +195,205 @@ def run_segmented_arrivals(
     clock: Callable[[], float] = time.perf_counter,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_window_start: Optional[Callable[[WindowPlan], None]] = None,
+    prepare_window_fn: Optional[Callable[[WindowPlan], None]] = None,
     on_window_end: Optional[Callable[[WindowPlan, Dict[str, Any]], None]] = None,
     on_accepted: Optional[Callable[[PurchaseAttempt], None]] = None,
     writer: Optional[JsonlStreamWriter] = None,
 ) -> Dict[str, Any]:
-    """Execute fixed-rate arrivals window-by-window, streaming records and preserving exact planned vs sent accounting."""
+    """Execute fixed-rate arrivals window-by-window, triggering on_accepted immediately upon request completion
+    (never deferred to window end) and pre-staging window sessions outside the timed arrival clock."""
     if workers < 1 or arrival_rate < 1:
         raise ValueError("workers and arrival_rate must be >= 1")
     slots = threading.BoundedSemaphore(workers)
+    accept_lock = threading.Lock()
     totals: Counter = Counter()
     missed_total: Counter = Counter()
     latencies_by_reason: Dict[str, List[float]] = {}
     accepted_purchases: Dict[str, Tuple[int, str, int, float]] = {}
     window_summaries: List[Dict[str, Any]] = []
     seen_indices: Set[int] = set()
+    session_prepare_ms: List[float] = []
 
-    started = clock()
-    total_planned = sum(w.planned_count for w in windows)
-    total_sent = 0
+    prefetch_pool = ThreadPoolExecutor(max_workers=1) if prepare_window_fn is not None else None
+    prefetch_future = None
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for window in windows:
-            if on_window_start is not None:
-                on_window_start(window)
-            if writer is not None:
-                writer.write(
-                    "window_start",
-                    {
-                        "window": window.window_index,
-                        "start_s": window.start_s,
-                        "end_s": window.end_s,
-                        "planned": window.planned_count,
-                        "index_start": window.index_start,
-                        "index_end": window.index_end,
-                    },
-                )
-            w_started = clock()
-            w_futures = []
-            w_missed: Counter = Counter()
-            w_responses: Counter = Counter()
-            w_latencies: List[float] = []
+    def _prepare_one(win: WindowPlan) -> float:
+        assert prepare_window_fn is not None
+        t0 = time.perf_counter()
+        prepare_window_fn(win)
+        return round((time.perf_counter() - t0) * 1000.0, 1)
 
-            def _run_one(w_idx: int, req_idx: int, uid: int, req_key: str, submit_t: float) -> PurchaseAttempt:
-                try:
-                    reason, elapsed_ms, purchase_no = submit_fn(req_idx, uid, req_key)
-                    return PurchaseAttempt(w_idx, req_idx, uid, req_key, reason, elapsed_ms, purchase_no, submit_t)
-                finally:
-                    slots.release()
+    try:
+        # Pre-stage window 0 BEFORE starting the timed arrival clock so session setup does not stall arrivals.
+        if prepare_window_fn is not None and windows:
+            session_prepare_ms.append(_prepare_one(windows[0]))
 
-            for req_idx, uid, req_key in window.iter_requests():
-                if req_idx in seen_indices:
-                    raise RuntimeError(f"Duplicate scheduled request index {req_idx}")
-                seen_indices.add(req_idx)
-                target = started + req_idx / arrival_rate
-                delay = target - clock()
-                if delay > 0:
-                    sleep_fn(delay)
-                now = clock()
-                if now >= target + 1.0 / arrival_rate:
-                    w_missed["client_missed_tick"] += 1
-                    missed_total["client_missed_tick"] += 1
-                    if writer is not None:
-                        writer.write(
-                            "purchase_skipped",
-                            {
-                                "window": window.window_index,
-                                "index": req_idx,
-                                "user_id": uid,
-                                "request_id": req_key,
-                                "reason": "client_missed_tick",
-                            },
-                        )
-                elif not slots.acquire(blocking=False):
-                    w_missed["client_saturated"] += 1
-                    missed_total["client_saturated"] += 1
-                    if writer is not None:
-                        writer.write(
-                            "purchase_skipped",
-                            {
-                                "window": window.window_index,
-                                "index": req_idx,
-                                "user_id": uid,
-                                "request_id": req_key,
-                                "reason": "client_saturated",
-                            },
-                        )
-                else:
-                    w_futures.append(pool.submit(_run_one, window.window_index, req_idx, uid, req_key, now))
+        started = clock()
+        total_planned = sum(w.planned_count for w in windows)
+        total_sent = 0
 
-            for fut in w_futures:
-                attempt = fut.result()
-                total_sent += 1
-                w_responses[attempt.reason] += 1
-                totals[attempt.reason] += 1
-                w_latencies.append(attempt.elapsed_ms)
-                latencies_by_reason.setdefault(attempt.reason, []).append(attempt.elapsed_ms)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for pos, window in enumerate(windows):
+                if prefetch_future is not None:
+                    session_prepare_ms.append(prefetch_future.result())
+                    prefetch_future = None
+                # Kick off next window session pre-staging asynchronously while current window executes.
+                if prefetch_pool is not None and (pos + 1) < len(windows):
+                    prefetch_future = prefetch_pool.submit(_prepare_one, windows[pos + 1])
+
+                if on_window_start is not None:
+                    on_window_start(window)
                 if writer is not None:
                     writer.write(
-                        "purchase",
+                        "window_start",
                         {
-                            "window": attempt.window_index,
-                            "index": attempt.index,
-                            "user_id": attempt.user_id,
-                            "request_id": attempt.request_id,
-                            "outcome": attempt.reason,
-                            "elapsed_ms": attempt.elapsed_ms,
-                            "purchase_no": attempt.purchase_no,
+                            "window": window.window_index,
+                            "start_s": window.start_s,
+                            "end_s": window.end_s,
+                            "planned": window.planned_count,
+                            "index_start": window.index_start,
+                            "index_end": window.index_end,
                         },
                     )
-                if attempt.reason == "accepted" and attempt.purchase_no is not None:
-                    if attempt.purchase_no in accepted_purchases:
-                        raise RuntimeError(f"Distinct requests shared purchase_no {attempt.purchase_no}")
-                    accepted_purchases[attempt.purchase_no] = (
-                        attempt.user_id,
-                        attempt.request_id,
-                        attempt.window_index,
-                        attempt.submit_mono_s,
+                w_started = clock()
+                w_futures = []
+                w_missed: Counter = Counter()
+                w_responses: Counter = Counter()
+                w_latencies: List[float] = []
+
+                def _run_one(w_idx: int, req_idx: int, uid: int, req_key: str, submit_t: float) -> PurchaseAttempt:
+                    try:
+                        reason, elapsed_ms, purchase_no = submit_fn(req_idx, uid, req_key)
+                        complete_t = clock()
+                        attempt = PurchaseAttempt(
+                            w_idx, req_idx, uid, req_key, reason, elapsed_ms, purchase_no, submit_t, complete_t
+                        )
+                        if writer is not None:
+                            writer.write(
+                                "purchase",
+                                {
+                                    "window": attempt.window_index,
+                                    "index": attempt.index,
+                                    "user_id": attempt.user_id,
+                                    "request_id": attempt.request_id,
+                                    "outcome": attempt.reason,
+                                    "elapsed_ms": attempt.elapsed_ms,
+                                    "purchase_no": attempt.purchase_no,
+                                },
+                            )
+                        if attempt.reason == "accepted" and attempt.purchase_no is not None:
+                            with accept_lock:
+                                if attempt.purchase_no in accepted_purchases:
+                                    raise RuntimeError(f"Distinct requests shared purchase_no {attempt.purchase_no}")
+                                accepted_purchases[attempt.purchase_no] = (
+                                    attempt.user_id,
+                                    attempt.request_id,
+                                    attempt.window_index,
+                                    attempt.submit_mono_s,
+                                )
+                            if on_accepted is not None:
+                                on_accepted(attempt)
+                        return attempt
+                    finally:
+                        slots.release()
+
+                for req_idx, uid, req_key in window.iter_requests():
+                    if req_idx in seen_indices:
+                        raise RuntimeError(f"Duplicate scheduled request index {req_idx}")
+                    seen_indices.add(req_idx)
+                    target = started + req_idx / arrival_rate
+                    delay = target - clock()
+                    if delay > 0:
+                        sleep_fn(delay)
+                    now = clock()
+                    if now >= target + 1.0 / arrival_rate:
+                        w_missed["client_missed_tick"] += 1
+                        missed_total["client_missed_tick"] += 1
+                        if writer is not None:
+                            writer.write(
+                                "purchase_skipped",
+                                {
+                                    "window": window.window_index,
+                                    "index": req_idx,
+                                    "user_id": uid,
+                                    "request_id": req_key,
+                                    "reason": "client_missed_tick",
+                                },
+                            )
+                    elif not slots.acquire(blocking=False):
+                        w_missed["client_saturated"] += 1
+                        missed_total["client_saturated"] += 1
+                        if writer is not None:
+                            writer.write(
+                                "purchase_skipped",
+                                {
+                                    "window": window.window_index,
+                                    "index": req_idx,
+                                    "user_id": uid,
+                                    "request_id": req_key,
+                                    "reason": "client_saturated",
+                                },
+                            )
+                    else:
+                        w_futures.append(pool.submit(_run_one, window.window_index, req_idx, uid, req_key, now))
+
+                for fut in w_futures:
+                    attempt = fut.result()
+                    total_sent += 1
+                    w_responses[attempt.reason] += 1
+                    totals[attempt.reason] += 1
+                    w_latencies.append(attempt.elapsed_ms)
+                    latencies_by_reason.setdefault(attempt.reason, []).append(attempt.elapsed_ms)
+
+                w_elapsed = max(0.001, clock() - w_started)
+                w_sent = len(w_futures)
+                w_not_sent = sum(w_missed.values())
+                if w_sent + w_not_sent != window.planned_count:
+                    raise RuntimeError(
+                        f"Window {window.window_index} accounting mismatch: sent={w_sent}, not_sent={w_not_sent}, planned={window.planned_count}"
                     )
-                    if on_accepted is not None:
-                        on_accepted(attempt)
+                w_summary = {
+                    "window": window.window_index,
+                    "start_s": window.start_s,
+                    "end_s": window.end_s,
+                    "planned": window.planned_count,
+                    "sent": w_sent,
+                    "not_sent": w_not_sent,
+                    "missed": dict(w_missed),
+                    "responses": dict(w_responses),
+                    "accepted": w_responses["accepted"],
+                    "actual_qps": round(w_sent / w_elapsed, 2),
+                    "admission_ms": latency_summary(w_latencies),
+                }
+                window_summaries.append(w_summary)
+                if writer is not None:
+                    writer.write("window_summary", w_summary)
+                    writer.flush()
+                if on_window_end is not None:
+                    on_window_end(window, w_summary)
 
-            w_elapsed = max(0.001, clock() - w_started)
-            w_sent = len(w_futures)
-            w_not_sent = sum(w_missed.values())
-            if w_sent + w_not_sent != window.planned_count:
-                raise RuntimeError(
-                    f"Window {window.window_index} accounting mismatch: sent={w_sent}, not_sent={w_not_sent}, planned={window.planned_count}"
-                )
-            w_summary = {
-                "window": window.window_index,
-                "start_s": window.start_s,
-                "end_s": window.end_s,
-                "planned": window.planned_count,
-                "sent": w_sent,
-                "not_sent": w_not_sent,
-                "missed": dict(w_missed),
-                "responses": dict(w_responses),
-                "accepted": w_responses["accepted"],
-                "actual_qps": round(w_sent / w_elapsed, 2),
-                "admission_ms": latency_summary(w_latencies),
-            }
-            window_summaries.append(w_summary)
-            if writer is not None:
-                writer.write("window_summary", w_summary)
-                writer.flush()
-            if on_window_end is not None:
-                on_window_end(window, w_summary)
+        admitted_at = clock()
+        total_not_sent = sum(missed_total.values())
+        if total_sent + total_not_sent != total_planned:
+            raise RuntimeError(f"Total accounting mismatch: sent={total_sent}, not_sent={total_not_sent}, planned={total_planned}")
 
-    admitted_at = clock()
-    total_not_sent = sum(missed_total.values())
-    if total_sent + total_not_sent != total_planned:
-        raise RuntimeError(f"Total accounting mismatch: sent={total_sent}, not_sent={total_not_sent}, planned={total_planned}")
-
-    return {
-        "started_mono_s": started,
-        "admitted_mono_s": admitted_at,
-        "elapsed_s": round(max(0.0, admitted_at - started), 3),
-        "planned": total_planned,
-        "sent": total_sent,
-        "not_sent": total_not_sent,
-        "missed": dict(missed_total),
-        "responses": dict(totals),
-        "accepted_purchases": accepted_purchases,
-        "admission_ms": {reason: latency_summary(vals) for reason, vals in latencies_by_reason.items()},
-        "windows": window_summaries,
-    }
+        return {
+            "started_mono_s": started,
+            "admitted_mono_s": admitted_at,
+            "elapsed_s": round(max(0.0, admitted_at - started), 3),
+            "planned": total_planned,
+            "sent": total_sent,
+            "not_sent": total_not_sent,
+            "missed": dict(missed_total),
+            "responses": dict(totals),
+            "accepted_purchases": accepted_purchases,
+            "admission_ms": {reason: latency_summary(vals) for reason, vals in latencies_by_reason.items()},
+            "session_prepare_ms": latency_summary(session_prepare_ms),
+            "windows": window_summaries,
+        }
+    finally:
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=True)
 
 
 class LiveLookupScheduler:
@@ -403,6 +438,7 @@ class LiveLookupScheduler:
         self._client_to_payable_ms: List[float] = []
         self._payable_seen: Set[str] = set()
         self._scheduled_items = 0
+        self._in_flight = 0
         self._pool: Optional[ThreadPoolExecutor] = None
         self._threads: List[threading.Thread] = []
 
@@ -450,8 +486,10 @@ class LiveLookupScheduler:
                 heapq.heappop(self._heap)
                 if now >= expires:
                     self._outcomes["window_expired"] += 1
+                    self._cond.notify_all()
                     continue
                 self._next_dispatch_s = max(now, self._next_dispatch_s) + 1.0 / self.qps
+                self._in_flight += 1
                 return (due, uid, key, pno, submitted, expires, attempt)
 
     def _worker_loop(self) -> None:
@@ -460,60 +498,76 @@ class LiveLookupScheduler:
             if item is None:
                 return
             due, uid, key, pno, submitted, expires, attempt = item
-            started = self.clock()
-            status, order_status, order_no, retry_after = self.fetch_fn(uid, key, pno)
-            finished = self.clock()
-            elapsed_ms = round(max(0.0, (finished - started) * 1000.0), 1)
-            lag_ms = round(max(0.0, (started - due) * 1000.0), 1)
+            try:
+                started = self.clock()
+                status, order_status, order_no, retry_after = self.fetch_fn(uid, key, pno)
+                finished = self.clock()
+                elapsed_ms = round(max(0.0, (finished - started) * 1000.0), 1)
+                lag_ms = round(max(0.0, (started - due) * 1000.0), 1)
 
-            notify_payable = False
-            c2p_ms: Optional[float] = None
-            with self._cond:
-                self._delays_ms.append(elapsed_ms)
-                self._lags_ms.append(lag_ms)
-                self._per_sec[int(started)] += 1
-                self._outcomes[f"http_{status}"] += 1
-                if order_status == "PENDING_PAYMENT" and order_no and pno not in self._payable_seen:
-                    self._payable_seen.add(pno)
-                    c2p_ms = round(max(0.0, (finished - submitted) * 1000.0), 1)
-                    self._client_to_payable_ms.append(c2p_ms)
-                    notify_payable = True
+                notify_payable = False
+                c2p_ms: Optional[float] = None
+                with self._cond:
+                    self._delays_ms.append(elapsed_ms)
+                    self._lags_ms.append(lag_ms)
+                    self._per_sec[int(started)] += 1
+                    self._outcomes[f"http_{status}"] += 1
+                    if order_status == "PENDING_PAYMENT" and order_no and pno not in self._payable_seen:
+                        self._payable_seen.add(pno)
+                        c2p_ms = round(max(0.0, (finished - submitted) * 1000.0), 1)
+                        self._client_to_payable_ms.append(c2p_ms)
+                        notify_payable = True
 
-            if self.writer is not None:
-                self.writer.write(
-                    "live_poll",
-                    {
-                        "purchase_no": pno,
-                        "status": status,
-                        "order_status": order_status,
-                        "order_no": order_no,
-                        "elapsed_ms": elapsed_ms,
-                        "lag_ms": lag_ms,
-                        "client_to_payable_ms": c2p_ms,
-                    },
+                if self.writer is not None:
+                    self.writer.write(
+                        "live_poll",
+                        {
+                            "purchase_no": pno,
+                            "status": status,
+                            "order_status": order_status,
+                            "order_no": order_no,
+                            "elapsed_ms": elapsed_ms,
+                            "lag_ms": lag_ms,
+                            "client_to_payable_ms": c2p_ms,
+                        },
+                    )
+
+                if notify_payable and self.on_payable is not None and order_no is not None:
+                    self.on_payable(uid, key, pno, order_no, finished)
+
+                done = order_status in ("PENDING_PAYMENT", "PAID", "CLOSED", "REJECTED") and (
+                    order_status != "PENDING_PAYMENT" or order_no is not None
                 )
+                if not done:
+                    ceiling = (1.0, 2.0, 4.0, 5.0)[min(attempt, 3)]
+                    with self._cond:
+                        if not self._stopped:
+                            delay = ceiling * self.rng.uniform(0.5, 1.0)
+                            if retry_after and retry_after.isdecimal() and int(retry_after) >= delay:
+                                delay = int(retry_after) + self.rng.uniform(0.0, 0.5)
+                            next_due = self.clock() + delay
+                            if next_due < expires:
+                                heapq.heappush(self._heap, (next_due, uid, key, pno, submitted, expires, attempt + 1))
+                                self._cond.notify()
+                            else:
+                                self._outcomes["window_expired"] += 1
+            finally:
+                with self._cond:
+                    self._in_flight -= 1
+                    self._cond.notify_all()
 
-            if notify_payable and self.on_payable is not None and order_no is not None:
-                self.on_payable(uid, key, pno, order_no, finished)
-
-            if order_status in ("PENDING_PAYMENT", "PAID", "CLOSED", "REJECTED") and (
-                order_status != "PENDING_PAYMENT" or order_no is not None
-            ):
-                continue
-
-            ceiling = (1.0, 2.0, 4.0, 5.0)[min(attempt, 3)]
-            with self._cond:
-                if self._stopped:
-                    return
-                delay = ceiling * self.rng.uniform(0.5, 1.0)
-                if retry_after and retry_after.isdecimal() and int(retry_after) >= delay:
-                    delay = int(retry_after) + self.rng.uniform(0.0, 0.5)
-                next_due = self.clock() + delay
-                if next_due < expires:
-                    heapq.heappush(self._heap, (next_due, uid, key, pno, submitted, expires, attempt + 1))
-                    self._cond.notify()
-                else:
-                    self._outcomes["window_expired"] += 1
+    def drain_pending(self, timeout_s: float = 35.0) -> bool:
+        """Wait until every scheduled accepted purchase finishes polling or expires (prevents last-window drop)."""
+        if self.qps <= 0:
+            return True
+        deadline = self.clock() + max(0.0, timeout_s)
+        with self._cond:
+            while not self._stopped and (self._heap or self._in_flight > 0):
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=min(remaining, 0.1))
+            return not self._heap and self._in_flight == 0
 
     def stop(self) -> Dict[str, Any]:
         with self._cond:
@@ -695,7 +749,7 @@ class TerminalActionScheduler:
         with self._lock:
             return dict(self._assigned)
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self, *, confirmed_orders_total: Optional[int] = None) -> Dict[str, Any]:
         with self._lock:
             assigned_counts = Counter(self._assigned.values())
             total = len(self._assigned)
@@ -703,6 +757,16 @@ class TerminalActionScheduler:
                 k: (round(assigned_counts[k] / total, 4) if total else None)
                 for k in ("pay", "cancel", "natural_expiry")
             }
+            achieved_of_confirmed = None
+            unassigned_orders = None
+            coverage_ratio = None
+            if confirmed_orders_total is not None:
+                unassigned_orders = max(0, confirmed_orders_total - total)
+                coverage_ratio = round(total / confirmed_orders_total, 4) if confirmed_orders_total > 0 else None
+                achieved_of_confirmed = {
+                    k: (round(assigned_counts[k] / confirmed_orders_total, 4) if confirmed_orders_total > 0 else None)
+                    for k in ("pay", "cancel", "natural_expiry")
+                }
             pay_ok = self._succeeded["pay"]
             return {
                 "target_ratios": {
@@ -710,11 +774,17 @@ class TerminalActionScheduler:
                     "cancel": self.planner.cancel_ratio,
                     "natural_expiry": self.planner.natural_expiry_ratio,
                 },
+                "assigned_total": total,
+                "confirmed_orders_total": confirmed_orders_total,
+                "unassigned_orders": unassigned_orders,
+                "assigned_coverage_ratio": coverage_ratio,
                 "assigned": {k: assigned_counts[k] for k in ("pay", "cancel", "natural_expiry")},
                 "achieved_ratios": achieved,
+                "achieved_ratios_of_confirmed": achieved_of_confirmed,
                 "attempted": {k: self._attempted[k] for k in ("pay", "cancel")},
                 "succeeded": {k: self._succeeded[k] for k in ("pay", "cancel")},
                 "failed": {k: self._failed[k] for k in ("pay", "cancel")},
+                "payment_http_samples": pay_ok,
                 "payment_samples": pay_ok,
                 "payment_samples_sufficient": pay_ok >= 1000,
                 "latency_ms": {k: latency_summary(self._latencies[k]) for k in ("pay", "cancel")},
@@ -752,6 +822,11 @@ class LedgerRow:
     grant_credits: Optional[int]
     order_create_ms: Optional[int] = None
     reserve_ms: Optional[int] = None
+    paid_to_grant_ms: Optional[int] = None
+    paid_to_sell_ms: Optional[int] = None
+    paid_to_fulfilled_ms: Optional[int] = None
+    order_exception_reason: Optional[str] = None
+    order_exception_status: Optional[str] = None
 
 
 def verify_segmented_ledger(
@@ -763,9 +838,14 @@ def verify_segmented_ledger(
     terminal_assignments: Dict[str, str],
     chunk_iter: Iterable[Sequence[LedgerRow]],
     require_natural_expiry_converged: bool = False,
+    require_all_orders_assigned: Optional[bool] = None,
     writer: Optional[JsonlStreamWriter] = None,
 ) -> Dict[str, Any]:
-    """Verify per-purchase cross-system consistency, stock conservation, and natural-expiry terminal states in chunks."""
+    """Verify per-purchase cross-system consistency, stock conservation, per-order fulfillment latency,
+    late-payment anomalies, terminal coverage, and natural-expiry convergence in chunks."""
+    if require_all_orders_assigned is None:
+        require_all_orders_assigned = bool(terminal_assignments) or require_natural_expiry_converged
+
     seen_purchases: Set[str] = set()
     seen_reservations: Dict[str, str] = {}
     anomalies: List[Dict[str, Any]] = []
@@ -777,10 +857,22 @@ def verify_segmented_ledger(
     total_sell_flows = 0
     total_release_flows = 0
     confirmed_orders = 0
+    assigned_orders_count = 0
+    unassigned_orders_count = 0
+    unassigned_orders_sample: List[str] = []
+    unresolved_intents_count = 0
     rejected_intents: Counter = Counter()
     order_states: Counter = Counter()
     order_create_delays: List[int] = []
     reserve_delays: List[int] = []
+    paid_to_grant_delays: List[int] = []
+    paid_to_sell_delays: List[int] = []
+    paid_to_fulfilled_delays: List[int] = []
+    paid_orders_count = 0
+    paid_and_granted_count = 0
+    paid_ungranted_count = 0
+    paid_unfulfilled_count = 0
+    late_payment_after_close_count = 0
 
     natural_expiry_assigned = 0
     natural_expiry_closed_released = 0
@@ -808,12 +900,52 @@ def verify_segmented_ledger(
                     anomalies.append({"purchase_no": pno, "error": "ACCEPTED_IDENTITY_MISMATCH"})
                     chunk_anomalies += 1
 
+            # Mode-specific intent & complete disposition invariants (prevents Counterexample 1 false PASS)
             if row.intent_state == "REJECTED":
                 rejected_intents[row.intent_reason] += 1
-                if row.reservation_status not in (None, "-") or row.order_no not in (None, "-"):
+                if (
+                    row.reservation_id is not None
+                    or row.reservation_status not in (None, "-")
+                    or row.order_no not in (None, "-")
+                    or row.payment_status not in (None, "-")
+                    or row.grant_count > 0
+                ):
                     anomalies.append({"purchase_no": pno, "error": "REJECTED_HAS_RESERVATION_OR_ORDER"})
                     chunk_anomalies += 1
                 continue
+
+            if expected_mode == "REDIS_MQ":
+                if row.intent_state == "CONFIRMED":
+                    if row.reservation_id is None:
+                        anomalies.append({"purchase_no": pno, "error": "CONFIRMED_MISSING_RESERVATION"})
+                        chunk_anomalies += 1
+                    if not row.order_no:
+                        anomalies.append({"purchase_no": pno, "error": "CONFIRMED_MISSING_ORDER"})
+                        chunk_anomalies += 1
+                elif row.intent_state == "QUEUED":
+                    unresolved_intents_count += 1
+                    anomalies.append({"purchase_no": pno, "error": "INTENT_STILL_QUEUED"})
+                    chunk_anomalies += 1
+                else:
+                    unresolved_intents_count += 1
+                    anomalies.append(
+                        {"purchase_no": pno, "error": "INVALID_OR_MISSING_INTENT_STATE", "intent_state": row.intent_state}
+                    )
+                    chunk_anomalies += 1
+            else:
+                if row.reservation_id is None:
+                    anomalies.append({"purchase_no": pno, "error": "ACCEPTED_MISSING_RESERVATION"})
+                    chunk_anomalies += 1
+                if not row.order_no:
+                    anomalies.append({"purchase_no": pno, "error": "ACCEPTED_MISSING_ORDER"})
+                    chunk_anomalies += 1
+
+            if row.reservation_id is not None and not row.order_no:
+                anomalies.append({"purchase_no": pno, "error": "RESERVATION_MISSING_ORDER"})
+                chunk_anomalies += 1
+            if row.order_no and row.reservation_id is None:
+                anomalies.append({"purchase_no": pno, "error": "ORDER_MISSING_RESERVATION"})
+                chunk_anomalies += 1
 
             if row.reservation_id:
                 prev_pno = seen_reservations.get(row.reservation_id)
@@ -828,6 +960,9 @@ def verify_segmented_ledger(
                 sold_count += 1
             elif row.reservation_status == "RELEASED":
                 released_count += 1
+            elif row.reservation_id is not None:
+                anomalies.append({"purchase_no": pno, "error": "INVALID_RESERVATION_STATUS", "status": row.reservation_status})
+                chunk_anomalies += 1
 
             total_reserve_flows += row.reserve_flows
             total_sell_flows += row.sell_flows
@@ -866,15 +1001,61 @@ def verify_segmented_ledger(
                 if row.reservation_order_no is not None and row.reservation_order_no != row.order_no:
                     anomalies.append({"purchase_no": pno, "error": "RESERVATION_ORDER_NO_MISMATCH"})
                     chunk_anomalies += 1
+                if row.order_status == "CLOSED" and row.reservation_status != "RELEASED":
+                    anomalies.append(
+                        {"purchase_no": pno, "error": "CLOSED_RESERVATION_NOT_RELEASED", "reservation_status": row.reservation_status}
+                    )
+                    chunk_anomalies += 1
+                if row.order_status in ("PENDING_PAYMENT", "CLOSING") and row.reservation_status != "RESERVED":
+                    anomalies.append(
+                        {"purchase_no": pno, "error": "PENDING_RESERVATION_NOT_RESERVED", "reservation_status": row.reservation_status}
+                    )
+                    chunk_anomalies += 1
 
-            # Payment & grant integrity checks
+            # Payment & grant integrity checks (including Counterexample 3: PAID payment on CLOSED/non-PAID order!)
+            if row.payment_status == "PAID" and row.order_status != "PAID":
+                if row.order_status == "CLOSED":
+                    late_payment_after_close_count += 1
+                    anomalies.append(
+                        {
+                            "purchase_no": pno,
+                            "error": "LATE_PAYMENT_AFTER_CLOSE",
+                            "order_status": row.order_status,
+                            "reservation_status": row.reservation_status,
+                            "grant_count": row.grant_count,
+                            "order_exception_reason": row.order_exception_reason,
+                            "order_exception_status": row.order_exception_status,
+                        }
+                    )
+                else:
+                    anomalies.append(
+                        {
+                            "purchase_no": pno,
+                            "error": "PAYMENT_PAID_ORDER_NOT_PAID",
+                            "order_status": row.order_status,
+                        }
+                    )
+                chunk_anomalies += 1
+
             if row.order_status == "PAID":
+                paid_orders_count += 1
                 if row.payment_status != "PAID" or row.payment_amount_fen != row.order_amount_fen:
                     anomalies.append({"purchase_no": pno, "error": "PAID_PAYMENT_MISMATCH"})
                     chunk_anomalies += 1
                 if row.grant_count != 1 or row.grant_user_id != row.user_id or row.grant_credits != row.order_credits:
+                    paid_ungranted_count += 1
                     anomalies.append({"purchase_no": pno, "error": "PAID_GRANT_MISMATCH"})
                     chunk_anomalies += 1
+                else:
+                    paid_and_granted_count += 1
+                    if row.paid_to_grant_ms is not None:
+                        paid_to_grant_delays.append(row.paid_to_grant_ms)
+                if row.fulfillment_status != "GRANTED":
+                    paid_unfulfilled_count += 1
+                if row.paid_to_sell_ms is not None:
+                    paid_to_sell_delays.append(row.paid_to_sell_ms)
+                if row.paid_to_fulfilled_ms is not None:
+                    paid_to_fulfilled_delays.append(row.paid_to_fulfilled_ms)
                 if row.reservation_status != "SOLD":
                     anomalies.append({"purchase_no": pno, "error": "PAID_RESERVATION_NOT_SOLD"})
                     chunk_anomalies += 1
@@ -882,8 +1063,38 @@ def verify_segmented_ledger(
                 anomalies.append({"purchase_no": pno, "error": "UNPAID_ORDER_HAS_GRANT", "status": row.order_status})
                 chunk_anomalies += 1
 
-            # Assigned terminal action & dedicated natural-expiry assertions
+            # Assigned terminal action & complete coverage / natural-expiry convergence checks (Counterexample 2!)
             assigned = terminal_assignments.get(pno)
+            if row.order_no:
+                if assigned is not None:
+                    assigned_orders_count += 1
+                else:
+                    unassigned_orders_count += 1
+                    if len(unassigned_orders_sample) < 20:
+                        unassigned_orders_sample.append(pno)
+                    if require_all_orders_assigned:
+                        anomalies.append(
+                            {
+                                "purchase_no": pno,
+                                "error": "CONFIRMED_ORDER_UNASSIGNED_TERMINAL_ACTION",
+                                "order_status": row.order_status,
+                                "reservation_status": row.reservation_status,
+                            }
+                        )
+                        chunk_anomalies += 1
+                    if require_natural_expiry_converged and (
+                        row.order_status in ("PENDING_PAYMENT", "CLOSING") or row.reservation_status == "RESERVED"
+                    ):
+                        anomalies.append(
+                            {
+                                "purchase_no": pno,
+                                "error": "UNASSIGNED_ORDER_NOT_CONVERGED",
+                                "order_status": row.order_status,
+                                "reservation_status": row.reservation_status,
+                            }
+                        )
+                        chunk_anomalies += 1
+
             if assigned == "pay":
                 if row.order_status != "PAID" or row.fulfillment_status != "GRANTED" or row.reservation_status != "SOLD":
                     anomalies.append({"purchase_no": pno, "error": "ASSIGNED_PAY_NOT_CONVERGED", "status": row.order_status})
@@ -946,6 +1157,10 @@ def verify_segmented_ledger(
             }
         )
 
+    paid_to_grant_summary = latency_summary(paid_to_grant_delays)
+    paid_to_sell_summary = latency_summary(paid_to_sell_delays)
+    paid_to_fulfilled_summary = latency_summary(paid_to_fulfilled_delays)
+
     return {
         "ok": len(anomalies) == 0,
         "chunks_checked": chunks_checked,
@@ -954,6 +1169,14 @@ def verify_segmented_ledger(
         "orders_confirmed": confirmed_orders,
         "order_states": dict(order_states),
         "queue_rejections": dict(rejected_intents),
+        "coverage": {
+            "confirmed_orders": confirmed_orders,
+            "assigned_orders": assigned_orders_count,
+            "unassigned_orders": unassigned_orders_count,
+            "unassigned_sample": unassigned_orders_sample,
+            "unresolved_intents": unresolved_intents_count,
+            "require_all_orders_assigned": require_all_orders_assigned,
+        },
         "inventory": {
             "total": stock_total,
             "remaining": available_stock,
@@ -965,6 +1188,22 @@ def verify_segmented_ledger(
             "release_flows": total_release_flows,
             "stock_state_conserved": stock_state_ok,
             "stock_flow_conserved": stock_flow_ok,
+        },
+        "fulfillment": {
+            "paid_orders": paid_orders_count,
+            "paid_and_granted": paid_and_granted_count,
+            "paid_ungranted": paid_ungranted_count,
+            "paid_unfulfilled": paid_unfulfilled_count,
+            "payment_samples_sufficient": paid_and_granted_count >= 1000,
+            "paid_to_grant_ms": paid_to_grant_summary,
+            "paid_to_sell_ms": paid_to_sell_summary,
+            "paid_to_fulfilled_ms": paid_to_fulfilled_summary,
+            "paid_to_grant_p99_within_3s": (
+                paid_to_grant_summary["p99"] <= 3000.0
+                if paid_to_grant_summary["p99"] is not None
+                else None
+            ),
+            "late_payment_after_close_count": late_payment_after_close_count,
         },
         "natural_expiry": {
             "assigned": natural_expiry_assigned,
