@@ -116,21 +116,15 @@ ROCKETMQ_TOPICS: Sequence[Tuple[str, str]] = (
     ("ai-catalog-cdc", "NORMAL"),
 )
 
-ROCKETMQ_CONSUMER_GROUPS: Sequence[str] = (
-    "campaign-confirm",
-    "campaign-sold",
-    "campaign-release",
-    "order-create",
-    "order-terminate",
-    "order-expire",
-    "order-payment",
-    "order-close",
-    "order-fulfillment",
-    "pay-close",
-    "creation-grant",
-    "task-dispatch",
-    "ai-v1b-check",
-)
+ROCKETMQ_SUBSCRIPTIONS = {
+    "campaign-confirm": "ai-campaign-confirm", "campaign-sold": "ai-order-paid",
+    "campaign-release": "ai-order-closed", "order-create": "ai-order-create",
+    "order-terminate": "ai-order-terminate", "order-expire": "ai-order-expire",
+    "order-payment": "ai-payment-confirmed", "order-close": "ai-payment-closed",
+    "order-fulfillment": "ai-credit-granted", "pay-close": "ai-payment-close-requested",
+    "creation-grant": "ai-order-paid", "task-dispatch": "ai-task-ready",
+}
+ROCKETMQ_CONSUMER_GROUPS = tuple(ROCKETMQ_SUBSCRIPTIONS)
 
 _SEED_SQL_01_TO_38: Tuple[str, ...] = (
     "01-campaign.sql",
@@ -202,6 +196,11 @@ VARIANT_FORBIDDEN_SQL: Dict[str, Tuple[str, ...]] = {
 
 # Default alias pointing to Candidate B full order
 SEED_SQL_ORDER: Sequence[str] = VARIANT_SQL_ORDER["candidate-b"]
+FROZEN_SEEDS = {
+    "benchmark-a": "331672b3ca92b89d3b315ac47591a014b4292582a4c3f74cb5f77f6e9345c52c",
+    "control-b-only": "58753d1d39359bccea95d1e734dcd5152b387c0b1861a8c5dbf196dc027aa6e2",
+    "candidate-b": "43c82fb97918c79bbb4903f56509afd91e226306b82923a0ad82d74693d26519",
+}
 
 BASE_DB_COUNT_KEYS: Tuple[str, ...] = (
     "orders",
@@ -240,6 +239,9 @@ def validate_sql_dir_for_variant(
         if not (sql_dir / name).is_file():
             violations.append(f"MISSING_VARIANT_SQL:{variant}:{name}")
     if strict_no_higher_migrations:
+        for entry in sql_dir.iterdir():
+            if entry.name not in VARIANT_SQL_ORDER[variant] and entry.name.endswith((".sql", ".sql.gz", ".sql.xz", ".sql.zst", ".sh")):
+                violations.append(f"UNEXPECTED_INIT_SCRIPT:{entry.name}")
         for name in VARIANT_FORBIDDEN_SQL[variant]:
             if (sql_dir / name).is_file():
                 violations.append(
@@ -289,7 +291,7 @@ def validate_db_account_secrets(env_map: Dict[str, str]) -> List[str]:
     violations: List[str] = []
     for svc, _db, key in DB_SERVICE_ACCOUNTS:
         pw = env_map.get(key, "")
-        if not pw or "REPLACE" in pw.upper() or "__" in pw or len(pw) < 12:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", pw):
             violations.append(f"MISSING_OR_PLACEHOLDER_DB_PASSWORD:{key} (required for ai_{svc})")
     return violations
 
@@ -347,17 +349,19 @@ def validate_compose_isolation(
     violations = validate_project_name(project)
     services = compose_cfg.get("services") or {}
     volumes = compose_cfg.get("volumes") or {}
+    if compose_cfg.get("name", project) != project:
+        violations.append("COMPOSE_PROJECT_MISMATCH")
 
     # Check required services are enabled (e.g. --profile auth --profile ai includes gateway + 4 AI services)
-    if require_gateway and "gateway" not in services and "web" not in services:
-        violations.append("MISSING_GATEWAY_SERVICE: neither 'gateway' nor 'web' enabled (include --profiles auth,ai)")
+    if require_gateway and "gateway" not in services:
+        violations.append("MISSING_GATEWAY_SERVICE: include --profiles auth,ai")
     for svc_name in CORE_AI_SERVICES:
         if svc_name not in services:
             violations.append(f"MISSING_AI_SERVICE:{svc_name}")
 
     # Check ALL named volumes mounted by enabled services + core isolated volumes
     mounted_named = _extract_mounted_named_volumes(services)
-    volumes_to_check = set(CORE_ISOLATED_VOLUMES) | mounted_named
+    volumes_to_check = set(CORE_ISOLATED_VOLUMES) | mounted_named | set(volumes)
     if "canal" in services:
         volumes_to_check.add("canal-cursor")
 
@@ -377,9 +381,11 @@ def validate_compose_isolation(
                 violations.append(
                     f"SHARED_VOLUME_MOUNT:{vol_key} resolves to forbidden volume '{effective_name}'"
                 )
-        if project not in effective_name:
+        if vol_def.get("external") or vol_def.get("driver_opts"):
+            violations.append(f"NONLOCAL_VOLUME:{vol_key}")
+        if effective_name != f"{project}_{vol_key}":
             violations.append(
-                f"VOLUME_PREFIX_MISMATCH:{vol_key} resolves to '{effective_name}' which does not include project '{project}'"
+                f"VOLUME_PREFIX_MISMATCH:{vol_key} expected '{project}_{vol_key}' got '{effective_name}'"
             )
 
     # Dual Redis physical separation check
@@ -390,7 +396,7 @@ def validate_compose_isolation(
             violations.append(
                 f"REDIS_SEPARATION_BROKEN: campaign SPRING_DATA_REDIS_HOST={campaign_env.get('SPRING_DATA_REDIS_HOST')!r}"
             )
-        if campaign_env.get("AI_CATALOG_REDIS_HOST") not in (None, "redis"):
+        if campaign_env.get("AI_CATALOG_REDIS_HOST") != "redis":
             violations.append(
                 f"CATALOG_REDIS_MISMATCH: campaign AI_CATALOG_REDIS_HOST={campaign_env.get('AI_CATALOG_REDIS_HOST')!r}"
             )
@@ -398,7 +404,9 @@ def validate_compose_isolation(
     # Optional mounted /docker-entrypoint-initdb.d alignment check against target variant
     if check_mounted_sql_dir:
         initdb_dir = _extract_mysql_initdb_host_dir(services)
-        if initdb_dir is not None:
+        if initdb_dir is None:
+            violations.append("MYSQL_INIT_MOUNT_MISSING")
+        else:
             violations.extend(
                 validate_sql_dir_for_variant(initdb_dir, variant, strict_no_higher_migrations=True)
             )
@@ -726,7 +734,9 @@ def validate_reset_preconditions(
     """Mandatory safety gate executed BEFORE any `docker compose down -v` or container teardown."""
     violations: List[str] = []
     violations.extend(validate_project_name(project))
-    violations.extend(validate_sql_dir_for_variant(sql_dir, variant, strict_no_higher_migrations=False))
+    violations.extend(validate_sql_dir_for_variant(sql_dir, variant, strict_no_higher_migrations=True))
+    if not violations and compute_seed_manifest_sha256(sql_dir, variant=variant) != FROZEN_SEEDS[variant]:
+        violations.append(f"SQL_MANIFEST_MISMATCH:{variant}")
 
     if require_env_secrets:
         if env_file is None or not env_file.is_file():
@@ -758,75 +768,167 @@ def validate_reset_preconditions(
             )
         )
 
+    if cfg and require_env_secrets:
+        services = cfg["services"]
+        mounted = _extract_mysql_initdb_host_dir(services)
+        if mounted is None or mounted.resolve() != sql_dir.resolve():
+            violations.append("SQL_SOURCE_MISMATCH")
+        env_map = parse_env_file(env_file)
+        for key in ("AI_DB_PASSWORD", "AI_INTERNAL_KEY", "AI_OBJECT_SECRET_KEY"):
+            if not re.fullmatch(r"[0-9a-fA-F]{64}", env_map.get(key, "")):
+                violations.append(f"MISSING_OR_PLACEHOLDER_SECRET:{key}")
+        if services.get("pay", {}).get("environment", {}).get("AI_MOCK_PAYMENT") != "true":
+            violations.append("ISOLATED_MOCK_PAYMENT_REQUIRED")
+        if env_map.get("COMPOSE_PROJECT_NAME") != project or cfg.get("name") != project:
+            violations.append("PROJECT_ENV_MISMATCH")
+        for service, _, key in DB_SERVICE_ACCOUNTS:
+            targets = ("base-data", "user") if service == "auth" else (service,)
+            var = "SPRING_DATASOURCE_PASSWORD" if service == "auth" else "AI_SERVICE_PASSWORD"
+            for target in targets:
+                if (services.get(target) or {}).get("environment", {}).get(var) != env_map.get(key):
+                    violations.append(f"DB_ENV_MISMATCH:{target}")
+        if "web" in services:
+            for key in ("LC_TLS_CERT_FILE", "LC_TLS_KEY_FILE", "LC_WEB_CHANNEL_KEY_FILE"):
+                if not Path(env_map.get(key, "")).is_file():
+                    violations.append(f"RELEASE_QA_FILE_MISSING:{key}")
+        else:
+            for name in (*CORE_AI_SERVICES, "base-data", "user", "gateway"):
+                module = f"lingcanvas-{'ai-' if name in CORE_AI_SERVICES else ''}{name}-service"
+                group = "lingcanvas-ai" if name in CORE_AI_SERVICES else "lingcanvas-server"
+                jar = sql_dir.resolve().parents[1] / group / module / "target" / f"{module}-0.0.1-SNAPSHOT.jar"
+                mounts = (services.get(name) or {}).get("volumes", [])
+                if not jar.is_file() or not any(v.get("target") == "/app.jar" and v.get("read_only")
+                        and Path(v.get("source", "")).resolve() == jar for v in mounts):
+                    violations.append(f"JAR_MOUNT_MISMATCH:{name}")
     return cfg, violations
+
+
+def _verify_volume_owners(project: str, volume_names: Sequence[str]) -> None:
+    existing = set(_run_capture(["docker", "volume", "ls", "--format", "{{.Name}}"]).splitlines())
+    for name in existing.intersection(volume_names):
+        labels = json.loads(_run_capture(["docker", "volume", "inspect", "--format", "{{json .Labels}}", name])) or {}
+        if (labels.get("com.docker.compose.project") != project
+                or labels.get("com.docker.compose.volume") != name[len(project) + 1:]):
+            raise ValueError(f"UNVERIFIED_VOLUME_OWNER:{name}")
+
+
+def _topic_offset_total(output: str) -> int:
+    queues = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if not parts or parts[0] != "ai-v0":
+            continue
+        queue, minimum, maximum = map(int, parts[1:4])
+        if queue in queues or not 0 <= minimum <= maximum:
+            raise ValueError("Invalid topic offsets")
+        queues[queue] = maximum
+    if set(queues) != {0, 1}:
+        raise ValueError("Incomplete topicStatus for two-queue QA topic")
+    return sum(queues.values())
 
 
 def _inspect_broker_live(base: Sequence[str]) -> Dict[str, Any]:
     """Read real Broker flushDiskType, topic offsets, delayed topic offsets, and consumer lag. Never fabricates 0."""
     flush_disk_type: Optional[str] = None
     try:
-        conf_out = _run_capture([*base, "exec", "-T", "broker", "sh", "-c", "cat /etc/rocketmq/ai.conf"])
-        for line in conf_out.splitlines():
-            line = line.strip()
-            if line.startswith("flushDiskType="):
-                flush_disk_type = line.split("=", 1)[1].strip()
-                break
+        conf_out = _run_capture([*base, "exec", "-T", "broker", "sh", "mqadmin", "getBrokerConfig",
+                                 "-n", "namesrv:9876", "-b", "127.0.0.1:10911"])
+        match = re.search(r"(?m)^\s*flushDiskType\s*(?:=|:|\s)\s*(\w+)\s*$", conf_out)
+        flush_disk_type = match.group(1) if match else None
     except Exception:
         flush_disk_type = None
 
     stale_offsets: Optional[int] = 0
-    delayed_pending: Optional[int] = 0
+    delayed_offsets = 0
     try:
         for topic, msg_type in ROCKETMQ_TOPICS:
             status_out = _run_capture(
                 [*base, "exec", "-T", "broker", "sh", "mqadmin", "topicStatus", "-n", "namesrv:9876", "-t", topic]
             )
-            topic_msgs = 0
-            for line in status_out.splitlines():
-                parts = line.split()
-                if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
-                    diff = int(parts[3]) - int(parts[2])
-                    if diff > 0:
-                        topic_msgs += diff
+            topic_msgs = _topic_offset_total(status_out)
             stale_offsets += topic_msgs
             if msg_type == "DELAY":
-                delayed_pending += topic_msgs
+                delayed_offsets += topic_msgs
     except Exception:
         stale_offsets = None
+        delayed_offsets = None
+
+    # Future deliveries may still be in the timer wheel, invisible to topicStatus.
+    try:
+        status = _run_capture([*base, "exec", "-T", "broker", "sh", "mqadmin", "brokerStatus",
+                               "-n", "namesrv:9876", "-b", "127.0.0.1:10911"])
+        timer = dict(re.findall(r"(?m)^\s*(timerCongestNum|timerOffsetBehind)\s*:\s*(\d+)\s*$", status))
+        delayed_pending = int(timer["timerCongestNum"]) + int(timer["timerOffsetBehind"])
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
         delayed_pending = None
 
     unconsumed_lag: Optional[int] = 0
+    groups_checked = 0
     try:
-        groups_checked = 0
         for group in ROCKETMQ_CONSUMER_GROUPS:
-            proc = subprocess.run(
-                [*base, "exec", "-T", "broker", "sh", "mqadmin", "consumerProgress", "-n", "namesrv:9876", "-g", group],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
+            output = _run_capture(
+                [*base, "exec", "-T", "broker", "sh", "mqadmin", "consumerProgress", "-n", "namesrv:9876",
+                 "-g", group, "-t", ROCKETMQ_SUBSCRIPTIONS[group]],
             )
-            # Group not yet registered on a clean freshly-reset broker is expected (0 lag);
-            # any other unexpected error marks lag unverified.
-            combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            if proc.returncode != 0:
-                if "not online" in combined_out.lower() or "no consume" in combined_out.lower() or "offset not exist" in combined_out.lower():
-                    continue
-                unconsumed_lag = None
-                break
+            totals = re.findall(r"(?im)^\s*Consume Diff Total:\s*(\d+)\s*$", output)
+            inflight = re.findall(r"(?im)^\s*Consume Inflight Total:\s*(\d+)\s*$", output)
+            if len(totals) != 1 or len(inflight) != 1:
+                raise ValueError(f"Missing consumerProgress for {group}")
+            unconsumed_lag += max(int(totals[0]), int(inflight[0]))
             groups_checked += 1
-            for line in (proc.stdout or "").splitlines():
-                m = re.search(r"Diff Total:\s*(-?\d+)", line)
-                if m:
-                    unconsumed_lag += max(0, int(m.group(1)))
     except Exception:
         unconsumed_lag = None
 
     return {
         "flush_disk_type": flush_disk_type,
+        "groups_checked": groups_checked,
+        "first_unverified_group": ROCKETMQ_CONSUMER_GROUPS[groups_checked] if unconsumed_lag is None else None,
         "unconsumed_lag": unconsumed_lag,
         "stale_topic_offsets": stale_offsets,
+        "delayed_topic_offsets": delayed_offsets,
         "delayed_messages_pending": delayed_pending,
     }
+
+
+def _inspect_seed_keys(base: Sequence[str], environment: str) -> Dict[str, int]:
+    """Only exclude the two untouched local-offers.sql snapshots, including their sentinels."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", environment):
+        raise ValueError("Invalid AI_ENV")
+    query = b"""
+        SELECT c.campaign_id,c.package_id,c.price_fen
+        FROM ai_campaign_db.campaign c JOIN ai_campaign_db.campaign_runtime r USING(campaign_id)
+        WHERE c.campaign_id=810000000000+TO_DAYS(c.start_at)
+          AND c.start_at IN (UTC_DATE(),UTC_DATE()+INTERVAL 1 DAY)
+          AND c.end_at=c.start_at+INTERVAL 1 DAY AND c.total=50 AND c.available=50 AND c.status='ACTIVE'
+          AND c.package_id=201+MOD(TO_DAYS(c.start_at),2) AND c.package_version=1
+          AND c.price_fen=IF(c.package_id=201,590,1990)
+          AND r.epoch=c.campaign_id AND r.state='OPEN' AND r.mode='REDIS_MQ';
+    """
+    rows = _run_capture([*base, "exec", "-T", "mysql", "sh", "-c",
+                         "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql -uroot -BN"], input_bytes=query).splitlines()
+    if len(rows) != 2:
+        raise ValueError("Both seed campaigns must be open with full stock")
+    redis = [*base, "exec", "-T", "campaign-redis", "redis-cli", "-e", "--raw"]
+    keys = set(_run_capture([*redis, "KEYS", "lc:*:flash:v1:*"]).splitlines())
+    expected = set()
+    for row in rows:
+        campaign, package, price = row.split("\t")
+        ns = f"lc:{environment}:flash:v1:{{{campaign}}}:"
+        epoch = f"{ns}e:{campaign}:"
+        expected.update([ns + "meta", ns + "publish-fence", epoch + "stock", epoch + "pending"])
+        checks = [(f"HMGET {ns}meta epoch state total package price version", [campaign, "OPEN", "50", package, price, "1"]),
+                  (f"GET {epoch}stock", ["50"]), (f"ZCARD {epoch}pending", ["1"]),
+                  (f"ZSCORE {epoch}pending _", ["inf"]),
+                  (f"HMGET {ns}publish-fence epoch version", [campaign, "0"])]
+        for suffix in ("users", "requests", "holds"):
+            expected.add(epoch + suffix)
+            checks.extend([(f"HLEN {epoch}{suffix}", ["1"]), (f"HGET {epoch}{suffix} _", [campaign])])
+        commands = "".join(command + "\n" for command, _ in checks)
+        if _run_capture(redis, input_bytes=commands.encode()).splitlines() != [v for _, values in checks for v in values]:
+            raise ValueError("Unexpected seed snapshot or sentinel")
+    if len(expected) != 14 or not expected.issubset(keys):
+        raise ValueError("Missing seed keys")
+    return {"flash_keys_count": len(keys - expected), "verified_seed_keys": len(expected), "total_flash_keys": len(keys)}
 
 
 def collect_live_preflight_snapshot(
@@ -853,6 +955,11 @@ def collect_live_preflight_snapshot(
     )
 
     effective_sql_dir = sql_dir
+    if cfg is None or compose_violations:
+        return {"project": project, "variant": variant, "compose_violations": compose_violations}
+    mounted = _extract_mysql_initdb_host_dir(cfg["services"])
+    if sql_dir and (not mounted or mounted.resolve() != sql_dir.resolve()):
+        return {"project": project, "variant": variant, "compose_violations": ["SQL_SOURCE_MISMATCH"]}
     if effective_sql_dir is None and isinstance(cfg, dict):
         effective_sql_dir = _extract_mysql_initdb_host_dir(cfg.get("services") or {})
     if effective_sql_dir is None:
@@ -938,11 +1045,11 @@ def collect_live_preflight_snapshot(
 
     # Inspect campaign-redis & generic redis
     try:
-        c_keys = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "KEYS", "lc:*:flash:v1:*"]).splitlines()
+        seed_keys = _inspect_seed_keys(base, cfg["services"]["campaign"]["environment"]["AI_ENV"])
         c_policy = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "CONFIG", "GET", "maxmemory-policy"]).splitlines()
         c_aof = _run_capture([*base, "exec", "-T", "campaign-redis", "redis-cli", "--raw", "CONFIG", "GET", "appendonly"]).splitlines()
         campaign_redis = {
-            "flash_keys_count": len([k for k in c_keys if k]),
+            **seed_keys,
             "maxmemory_policy": c_policy[1] if len(c_policy) >= 2 else None,
             "appendonly": c_aof[1] if len(c_aof) >= 2 else None,
         }
@@ -950,7 +1057,7 @@ def collect_live_preflight_snapshot(
         campaign_redis = {"flash_keys_count": None, "maxmemory_policy": None, "appendonly": None}
 
     try:
-        g_keys = _run_capture([*base, "exec", "-T", "redis", "redis-cli", "--raw", "KEYS", "*-user_login_*"]).splitlines()
+        g_keys = _run_capture([*base, "exec", "-T", "redis", "redis-cli", "-e", "--raw", "KEYS", "*-user_login_*"]).splitlines()
         generic_redis = {"load_session_keys_count": len([k for k in g_keys if k])}
     except Exception:
         generic_redis = {"load_session_keys_count": None}
@@ -960,6 +1067,8 @@ def collect_live_preflight_snapshot(
     seed_sha = None
     try:
         seed_sha = compute_seed_manifest_sha256(effective_sql_dir, variant=variant)
+        if seed_sha != FROZEN_SEEDS[variant]:
+            schema_violations.append(f"SQL_MANIFEST_MISMATCH:{variant}")
     except Exception as exc:
         schema_violations.append(f"SEED_MANIFEST_ERROR:{exc}")
 
@@ -1019,13 +1128,14 @@ def plan_reset_steps(
         "profiles": _normalize_profiles(profiles),
         "seed_manifest_sha256": compute_seed_manifest_sha256(sql_dir, variant=variant),
         "pre_destructive_checks_passed": True,
+        "volume_names": [v["name"] for v in cfg["volumes"].values()],
         "steps": [
             "verify_compose_isolation_and_sql_manifest",
             [*base, "down", "-v", "--remove-orphans"],
             [*base, "run", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "broker", "3000:3000", "/home/rocketmq/store"],
             [*base, "up", "-d", "--wait", *CORE_INFRA_SERVICES],
+            f"mysql_initdb_on_fresh_volume({variant}):" + ",".join(sql_list),
             "grant_service_db_accounts:" + ",".join(f"ai_{s}" for s, _, _ in DB_SERVICE_ACCOUNTS),
-            f"apply_variant_seed_sql({variant}):" + ",".join(sql_list),
             "configure_rocketmq_topics:" + str(len(ROCKETMQ_TOPICS)),
             [*base, "up", "-d", "--wait"],
             f"run_preflight_contamination_check({variant})",
@@ -1152,7 +1262,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sql_dir=sql_dir,
                 profiles=profiles,
                 forbid_default_ports=not args.allow_default_ports,
-                require_env_secrets=not args.dry_run,
+                require_env_secrets=True,
             )
         except ValueError as err:
             print(json.dumps({"ok": False, "aborted_before_destructive_action": True, "error": str(err)}, ensure_ascii=False, indent=2))
@@ -1165,7 +1275,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         base = _compose_cmd(compose_files, args.env_file, args.project, profiles=profiles)
         env_map = parse_env_file(args.env_file)
 
+        try:
+            _verify_volume_owners(args.project, plan["volume_names"])
+        except (ValueError, OSError, subprocess.SubprocessError) as err:
+            print(json.dumps({"ok": False, "aborted_before_destructive_action": True, "error": str(err)}))
+            return 2
         subprocess.run([*base, "down", "-v", "--remove-orphans"], cwd=ROOT, check=True)
+        remaining = set(_run_capture(["docker", "volume", "ls", "--format", "{{.Name}}"]).splitlines())
+        if remaining.intersection(plan["volume_names"]):
+            print(json.dumps({"ok": False, "error": "OLD_VOLUME_STILL_PRESENT"}))
+            return 2
         subprocess.run(
             [*base, "run", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "broker", "3000:3000", "/home/rocketmq/store"],
             cwd=ROOT,
@@ -1174,21 +1293,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         subprocess.run([*base, "up", "-d", "--wait", *CORE_INFRA_SERVICES], cwd=ROOT, check=True)
         _grant_service_accounts(base, env_map)
 
-        sql_list = VARIANT_SQL_ORDER[args.variant]
-        combined = "\n".join((sql_dir / f).read_text(encoding="utf-8") for f in sql_list)
-        subprocess.run(
-            [*base, "exec", "-T", "mysql", "sh", "-c", "MYSQL_PWD=$MYSQL_ROOT_PASSWORD mysql --default-character-set=utf8mb4 -uroot"],
-            input=combined.encode("utf-8"),
-            cwd=ROOT,
-            check=True,
-        )
+        # The fresh MySQL volume has already run the strictly validated initdb mount in
+        # filename order before reporting healthy. Never replay the entire seed a second time.
         for topic, msg_type in ROCKETMQ_TOPICS:
-            subprocess.run(
+            topic_result = _run_capture(
                 [*base, "exec", "-T", "broker", "sh", "mqadmin", "updateTopic", "-n", "namesrv:9876",
                  "-b", "127.0.0.1:10911", "-t", topic, "-r", "2", "-w", "2", "-a", f"+message.type={msg_type}"],
-                cwd=ROOT,
-                check=True,
             )
+            if "success" not in topic_result.lower():
+                raise RuntimeError(f"Topic initialization not confirmed: {topic}")
         subprocess.run([*base, "up", "-d", "--wait"], cwd=ROOT, check=True)
         snapshot = collect_live_preflight_snapshot(
             compose_files=compose_files,

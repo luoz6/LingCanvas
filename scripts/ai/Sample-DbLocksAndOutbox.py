@@ -294,15 +294,11 @@ WHERE state IN ('PENDING','SENDING','FAILED')
 GROUP BY topic
 ORDER BY topic;
 """
-        try:
-            rows = runner.query_tsv(sql)
-        except RuntimeError:
-            result[service] = []
-            continue
+        rows = runner.query_tsv(sql)
         items = []
         for r in rows:
             if len(r) < 8:
-                continue
+                raise RuntimeError(f"Incomplete Outbox counters for {service}")
             items.append({
                 "topic": r[0],
                 "duePending": int(r[1] or 0),
@@ -378,6 +374,8 @@ def main() -> int:
     parser.add_argument("--mysql-service", default="mysql")
     parser.add_argument("--duration-seconds", type=float, default=5.0)
     parser.add_argument("--interval-ms", type=int, default=200)
+    parser.add_argument("--outbox-interval-seconds", type=int, default=0,
+                        help="Also capture timestamped Outbox and binding samples during a run (0 = end only)")
     parser.add_argument("--out", default=None, help="Optional JSON output file")
     args = parser.parse_args()
 
@@ -390,10 +388,22 @@ def main() -> int:
     interval_s = max(0.05, args.interval_ms / 1000.0)
     ticks = 0
     sampled_waits: List[Dict[str, Any]] = []
+    timeline = []
+    next_sample = time.monotonic()
 
     while True:
         ticks += 1
         sampled_waits.extend(sample_live_lock_waits(runner))
+        if args.outbox_interval_seconds > 0 and time.monotonic() >= next_sample:
+            at = datetime.now(timezone.utc).isoformat()
+            bindings = runner.query_tsv("""
+                SELECT COUNT(*), COALESCE(TIMESTAMPDIFF(SECOND,MIN(created_at),UTC_TIMESTAMP(3)),0)
+                FROM ai_campaign_db.campaign_reservation WHERE status='RESERVED' AND order_no IS NULL;
+            """)
+            timeline.append({"sampledAtUtc": at, "unbound": int(bindings[0][0]),
+                             "oldestUnboundSeconds": int(bindings[0][1]),
+                             "outboxByServiceTopic": sample_outbox_by_service_topic(runner)})
+            next_sample = time.monotonic() + args.outbox_interval_seconds
         if time.monotonic() >= deadline:
             break
         time.sleep(interval_s)
@@ -428,6 +438,7 @@ def main() -> int:
         "tableIndexIoDelta": diff_index_io(io_before, io_after)[:40],
         "topSqlDigests": digests,
         "outboxByServiceTopic": outbox,
+        "timeline": timeline,
     }
 
     text = json.dumps(report, ensure_ascii=False, indent=2)

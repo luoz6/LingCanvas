@@ -9,6 +9,16 @@ param(
     [string] $Project = ''
 )
 $ErrorActionPreference = 'Stop'
+# InfrastructureTest starts pwsh with only the two probe identifiers.
+if ($env:LC_QA_COMPOSE_JSON -and !$PSBoundParameters.ContainsKey('ComposeFile')) {
+    $target = $env:LC_QA_COMPOSE_JSON | ConvertFrom-Json
+    if (!$target.Project -or !$target.EnvFile -or @($target.ComposeFile).Count -lt 2) {
+        throw 'Incomplete isolated DLQ target'
+    }
+    $ComposeFile = $target.ComposeFile
+    $EnvFile = $target.EnvFile
+    $Project = $target.Project
+}
 $composeArgs = @()
 foreach ($cf in $ComposeFile) { $composeArgs += @('-f', $cf) }
 if ($EnvFile) { $composeArgs += @('--env-file', $EnvFile) }

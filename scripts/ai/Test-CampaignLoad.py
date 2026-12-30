@@ -45,7 +45,7 @@ class PurchaseOutcome(NamedTuple):
 
 def compose(*args, data=None):
     return subprocess.run([*COMPOSE, *args], input=data, stdout=subprocess.PIPE,
-                          check=True, cwd=ROOT).stdout.decode().strip()
+                          check=True, cwd=ROOT).stdout.decode().rstrip("\r\n")
 
 
 def sql(query):
@@ -107,7 +107,7 @@ def queue_operation(campaign, action, key, method="POST", operation=None):
         connection.close()
 
 
-def queue_drained(campaign, epoch, remaining, active):
+def queue_drained(campaign, epoch, remaining, active, environment, variant):
     pending = sql(f"""
         SELECT (SELECT COUNT(*) FROM ai_campaign_db.campaign_projection_task
                  WHERE campaign_id={campaign} AND state IN ('PENDING','RUNNING'))
@@ -121,12 +121,15 @@ def queue_drained(campaign, epoch, remaining, active):
     """)
     if pending != "0":
         return False
-    keys = f"lc:local:flash:v1:{{{campaign}}}:e:{epoch}:"
+    keys = f"lc:{environment}:flash:v1:{{{campaign}}}:e:{epoch}:"
     commands = [("GET", "stock"), ("ZCARD", "pending"), ("HLEN", "users"), ("HLEN", "requests")]
     sample = compose("exec", "-T", "campaign-redis", "redis-cli", "--raw",
                      data="".join(f"{command} {keys}{key}\n" for command, key in commands).encode())
-    # The collections retain one sentinel even when all holds have been released.
-    return sample.splitlines() == [str(remaining), "1", str(active + 1), str(active + 1)]
+    # Durable releases keep their request binding. Only orphan aborts remove it.
+    durable = active
+    if variant == "candidate-b":
+        durable = int(sql(f"SELECT COUNT(*) FROM ai_campaign_db.campaign_intent WHERE campaign_id={campaign}"))
+    return sample.splitlines() == [str(remaining), "1", str(active + 1), str(durable + 1)]
 
 
 @contextmanager
@@ -778,7 +781,7 @@ def run(args):
             if (remaining < 0 or remaining + reserved + sold != total or total != args.stock
                     or reserved + sold + released != len(orders) or active_users != reserved + sold):
                 raise RuntimeError("Inventory or active users do not reconcile")
-            if epoch and not queue_drained(campaign, epoch, remaining, active_users):
+            if epoch and not queue_drained(campaign, epoch, remaining, active_users, args.ai_env, args.variant):
                 return None
             return {"remaining": remaining, "reserved": reserved, "sold": sold, "released": released}
 
@@ -1042,7 +1045,7 @@ def run_segmented(args):
             return ("campaign_busy" if code == "CAMPAIGN_BUSY" else "gateway_busy"), None
         if http_status == 409 and code == "CAMPAIGN_SOLD_OUT":
             return "sold_out", None
-        if http_status == 503 and code == "CAMPAIGN_ADMISSION_UNAVAILABLE":
+        if http_status == 503:
             return "admission_unavailable", None
         reason = "unknown" if http_status in (0, 202, 502, 504) or code == "PURCHASE_RESULT_UNKNOWN" else f"http_{http_status}:{code}"
         return reason, None
@@ -1145,7 +1148,7 @@ def run_segmented(args):
 
             lock_start = row_lock_millis()
             timers_before = sample_campaign_timers()
-            with monitor_order_backlog(campaign) as backlog:
+            with monitor_order_backlog(campaign) as backlog, broker_outage(False, args.broker_pause_seconds) as outage:
                 arrival_result = f11_engine.run_segmented_arrivals(
                     windows=windows,
                     arrival_rate=args.arrival_rate,
@@ -1174,9 +1177,11 @@ def run_segmented(args):
                 orders_ready_at = time.perf_counter()
 
             # Drain all pending live-lookup polls before stopping so last-window orders are observed & assigned!
-            poll_scheduler.drain_pending(timeout_s=max(35.0, float(args.window_seconds)))
+            polls_drained = poll_scheduler.drain_pending(timeout_s=max(35.0, float(args.window_seconds)))
             live_poll_summary = poll_scheduler.stop()
             terminal_summary = terminal_scheduler.drain_and_close() if use_terminal else None
+            if not polls_drained:
+                raise RuntimeError("Lookup drain timed out; round incomplete")
 
             if args.post_load_observe_seconds > 0:
                 time.sleep(args.post_load_observe_seconds)
@@ -1232,6 +1237,8 @@ def run_segmented(args):
                     rows_out = []
                     for line in raw_lines:
                         cols = line.split("\t")
+                        if len(cols) != 32:
+                            raise RuntimeError(f"Expected 32 ledger columns, received {len(cols)} (chunk offset {offset})")
                         rows_out.append(f11_engine.LedgerRow(
                             purchase_no=cols[0], user_id=cols[1], request_id=cols[2], admission_mode=cols[3],
                             intent_state=cols[4], intent_reason=cols[5],
@@ -1275,6 +1282,10 @@ def run_segmented(args):
             accepted_cnt = arrival_result["responses"].get("accepted", 0)
             final_summary = {
                 "segmented": True,
+                "variant": args.variant,
+                "project": args.project,
+                "broker_outage": outage,
+                "contaminated": bool(args.broker_pause_seconds),
                 "seed": args.seed,
                 "mode": args.mode,
                 "campaign": str(campaign),
@@ -1339,6 +1350,8 @@ if __name__ == "__main__":
     parser.add_argument("--jmeter", type=Path, help="ApacheJMeter.jar for a fixed-rate local purchase run (requires JAVA_HOME)")
     parser.add_argument("--workers", type=int, default=32)
     parser.add_argument("--redis-prefix", default="lingcanvas")
+    parser.add_argument("--variant", choices=("benchmark-a", "control-b-only", "candidate-b"), default="candidate-b")
+    parser.add_argument("--ai-env", default=os.getenv("AI_ENV", "local"), help="Campaign Redis namespace (AI_ENV)")
     parser.add_argument("--restart", action="store_true")
     parser.add_argument("--mode", choices=("MYSQL", "REDIS_MQ"), default="REDIS_MQ")
     parser.add_argument("--compose-file", type=Path, action="append",
@@ -1406,7 +1419,7 @@ if __name__ == "__main__":
     if not 0 <= options.sold_out_probes <= 10000:
         parser.error("Require 0 <= sold-out probes <= 10000")
     if options.compose_file:
-        COMPOSE[:] = ["docker", "compose"]
+        COMPOSE[:] = ["docker", "compose", "--profile", "auth", "--profile", "ai"]
         for cf in options.compose_file:
             COMPOSE.extend(["-f", str(cf.resolve())])
     if options.env_file:
@@ -1427,7 +1440,17 @@ if __name__ == "__main__":
     else:
         options.requests = 10000 if options.requests is None else options.requests
         options.stock = 1000 if options.stock is None else options.stock
+    if options.broker_pause_seconds and (
+            not options.project or not options.compose_file or options.mode != "REDIS_MQ" or not options.arrival_rate
+            or not 1 <= options.broker_pause_seconds < min(options.duration, 61) or options.expire_in_queue
+            or options.restart or options.pause or options.sold_out_probes):
+        parser.error("A timed broker pause requires isolated REDIS_MQ fixed-rate load, a pause shorter than the run "
+                     "(1..60 seconds), and no other fault options")
     if options.segmented:
+        if options.expire_in_queue or options.restart or options.pause or options.sold_out_probes or options.live_terminal_probes:
+            parser.error("Segmented runs do not support legacy probes, restart, pause or queue expiry")
+        if options.ledger_chunk_size < 1 or options.post_load_observe_seconds < 0 or options.terminal_qps < 1:
+            parser.error("Invalid ledger chunk size, observation time or terminal QPS")
         if options.arrival_rate is None:
             parser.error("--segmented requires --arrival-rate and --duration")
         if not (1 <= options.stock <= options.requests <= 500000 and 1 <= options.workers <= 256):
@@ -1456,10 +1479,4 @@ if __name__ == "__main__":
                                     or options.arrival_rate or options.sold_out_probes or options.pause or options.restart):
         parser.error("Queue expiry requires an explicit isolated project and Compose file, REDIS_MQ, "
                      "matching stock and requests (1..10), and no other load or fault options")
-    if options.broker_pause_seconds and (
-            not options.project or not options.compose_file or options.mode != "REDIS_MQ" or not options.arrival_rate
-            or not 1 <= options.broker_pause_seconds < min(options.duration, 61) or options.expire_in_queue
-            or options.restart or options.pause or options.sold_out_probes):
-        parser.error("A timed broker pause requires isolated REDIS_MQ fixed-rate load, a pause shorter than the run "
-                     "(1..60 seconds), and no other fault options")
     run(options)

@@ -1,0 +1,13 @@
+# QA release images only. Direct Gateway load and Campaign metrics on host loopback.
+# The dedicated network allows host port forwarding without opening the internal DB network.
+services:
+  gateway:
+    networks: [default, qa-probe]
+    ports: !override
+      - "127.0.0.1:26085:6085"
+  campaign:
+    networks: [default, qa-probe]
+    ports: !override
+      - "127.0.0.1:26101:16101"
+networks:
+  qa-probe: {}

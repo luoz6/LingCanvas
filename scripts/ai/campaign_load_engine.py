@@ -110,7 +110,7 @@ def validate_capacity_guard(
     allow_exceed_max_holds: bool,
 ) -> Dict[str, Any]:
     """Enforce explicit separation between default max-holds capacity protection and raised-capacity soak runs."""
-    exceeds = stock > max_holds_limit or planned_requests > max_holds_limit
+    exceeds = stock > 10_000 or planned_requests > 10_000
     if stock > max_holds_limit and not allow_exceed_max_holds:
         raise ValueError(
             f"stock ({stock}) exceeds configured max_holds_limit ({max_holds_limit}); "
@@ -122,7 +122,7 @@ def validate_capacity_guard(
         "stock": stock,
         "planned_requests": planned_requests,
         "exceeds_default_max_holds": exceeds,
-        "capacity_mode": "raised_capacity" if (stock > max_holds_limit) else "default_capacity_guard",
+        "capacity_mode": "raised_capacity" if (max_holds_limit > 10_000 or stock > max_holds_limit) else "default_capacity_guard",
     }
 
 
@@ -439,6 +439,7 @@ class LiveLookupScheduler:
         self._payable_seen: Set[str] = set()
         self._scheduled_items = 0
         self._in_flight = 0
+        self._failure = None
         self._pool: Optional[ThreadPoolExecutor] = None
         self._threads: List[threading.Thread] = []
 
@@ -551,6 +552,10 @@ class LiveLookupScheduler:
                                 self._cond.notify()
                             else:
                                 self._outcomes["window_expired"] += 1
+            except Exception as exc:
+                with self._cond:
+                    self._failure = exc
+                    self._stopped = True
             finally:
                 with self._cond:
                     self._in_flight -= 1
@@ -576,6 +581,8 @@ class LiveLookupScheduler:
         for t in self._threads:
             t.join(timeout=5.0)
         self._threads = []
+        if self._failure:
+            raise RuntimeError("Live polling failed") from self._failure
         return self.summary()
 
     def summary(self) -> Dict[str, Any]:

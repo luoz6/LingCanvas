@@ -5,7 +5,8 @@ param(
     [string] $EnvFile = '',
     [string] $Project = '',
     [int] $GatewayPort = 16085,
-    [int] $CreationPort = 16104
+    [int] $CreationPort = 16104,
+    [int] $ObjectStorePort = 19000
 )
 $ErrorActionPreference = 'Stop'
 $composeArgs = @()
@@ -370,7 +371,7 @@ function Test-CreationFlow {
         $image.Headers['Cache-Control'] -notcontains 'no-store') { throw 'Expected a private PNG' }
     $object = Invoke-TradeSql "SELECT object_key FROM ai_creation_db.asset WHERE asset_id=$asset AND owner_id=$buyerId"
     if ($object -notmatch "^ai-assets/$buyerId/$taskId/[0-9]+/image-0.png$") { throw 'Unexpected storage key' }
-    $anon = Invoke-WebRequest "http://127.0.0.1:19000/lingcanvas-private/$object" -SkipHttpErrorCheck -TimeoutSec 10
+    $anon = Invoke-WebRequest "http://127.0.0.1:$ObjectStorePort/lingcanvas-private/$object" -SkipHttpErrorCheck -TimeoutSec 10
     if ($anon.StatusCode -ne 403) { throw 'Object storage should deny anonymous reads' }
     $again = Invoke-Trade tasks $headers POST 202 $data
     if (@(Invoke-Trade tasks $buyer | Where-Object { $_.taskId -ceq $taskId }).Count -ne 1 -or

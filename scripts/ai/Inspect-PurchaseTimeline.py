@@ -220,7 +220,7 @@ def inspect_purchase(query_fn, purchase_no):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("purchase_nos", nargs="+", help="One or more decimal purchase_no values")
-    parser.add_argument("--compose-file", default="deploy/ai/compose.yaml")
+    parser.add_argument("--compose-file", action="append", help="Compose files in overlay order (repeatable)")
     parser.add_argument("--project")
     parser.add_argument("--env-file")
     parser.add_argument("--mysql-container", help="Run mysql client inside a specific Docker container ID/name")
@@ -239,7 +239,9 @@ def main():
             parser.error("--mysql-password is required with --mysql-host")
         query_fn = lambda q: run_sql_direct(args.mysql_host, args.mysql_port, args.mysql_user, args.mysql_password, q)
     else:
-        compose = ["docker", "compose", "-f", args.compose_file]
+        compose = ["docker", "compose", "--profile", "auth"]
+        for path in args.compose_file or ["deploy/ai/compose.yaml"]:
+            compose.extend(["-f", path])
         if args.env_file:
             compose.extend(["--env-file", args.env_file])
         if args.project:

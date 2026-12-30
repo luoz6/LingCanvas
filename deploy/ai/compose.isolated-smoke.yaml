@@ -1,0 +1,8 @@
+# G03 only. The host-side InfrastructureTest uses both Redis instances.
+services:
+  campaign-redis:
+    ports:
+      - "127.0.0.1:26390:6379"
+  campaign:
+    environment:
+      AI_CAMPAIGN_LIST_CACHE_MS: "0"
