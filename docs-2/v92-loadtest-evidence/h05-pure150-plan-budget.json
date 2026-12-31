@@ -1,0 +1,37 @@
+{
+  "ok": false,
+  "report_category": "raised_capacity_single_campaign_soak",
+  "violations": [
+    "RECOVERY_SCAN_CAPACITY_EXCEEDED:demand_qps=600.0>max_qps=512"
+  ],
+  "warnings": [],
+  "manifest": {
+    "qps": 150,
+    "duration_s": 1800,
+    "planned_requests": 270000,
+    "stock": 270000,
+    "workers": 96,
+    "live_poll_qps": 0,
+    "ratios": {
+      "pay": 0.0,
+      "cancel": 0.0,
+      "natural_expiry": 1.0
+    },
+    "expected_paid_orders": 0,
+    "campaign_rotation_count": 1,
+    "holds_per_campaign": 270000,
+    "max_holds": 300000
+  },
+  "estimates": {
+    "campaign_redis_steady_mb": 131.87,
+    "campaign_redis_rebuild_peak_mb": 247.74,
+    "campaign_redis_safe_budget_mb": 435.2,
+    "peak_reserved_steady": 135000,
+    "peak_reserved_if_all_unpaid": 135000,
+    "recovery_first_bind_qps": 150.0,
+    "recovery_bound_recheck_qps": 450.0,
+    "recovery_total_demand_qps": 600.0,
+    "recovery_max_rows_per_s": 512,
+    "mysql_estimated_rows_written": 2430000
+  }
+}

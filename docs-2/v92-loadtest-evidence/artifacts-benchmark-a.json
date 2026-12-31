@@ -1,0 +1,209 @@
+{
+  "ok": true,
+  "variant": "benchmark-a",
+  "worktree": "E:\\lc92\\benchmark-a",
+  "git_head": "ea162067615234a31215ce2ebfbbf5b4598b5b5d",
+  "expected_jar_count": 10,
+  "verified_jar_count": 10,
+  "violation_count": 0,
+  "violations": [],
+  "artifacts": {
+    "campaign": {
+      "module": "campaign",
+      "kind": "service",
+      "rel_path": "lingcanvas-ai/lingcanvas-ai-campaign-service/target/lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-ai-campaign-service-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 61578827,
+      "sha256": "09DC70B7E357E42BC12D93743E84CE628731678D4226966B1AFBECBF7983598E",
+      "classes_sha256": "A60F91678710258FC93A39BCEBF40BC942EB435C5AE6129E35055FE61ACBE1B9",
+      "business_file_count": 129,
+      "fault_leaks": 0,
+      "embedded_libs_checked": [
+        {
+          "library": "trade",
+          "classes_sha256": "9D6C57D1402D57C46D46793525281AF61F7755ABA22FB44F8DFB5C0646B1CCC9",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "outbox",
+          "classes_sha256": "1A8C2289431C936053AA48BDEC75600E1A6A58C823F798E1E409EFE6D3F445ED",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "rocketmq",
+          "classes_sha256": "B8AC15E44B17DD17A74668AD29D038BF170EF412A3B193CD361847E582067241",
+          "matches_built_lib": true,
+          "diff_count": 0
+        }
+      ]
+    },
+    "order": {
+      "module": "order",
+      "kind": "service",
+      "rel_path": "lingcanvas-ai/lingcanvas-ai-order-service/target/lingcanvas-ai-order-service-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-ai-order-service-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 50864016,
+      "sha256": "41D84BB8CB6A9FDBA1B5DB20F2CCD5C8492D841B912ADAE2B37C6D8F94950BF5",
+      "classes_sha256": "D7B58F6D75C79971D74424251BAED9D1208A31EBB4372A817312ABE144EBE3E0",
+      "business_file_count": 19,
+      "fault_leaks": 0,
+      "embedded_libs_checked": [
+        {
+          "library": "trade",
+          "classes_sha256": "9D6C57D1402D57C46D46793525281AF61F7755ABA22FB44F8DFB5C0646B1CCC9",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "outbox",
+          "classes_sha256": "1A8C2289431C936053AA48BDEC75600E1A6A58C823F798E1E409EFE6D3F445ED",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "rocketmq",
+          "classes_sha256": "B8AC15E44B17DD17A74668AD29D038BF170EF412A3B193CD361847E582067241",
+          "matches_built_lib": true,
+          "diff_count": 0
+        }
+      ]
+    },
+    "pay": {
+      "module": "pay",
+      "kind": "service",
+      "rel_path": "lingcanvas-ai/lingcanvas-ai-pay-service/target/lingcanvas-ai-pay-service-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-ai-pay-service-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 50861790,
+      "sha256": "106B0086C73667DD8ACD4DA9C47FA8100CD25B9AEAC8CD314C5A49AE05D2A579",
+      "classes_sha256": "A786C8BAF912639C7A3519542F2196887AAF54474CAE21271B3C20838FA9B29F",
+      "business_file_count": 15,
+      "fault_leaks": 0,
+      "embedded_libs_checked": [
+        {
+          "library": "trade",
+          "classes_sha256": "9D6C57D1402D57C46D46793525281AF61F7755ABA22FB44F8DFB5C0646B1CCC9",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "outbox",
+          "classes_sha256": "1A8C2289431C936053AA48BDEC75600E1A6A58C823F798E1E409EFE6D3F445ED",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "rocketmq",
+          "classes_sha256": "B8AC15E44B17DD17A74668AD29D038BF170EF412A3B193CD361847E582067241",
+          "matches_built_lib": true,
+          "diff_count": 0
+        }
+      ]
+    },
+    "creation": {
+      "module": "creation",
+      "kind": "service",
+      "rel_path": "lingcanvas-ai/lingcanvas-ai-creation-service/target/lingcanvas-ai-creation-service-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-ai-creation-service-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 82258777,
+      "sha256": "659A23E77BAC8AF2FBA9676178035B023CC7EB4DF80D1D842C5DDA1F39564CFE",
+      "classes_sha256": "0F69F0CC4C6B5E58199C24318A5CA99B15AAFF280C804158ADFEFE2204071D9E",
+      "business_file_count": 285,
+      "fault_leaks": 0,
+      "embedded_libs_checked": [
+        {
+          "library": "trade",
+          "classes_sha256": "9D6C57D1402D57C46D46793525281AF61F7755ABA22FB44F8DFB5C0646B1CCC9",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "outbox",
+          "classes_sha256": "1A8C2289431C936053AA48BDEC75600E1A6A58C823F798E1E409EFE6D3F445ED",
+          "matches_built_lib": true,
+          "diff_count": 0
+        },
+        {
+          "library": "rocketmq",
+          "classes_sha256": "B8AC15E44B17DD17A74668AD29D038BF170EF412A3B193CD361847E582067241",
+          "matches_built_lib": true,
+          "diff_count": 0
+        }
+      ]
+    },
+    "trade": {
+      "module": "trade",
+      "kind": "library",
+      "rel_path": "lingcanvas-ai/lingcanvas-ai-trade/target/lingcanvas-ai-trade-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-ai-trade-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 63491,
+      "sha256": "D5971847F6421384A1E027005C0B042978438DBD745AE9DC241A42A163AFF9B6",
+      "classes_sha256": "9D6C57D1402D57C46D46793525281AF61F7755ABA22FB44F8DFB5C0646B1CCC9",
+      "business_file_count": 38,
+      "fault_leaks": 0,
+      "embedded_libs_checked": []
+    },
+    "outbox": {
+      "module": "outbox",
+      "kind": "library",
+      "rel_path": "lingcanvas-ai/lingcanvas-outbox-framework/target/lingcanvas-outbox-framework-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-outbox-framework-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 36387,
+      "sha256": "A22C538A2738C10E9CDD2674EF9541D35EC6FA6BE9EF2BE0CE7111C078051CAC",
+      "classes_sha256": "1A8C2289431C936053AA48BDEC75600E1A6A58C823F798E1E409EFE6D3F445ED",
+      "business_file_count": 16,
+      "fault_leaks": 0,
+      "embedded_libs_checked": []
+    },
+    "rocketmq": {
+      "module": "rocketmq",
+      "kind": "library",
+      "rel_path": "lingcanvas-ai/lingcanvas-rocketmq-framework/target/lingcanvas-rocketmq-framework-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-rocketmq-framework-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 5612,
+      "sha256": "41EE0A0E31A4B0F7C6ADC072C7BB3DD9DDA5B84385D6E449260373E528FD8F91",
+      "classes_sha256": "B8AC15E44B17DD17A74668AD29D038BF170EF412A3B193CD361847E582067241",
+      "business_file_count": 1,
+      "fault_leaks": 0,
+      "embedded_libs_checked": []
+    },
+    "gateway": {
+      "module": "gateway",
+      "kind": "service",
+      "rel_path": "lingcanvas-server/lingcanvas-gateway-service/target/lingcanvas-gateway-service-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-gateway-service-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 94954661,
+      "sha256": "FA31BC0391BC89F9D1CF09C6137422EB9CBB91C6E17D78E46F4974D3CC4ED428",
+      "classes_sha256": "F417600689B6D52777E7503B0B096287AC8B70E1152E3062AF8609F28F5D6832",
+      "business_file_count": 33,
+      "fault_leaks": 0,
+      "embedded_libs_checked": []
+    },
+    "base-data": {
+      "module": "base-data",
+      "kind": "service",
+      "rel_path": "lingcanvas-server/lingcanvas-base-data-service/target/lingcanvas-base-data-service-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-base-data-service-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 103791672,
+      "sha256": "ADA0408A7D299E09FBBB1EB83556031B70A08F5BE45BA605FDBAA2FA1461EA1B",
+      "classes_sha256": "2BA424631D198230442E106AB8F793333305A35D9323A4F21F6067CB34DCE61D",
+      "business_file_count": 13,
+      "fault_leaks": 0,
+      "embedded_libs_checked": []
+    },
+    "user": {
+      "module": "user",
+      "kind": "service",
+      "rel_path": "lingcanvas-server/lingcanvas-user-service/target/lingcanvas-user-service-0.0.1-SNAPSHOT.jar",
+      "jar_name": "lingcanvas-user-service-0.0.1-SNAPSHOT.jar",
+      "size_bytes": 116035635,
+      "sha256": "D34513719580692A50B0FA2CBC0573F1FBE7F9C8E3A485360633E44057C6C570",
+      "classes_sha256": "0D52550BF0A6427F6600C29BF83CF0DF63ECE45F82413931F6C39B7DDF6A61D3",
+      "business_file_count": 29,
+      "fault_leaks": 0,
+      "embedded_libs_checked": []
+    }
+  },
+  "checked_at_utc": "2026-12-30T06:24:13.599171+00:00"
+}

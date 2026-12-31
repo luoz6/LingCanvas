@@ -1,0 +1,55 @@
+{
+  "checkedUtc": "2026-12-30T06:20:39.7870657Z",
+  "profile": "L",
+  "ok": true,
+  "violations": [],
+  "versions": {
+    "PowerShell": "7.4.6",
+    "Git": "git version 2.53.0.",
+    "Python": "Python 3.11.3",
+    "Java": "version \"17.0.12",
+    "JDK": "javac 17.0.12",
+    "Maven": "Apache Maven 3.9.9 (8e8579a9e76f7d015ee5ec7bfcdc97d260186937) Maven home: F:\\maven\\apache-maven-3.9.9-bin\\apache-maven-3.9.9 Java version: 17.0.12",
+    "pwsh": "PowerShell 7.4.6",
+    "Compose": "5.1.3"
+  },
+  "linuxCpuMemoryBytesVersion": "linux 16 16452354048 29.4.2",
+  "disks": [
+    {
+      "Name": "C",
+      "freeGiB": 15.9
+    },
+    {
+      "Name": "D",
+      "freeGiB": 69.2
+    },
+    {
+      "Name": "E",
+      "freeGiB": 26.8
+    },
+    {
+      "Name": "F",
+      "freeGiB": 35.8
+    },
+    {
+      "Name": "Temp",
+      "freeGiB": 15.9
+    }
+  ],
+  "competingServices": [],
+  "checkedPorts": [
+    23316,
+    26389,
+    28081,
+    29000,
+    29001,
+    28025,
+    26085,
+    26101,
+    26102,
+    26103,
+    26104
+  ],
+  "busyPorts": [],
+  "overrideNames": []
+}

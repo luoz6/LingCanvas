@@ -1,0 +1,20 @@
+{
+  "project": "v92-qa-277ace52ab69",
+  "revision": "1943967cf9bef0c55f60c7a11f4ddf05b69bbf71",
+  "completedUtc": "2026-12-30T07:01:25.7940628Z",
+  "tests": 5,
+  "skipped": 0,
+  "names": [
+    "originalPurchaseWinsOverConcurrentRepricingOrWithdrawal(String)[1]",
+    "originalPurchaseWinsOverConcurrentRepricingOrWithdrawal(String)[2]",
+    "verifiedDeadLetterReplayRetainsTheOriginalEnvelope",
+    "transactionsRollbackAndConsumersDeduplicate",
+    "relayDeliversNormalScheduledAndOverdueMessages"
+  ],
+  "smoke": [
+    "Schema",
+    "CampaignAdmission",
+    "OutboxFailure",
+    "Trade/Login"
+  ]
+}

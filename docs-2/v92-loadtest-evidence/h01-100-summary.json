@@ -1,0 +1,345 @@
+{
+  "historical": {
+    "source": "docs\\ai-v91-loadtest-raw.json",
+    "meta": {
+      "project": "LingCanvas",
+      "mode": "REDIS_MQ",
+      "duration_s": 30,
+      "lookup_qps": 200,
+      "environment": "Windows Docker Desktop (Linux containers), single-host MySQL 8 (innodb_flush_log_at_trx_commit=1), Redis, RocketMQ 5",
+      "note": "包含优化后三轮压测（100 / 150 / 200 QPS）完整原始输出，另附优化前 100 QPS 基线便于前后对比。"
+    },
+    "rounds": [
+      {
+        "label": "优化后第1轮 - 100 QPS",
+        "tier_qps": 100,
+        "duration_s": 30,
+        "workers": 64,
+        "planned": 3000,
+        "sent": 2955,
+        "not_sent": 45,
+        "accepted_202": 2933,
+        "orders_confirmed": 2933,
+        "queue_rejected": 0,
+        "gateway_busy": 0,
+        "campaign_busy": 22,
+        "sold_out": 0,
+        "admission_503": null,
+        "unknown": 0,
+        "other_errors": 0,
+        "throughput_with_drain": 96.6,
+        "acceptance_rate_planned_pct": 97.77,
+        "acceptance_rate_sent_pct": 99.26,
+        "order_create_p99_ms": 1265.0,
+        "client_to_payable_p99_ms": null,
+        "paid_to_grant_p99_ms": null,
+        "order_drain_s": 0.32,
+        "payment_samples": 1,
+        "payment_samples_sufficient": false,
+        "contaminated": false,
+        "mode": "REDIS_MQ",
+        "window_seconds": null,
+        "lookup_qps": null,
+        "ledger_ok": null
+      },
+      {
+        "label": "优化后第2轮 - 150 QPS",
+        "tier_qps": 150,
+        "duration_s": 30,
+        "workers": 96,
+        "planned": 4500,
+        "sent": 4500,
+        "not_sent": 0,
+        "accepted_202": 4484,
+        "orders_confirmed": 4484,
+        "queue_rejected": 0,
+        "gateway_busy": 0,
+        "campaign_busy": 16,
+        "sold_out": 0,
+        "admission_503": null,
+        "unknown": 0,
+        "other_errors": 0,
+        "throughput_with_drain": 146.08,
+        "acceptance_rate_planned_pct": 99.64,
+        "acceptance_rate_sent_pct": 99.64,
+        "order_create_p99_ms": 1031.0,
+        "client_to_payable_p99_ms": null,
+        "paid_to_grant_p99_ms": null,
+        "order_drain_s": 0.41,
+        "payment_samples": 1,
+        "payment_samples_sufficient": false,
+        "contaminated": false,
+        "mode": "REDIS_MQ",
+        "window_seconds": null,
+        "lookup_qps": null,
+        "ledger_ok": null
+      },
+      {
+        "label": "优化后第3轮 - 200 QPS",
+        "tier_qps": 200,
+        "duration_s": 30,
+        "workers": 128,
+        "planned": 6000,
+        "sent": 5999,
+        "not_sent": 1,
+        "accepted_202": 4779,
+        "orders_confirmed": 4779,
+        "queue_rejected": 0,
+        "gateway_busy": 0,
+        "campaign_busy": 1220,
+        "sold_out": 0,
+        "admission_503": null,
+        "unknown": 0,
+        "other_errors": 0,
+        "throughput_with_drain": 154.98,
+        "acceptance_rate_planned_pct": 79.65,
+        "acceptance_rate_sent_pct": 79.66,
+        "order_create_p99_ms": 1332.0,
+        "client_to_payable_p99_ms": null,
+        "paid_to_grant_p99_ms": null,
+        "order_drain_s": 0.35,
+        "payment_samples": 1,
+        "payment_samples_sufficient": false,
+        "contaminated": false,
+        "mode": "REDIS_MQ",
+        "window_seconds": null,
+        "lookup_qps": null,
+        "ledger_ok": null
+      }
+    ]
+  },
+  "aa": {
+    "tiers": {
+      "100": {
+        "settings": [
+          100,
+          3000,
+          64,
+          30,
+          "REDIS_MQ",
+          30,
+          0
+        ],
+        "total_pairs": 5,
+        "valid_pairs": 5,
+        "contaminated_pairs": 0,
+        "metrics": {
+          "throughput_abs_rel_pct": {
+            "n": 5,
+            "missing": 0,
+            "median": 2.4686,
+            "q1": 1.1323,
+            "q3": 13.9913,
+            "iqr": 12.859,
+            "min": 0.0323,
+            "max": 45.1149
+          },
+          "acceptance_planned_abs_pp": {
+            "n": 5,
+            "missing": 0,
+            "median": 1.67,
+            "q1": 0.87,
+            "q3": 5.46,
+            "iqr": 4.59,
+            "min": 0.53,
+            "max": 24.86
+          },
+          "order_create_p99_abs_rel_pct": {
+            "n": 5,
+            "missing": 0,
+            "median": 39.4116,
+            "q1": 24.2718,
+            "q3": 60.1156,
+            "iqr": 35.8438,
+            "min": 7.3454,
+            "max": 62.8877
+          },
+          "order_drain_abs_rel_pct": {
+            "n": 5,
+            "missing": 0,
+            "median": 18.8235,
+            "q1": 8.4906,
+            "q3": 65.3846,
+            "iqr": 56.894,
+            "min": 7.4074,
+            "max": 71.7054
+          }
+        },
+        "pairs": [
+          {
+            "pair_id": "100-AA-01",
+            "settings": [
+              100,
+              3000,
+              64,
+              30,
+              "REDIS_MQ",
+              30,
+              0
+            ],
+            "contaminated": false,
+            "throughput_abs_rel_pct": 13.9913,
+            "acceptance_planned_abs_pp": 5.46,
+            "order_create_p99_abs_rel_pct": 62.8877,
+            "order_drain_abs_rel_pct": 71.7054
+          },
+          {
+            "pair_id": "100-AA-02",
+            "settings": [
+              100,
+              3000,
+              64,
+              30,
+              "REDIS_MQ",
+              30,
+              0
+            ],
+            "contaminated": false,
+            "throughput_abs_rel_pct": 2.4686,
+            "acceptance_planned_abs_pp": 1.67,
+            "order_create_p99_abs_rel_pct": 39.4116,
+            "order_drain_abs_rel_pct": 8.4906
+          },
+          {
+            "pair_id": "100-AA-03",
+            "settings": [
+              100,
+              3000,
+              64,
+              30,
+              "REDIS_MQ",
+              30,
+              0
+            ],
+            "contaminated": false,
+            "throughput_abs_rel_pct": 45.1149,
+            "acceptance_planned_abs_pp": 24.86,
+            "order_create_p99_abs_rel_pct": 60.1156,
+            "order_drain_abs_rel_pct": 65.3846
+          },
+          {
+            "pair_id": "100-AA-04",
+            "settings": [
+              100,
+              3000,
+              64,
+              30,
+              "REDIS_MQ",
+              30,
+              0
+            ],
+            "contaminated": false,
+            "throughput_abs_rel_pct": 0.0323,
+            "acceptance_planned_abs_pp": 0.53,
+            "order_create_p99_abs_rel_pct": 7.3454,
+            "order_drain_abs_rel_pct": 18.8235
+          },
+          {
+            "pair_id": "100-AA-05",
+            "settings": [
+              100,
+              3000,
+              64,
+              30,
+              "REDIS_MQ",
+              30,
+              0
+            ],
+            "contaminated": false,
+            "throughput_abs_rel_pct": 1.1323,
+            "acceptance_planned_abs_pp": 0.87,
+            "order_create_p99_abs_rel_pct": 24.2718,
+            "order_drain_abs_rel_pct": 7.4074
+          }
+        ]
+      }
+    }
+  },
+  "ab": {
+    "min_formal_pairs": 5,
+    "tiers": {
+      "100": {
+        "total_pairs": 5,
+        "valid_pairs": 5,
+        "contaminated_pairs": 0,
+        "tier_mismatch_pairs": 0,
+        "ledger_failures": 0,
+        "ledger_unverified_pairs": 0,
+        "a_admission_503_missing_pairs": 0,
+        "a_admission_503_total": 0,
+        "b_admission_503_missing_pairs": 0,
+        "b_admission_503_total": 1115,
+        "aa_valid_pairs": 5,
+        "verdict": "FAIL_CORRECTNESS_OR_503",
+        "metrics": {
+          "throughput_rel_pct": {
+            "n": 5,
+            "missing": 0,
+            "median": -4.2401,
+            "q1": -5.3427,
+            "q3": 0.0213,
+            "iqr": 5.364,
+            "min": -58.4547,
+            "max": 0.4921,
+            "aa_q3_ref": 13.9913,
+            "status": "REGRESSION_WITHIN_AA_Q3"
+          },
+          "acceptance_planned_pp": {
+            "n": 5,
+            "missing": 0,
+            "median": -3.76,
+            "q1": -5.0,
+            "q3": 0.0,
+            "iqr": 5.0,
+            "min": -55.9,
+            "max": 0.63,
+            "aa_q3_ref": 5.46,
+            "status": "REGRESSION_WITHIN_AA_Q3"
+          },
+          "order_create_p99_rel_pct": {
+            "n": 5,
+            "missing": 0,
+            "median": 26.5972,
+            "q1": -1.4097,
+            "q3": 299.1182,
+            "iqr": 300.5279,
+            "min": -7.1701,
+            "max": 503.6392,
+            "aa_q3_ref": 60.1156,
+            "status": "REGRESSION_WITHIN_AA_Q3"
+          },
+          "order_drain_rel_pct": {
+            "n": 5,
+            "missing": 0,
+            "median": 4.878,
+            "q1": 2.5,
+            "q3": 8.4211,
+            "iqr": 5.9211,
+            "min": 1.1236,
+            "max": 23.3333,
+            "aa_q3_ref": 65.3846,
+            "status": "REGRESSION_WITHIN_AA_Q3"
+          }
+        },
+        "worst_pairs": {
+          "throughput_rel_pct": {
+            "pair_id": "100-AB-05",
+            "value": -58.4547
+          },
+          "acceptance_planned_pp": {
+            "pair_id": "100-AB-05",
+            "value": -55.9
+          },
+          "order_create_p99_rel_pct": {
+            "pair_id": "100-AB-05",
+            "value": 503.6392
+          },
+          "order_drain_rel_pct": {
+            "pair_id": "100-BA-04",
+            "value": 23.3333
+          }
+        }
+      }
+    }
+  }
+}
